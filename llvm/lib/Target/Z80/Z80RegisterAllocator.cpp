@@ -375,17 +375,19 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
     }
     return Result;
   }
-  void
-  accessCosts(Register R,
-              SmallVectorImpl<std::pair<double, MCRegister>> &Candidates,
-              const MachineLoop *Loop = nullptr) const;
+  void accessCosts(Register R,
+                   SmallVectorImpl<std::pair<double, MCRegister>> &Candidates,
+                   const MachineLoop *Loop = nullptr,
+                   Register IgnoreCopiesTo = Register()) const;
   SmallVector<Register, 8> blockers(const LiveInterval &LI, MCRegister P);
   bool search(SmallVector<Register, 8> Regs, unsigned Budget,
               Register Pending = Register());
   bool split(const LiveInterval &LI, SmallVectorImpl<Register> &NewRegs,
-             bool MainBank = false, MCRegister IndexCandidate = MCRegister());
+             bool MainBank = false, MCRegister IndexCandidate = MCRegister(),
+             bool Refining = false);
   bool splitAroundCalls(const LiveInterval &LI,
                         SmallVectorImpl<Register> &NewRegs);
+  void refineIndexLoops();
   void refine();
   void refinePlacementRegions();
   void refineSpillAccesses();
@@ -440,13 +442,17 @@ void Z80RegisterAllocator::enqueueImpl(const LiveInterval *LI) {
 // Neighboring copy domains, operand lists and block weights are invariant
 // across candidates; querying them once matters on this small register file.
 void Z80RegisterAllocator::accessCosts(
-    Register R,
-    SmallVectorImpl<std::pair<double, MCRegister>> &Candidates,
-    const MachineLoop *Loop) const {
+    Register R, SmallVectorImpl<std::pair<double, MCRegister>> &Candidates,
+    const MachineLoop *Loop, Register IgnoreCopiesTo) const {
   bool Bytes = OptSize || ST->hasEZ80Ops();
   for (const MachineInstr &MI : MRI->reg_nodbg_instructions(R)) {
     if ((Loop && !Loop->contains(MI.getParent())) ||
         MI.isImplicitDef() || MI.isKill())
+      continue;
+    if (IgnoreCopiesTo && MI.isCopy() && !MI.getOperand(0).getSubReg() &&
+        !MI.getOperand(1).getSubReg() &&
+        (MI.getOperand(0).getReg() == IgnoreCopiesTo ||
+         MI.getOperand(1).getReg() == IgnoreCopiesTo))
       continue;
     double Weight = frequency(MI);
     if (MI.getOpcode() == Z80::BANK_ADD16) {
@@ -1027,15 +1033,17 @@ bool Z80RegisterAllocator::splitAroundCalls(
 
 bool Z80RegisterAllocator::split(const LiveInterval &LI,
                                  SmallVectorImpl<Register> &NewRegs,
-                                 bool MainBank, MCRegister IndexCandidate) {
-  unsigned S = Stage.lookup(LI.reg());
+                                 bool MainBank, MCRegister IndexCandidate,
+                                 bool Refining) {
+  unsigned S = Refining ? 1 : Stage.lookup(LI.reg());
   if (S >= 2 || !LI.isSpillable())
     return false;
   SA->analyze(&LI);
   if (SA->getUseSlots().size() <= 1)
     return false;
   SmallVector<MachineLoop *, 4> LoopGroups;
-  if (!MainBank && S == 0 &&
+  DenseMap<MachineBasicBlock *, SmallVector<MCRegister, 12>> EntryChoices;
+  if (!MainBank && (S == 0 || Refining) &&
       (Z80::R8RegClass.hasSubClassEq(MRI->getRegClass(LI.reg())) ||
        Z80::B16RegClass.hasSubClassEq(MRI->getRegClass(LI.reg())))) {
     SmallPtrSet<MachineLoop *, 8> Seen;
@@ -1050,8 +1058,7 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
       if (!Entry || !LI.liveAt(LIS->getMBBEndIdx(Entry).getPrevSlot()) ||
           !LI.liveAt(LIS->getMBBStartIdx(Loop->getHeader())) ||
           llvm::any_of(LoopGroups, [&](const auto *Other) {
-            return Other->getLoopPredecessor() == Entry ||
-                   Other->contains(Loop->getHeader()) ||
+            return Other->contains(Loop->getHeader()) ||
                    Loop->contains(Other->getHeader()) ||
                    Other->contains(Entry) ||
                    Loop->contains(Other->getLoopPredecessor());
@@ -1181,8 +1188,14 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
           return At->first + Transfers >= Keep;
         });
       }
-      if (!Choices.empty())
+      if (auto Found = EntryChoices.find(Entry); Found != EntryChoices.end())
+        llvm::erase_if(Choices, [&](MCRegister P) {
+          return !llvm::is_contained(Found->second, P);
+        });
+      if (!Choices.empty()) {
+        EntryChoices[Entry] = std::move(Choices);
         LoopGroups.push_back(Loop);
+      }
     }
   }
   if (IndexCandidate && LoopGroups.empty())
@@ -1292,10 +1305,24 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
        the loop belong to this interval as well; exit transitions publish the
        reaching value to uses of the complement outside the loop. */
     SmallPtrSet<MachineBasicBlock *, 16> LoopBlocks;
+    llvm::stable_sort(LoopGroups, [](const auto *A, const auto *B) {
+      return A->getLoopPredecessor()->getNumber() <
+             B->getLoopPredecessor()->getNumber();
+    });
+    MachineBasicBlock *OpenEntry = nullptr;
+    SmallPtrSet<MachineBasicBlock *, 8> LeftExits;
     for (auto *Loop : LoopGroups) {
-      LoopIntervals.insert(SE->openIntv());
-      SE->enterIntvAtEnd(*Loop->getLoopPredecessor());
-      LoopBlocks.insert(Loop->getLoopPredecessor());
+      auto *Entry = Loop->getLoopPredecessor();
+      /* Sibling loops reached from the same block share the incoming value.
+         One interval avoids overlapping entry copies that would otherwise
+         prevent either loop from using their common primary register. */
+      if (Entry != OpenEntry) {
+        LoopIntervals.insert(SE->openIntv());
+        SE->enterIntvAtEnd(*Entry);
+        OpenEntry = Entry;
+        LeftExits.clear();
+      }
+      LoopBlocks.insert(Entry);
       for (auto *MBB : Loop->blocks()) {
         /* Publish the reaching value on live exits. A dedicated successor
            keeps this copy outside the repeated path. Shared exits require
@@ -1307,8 +1334,16 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
             if (Loop->contains(Succ) ||
                 !LI.liveAt(LIS->getMBBStartIdx(Succ)))
               continue;
-            if (Succ->pred_size() == 1) {
-              SE->leaveIntvAtTop(*Succ);
+            bool GroupExit =
+                llvm::all_of(Succ->predecessors(), [&](auto *Pred) {
+                  return llvm::any_of(LoopGroups, [&](auto *Other) {
+                    return Other->getLoopPredecessor() == Entry &&
+                           Other->contains(Pred);
+                  });
+                });
+            if (GroupExit) {
+              if (LeftExits.insert(Succ).second)
+                SE->leaveIntvAtTop(*Succ);
               LoopBlocks.insert(Succ);
             } else {
               ExitInBlock = true;
@@ -1654,19 +1689,13 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
       }
     }
   }
-  /* Calls can rule out HL for the whole cursor while a loop admits BC/DE.
-     Consider those regions before accepting repeated indexed accesses. */
+  /* A cursor can require HL outside a loop whose accesses also admit BC/DE.
+     Price those regions before accepting repeated indexed accesses, whether
+     calls or overlapping virtual ranges prevent a whole-interval placement. */
   if (IndexLoopRegions && Free && isIndex(Free) &&
       Stage.lookup(LI.reg()) == 0 && LI.isSpillable() &&
       Z80::A16RegClass.hasSubClassEq(MRI->getRegClass(LI.reg())) &&
       MRI->getRegClass(LI.reg())->contains(Z80::HL) &&
-      (Matrix->checkRegMaskInterference(LI, Z80::HL) ||
-       llvm::any_of(LIS->getRegMaskSlots(),
-                    [&](SlotIndex At) {
-                      auto *Call = LIS->getInstructionFromIndex(At);
-                      return LI.liveAt(At) && Call && Call->isCall() &&
-                             Call->modifiesRegister(Z80::HL, TRI);
-                    })) &&
       split(LI, NewRegs, false, Free))
     return MCRegister();
   if (Free)
@@ -1770,6 +1799,48 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
   return MCRegister();
 }
 
+/// Place profitable loop portions of allocated index cursors in primary pairs.
+/// Revisit each original range once, retaining assignments outside each loop
+/// and charging entry and exit transfers before splitting.
+void Z80RegisterAllocator::refineIndexLoops() {
+  if (!IndexLoopRegions || SA->Loops.empty())
+    return;
+  SmallVector<Register, 16> Candidates;
+  for (unsigned I = 0; I != MRI->getNumVirtRegs(); ++I) {
+    Register R = Register::index2VirtReg(I);
+    if (VRM->hasPhys(R) && Z80::I16RegClass.contains(VRM->getPhys(R)) &&
+        LIS->hasInterval(R) && !LIS->getInterval(R).empty() &&
+        LIS->getInterval(R).isSpillable() &&
+        llvm::any_of(MRI->reg_nodbg_instructions(R), [&](const auto &MI) {
+          return MI.mayLoadOrStore() && SA->Loops.getLoopFor(MI.getParent());
+        }))
+      Candidates.push_back(R);
+  }
+  bool Changed = false;
+  for (Register R : Candidates) {
+    if (!VRM->hasPhys(R) || !LIS->hasInterval(R) || LIS->getInterval(R).empty())
+      continue;
+    auto &LI = LIS->getInterval(R);
+    MCRegister Original = VRM->getPhys(R);
+    Matrix->unassign(LI);
+    Matrix->invalidateVirtRegs();
+    SmallVector<Register, 8> NewRegs;
+    /* Repairs can move an already allocated cursor into an index register.
+       Earlier splitting can also leave a constrained complement containing
+       another loop. Inspect these final placements once; their new ranges
+       enter the terminal split stage, bounding subsequent allocation work. */
+    if (split(LI, NewRegs, false, Original, true))
+      Changed = true;
+    else
+      Matrix->assign(LI, Original);
+  }
+  if (Changed) {
+    // Re-seeding also includes ranges queued by the live-range edit callbacks.
+    Queue = {};
+    allocatePhysRegs();
+  }
+}
+
 // SplitEditor can leave overlapping copies of the same value at a loop edge.
 // Reunite full-register siblings when every overlapping value is connected by
 // an identity copy. Ordinary interference checks alone cannot coalesce these.
@@ -1827,15 +1898,51 @@ void Z80RegisterAllocator::coalesceSplits() {
     if (!Compatible)
       continue;
     MCRegister DP = VRM->getPhys(D), SP = VRM->getPhys(S), Chosen;
+    SmallVector<std::pair<double, MCRegister>, 2> DCosts{{0, DP}, {0, SP}};
+    SmallVector<std::pair<double, MCRegister>, 2> SCosts{{0, DP}, {0, SP}};
+    if (DP != SP) {
+      accessCosts(D, DCosts, nullptr, S);
+      accessCosts(S, SCosts, nullptr, D);
+    }
+    double OriginalCost = DCosts[0].first + SCosts[1].first;
+    if (DP != SP) {
+      for (const auto &MI : MRI->reg_nodbg_instructions(D)) {
+        auto [Reads, Writes] = MI.readsWritesVirtualRegister(S);
+        if (MI.isDebugInstr() || MI.isKill() || MI.isImplicitDef() ||
+            (!Reads && !Writes))
+          continue;
+        if (MI.isCopy() && !MI.getOperand(0).getSubReg() &&
+            !MI.getOperand(1).getSubReg()) {
+          if (!MI.getOperand(1).isUndef())
+            OriginalCost +=
+                frequency(MI) *
+                transferCost(MI.getOperand(0).getReg() == D ? DP : SP,
+                             MI.getOperand(0).getReg() == D ? SP : DP,
+                             MI.getOperand(1).isKill());
+        } else {
+          Compatible = false;
+          break;
+        }
+      }
+    }
+    if (!Compatible)
+      continue;
     Matrix->unassign(DL);
     Matrix->unassign(SL);
-    for (MCRegister P : {SP, DP})
-      if (RC->contains(P) &&
+    /* Saving a boundary copy must also pay for the accesses whose register
+       class becomes narrower. In particular, an index-only complement must
+       not pull a loop back out of its cheaper primary-pair placement. */
+    double BestCost = OriginalCost;
+    for (unsigned I : {1u, 0u}) {
+      MCRegister P = DCosts[I].second;
+      double Cost = DCosts[I].first + SCosts[I].first;
+      if (RC->contains(P) && Cost <= BestCost && (!Chosen || Cost < BestCost) &&
           Matrix->checkInterference(DL, P) == LiveRegMatrix::IK_Free &&
           Matrix->checkInterference(SL, P) == LiveRegMatrix::IK_Free) {
         Chosen = P;
-        break;
+        BestCost = Cost;
       }
+    }
     if (!Chosen) {
       Matrix->assign(DL, DP);
       Matrix->assign(SL, SP);
@@ -2387,6 +2494,7 @@ bool Z80RegisterAllocator::runOnMachineFunction(MachineFunction &Func) {
   SA = std::make_unique<SplitAnalysis>(*VRM, *LIS, Loops);
   SE = std::make_unique<SplitEditor>(*SA, *LIS, *VRM, MDT, *MBFI, VRAI);
   allocatePhysRegs();
+  refineIndexLoops();
   postOptimization();
   coalesceSplits();
   if (RemainingStates)

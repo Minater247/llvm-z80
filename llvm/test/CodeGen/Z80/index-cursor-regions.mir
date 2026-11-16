@@ -6,6 +6,8 @@
   target triple = "z80"
   declare void @address_scratch()
   define i16 @cursor_regions(i16 %p) optsize minsize { ret i16 %p }
+  define i16 @occupied_address(i16 %p) optsize minsize { ret i16 %p }
+  define i16 @sibling_addresses(i16 %p) optsize minsize { ret i16 %p }
 ...
 ---
 name: cursor_regions
@@ -54,3 +56,122 @@ body: |
 # WHOLE-LABEL: cursor_regions:
 # WHOLE: call address_scratch
 # WHOLE-NEXT: ld a, (iy)
+
+# A live virtual address occupies HL without a call or physical clobber.
+---
+name: occupied_address
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: false
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $de
+    %0:a16 = COPY $de
+    BIT8pb %0, 0, implicit-def $f :: (load (s8))
+    %2:h16 = LD16ri 16384
+    %1:g8 = LD8ri 8
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    %1 = DEC8r %1, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.2:
+    BIT8pb %0, 0, implicit-def $f :: (load (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+# CHECK-LABEL: occupied_address:
+# CHECK: [[LOOP2:.LBB[0-9]+_[0-9]+]]:
+# CHECK: ld a, ([[PAIR2:bc|de]])
+# CHECK-NEXT: ld (hl), a
+# CHECK: inc [[PAIR2]]
+# CHECK: jr nz, [[LOOP2]]
+
+# WHOLE-LABEL: occupied_address:
+# WHOLE: ld a, (iy)
+# WHOLE-NEXT: ld (hl), a
+
+# Mutually exclusive loops share their incoming cursor and predecessor.
+---
+name: sibling_addresses
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.3
+    liveins: $de, $a
+    %0:a16 = COPY $de
+    BIT8pb %0, 0, implicit-def $f :: (load (s8))
+    %2:h16 = LD16ri 16384
+    %1:g8 = LD8ri 8
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.3, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    %0 = INC16r %0
+    %1 = DEC8r %1, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.2:
+    BIT8pb %0, 0, implicit-def $f :: (load (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+  bb.3:
+    successors: %bb.3, %bb.2
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    LD8ma 16385, implicit $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    LD8ma 16385, implicit $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    LD8ma 16385, implicit $a :: (store (s8))
+    %0 = INC16r %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pg %2, $a :: (store (s8))
+    LD8ma 16385, implicit $a :: (store (s8))
+    %0 = INC16r %0
+    %1 = DEC8r %1, implicit-def $f
+    JQCC %bb.3, 0, implicit $f
+    JQ %bb.2
+
+...
+# CHECK-LABEL: sibling_addresses:
+# CHECK: ld a, ([[SIBLING:bc|de]])
+# CHECK-COUNT-7: ld a, ([[SIBLING]])
+# CHECK: ret
+
+# WHOLE-LABEL: sibling_addresses:
+# WHOLE: ld a, (iy)

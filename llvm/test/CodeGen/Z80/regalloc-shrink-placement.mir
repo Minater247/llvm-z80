@@ -7,7 +7,7 @@
 # CHECK-LABEL: stable_placement:
 # CHECK: ld{{.*}}(ix - 1), e
 # CHECK-NOT: ld{{.*}}e, (ix - 1)
-# CHECK: add{{.*}}hl, de
+# CHECK: add{{.*}}{{hl|iy}}, de
 --- |
   target triple = "z80"
   define void @stable_placement() { ret void }
