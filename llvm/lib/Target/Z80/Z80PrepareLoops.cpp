@@ -18,11 +18,13 @@
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Utils/LoopRotationUtils.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
@@ -39,6 +41,76 @@ static cl::opt<bool> RotateCountedLoops(
 static cl::opt<bool> RebaseForwardCursors(
     "z80-rebase-forward-cursors", cl::Hidden, cl::init(true),
     cl::desc("Keep forward byte-stream induction at its first address"));
+
+static cl::opt<bool> NarrowShiftRecurrences(
+    "z80-narrow-shift-recurrences", cl::Hidden, cl::init(true),
+    cl::desc("Use byte arithmetic for bounded right-shift recurrences"));
+
+/// Reduce right-shift recurrences whose initial value fits in an unsigned byte.
+/// Preserve wider observations with zero extension, including early exits.
+/// Constant shifts of at least eight bits produce zero on the next iteration.
+static bool narrowShiftRecurrences(Function &F) {
+  SmallVector<PHINode *, 8> Candidates;
+  for (BasicBlock &BB : F) {
+    if (Candidates.size() == 32)
+      break;
+    for (PHINode &P : BB.phis()) {
+      auto *Ty = dyn_cast<IntegerType>(P.getType());
+      if (Ty && Ty->getBitWidth() > 8 && Ty->getBitWidth() <= 32 &&
+          P.getNumIncomingValues() == 2) {
+        Candidates.push_back(&P);
+        if (Candidates.size() == 32)
+          break;
+      }
+    }
+  }
+  bool Changed = false;
+  for (PHINode *P : Candidates) {
+    BinaryOperator *Step = nullptr;
+    Value *Initial = nullptr, *Amount = nullptr;
+    if (!matchSimpleRecurrence(P, Step, Initial, Amount) ||
+        (Step->getOpcode() != Instruction::LShr &&
+         Step->getOpcode() != Instruction::AShr) ||
+        Step->getOperand(0) != P)
+      continue;
+    auto *C = dyn_cast<ConstantInt>(Amount);
+    unsigned Width = P->getType()->getIntegerBitWidth();
+    if (!C || C->isZero() || C->getValue().uge(Width) ||
+        computeKnownBits(Initial, F.getDataLayout()).countMinLeadingZeros() <
+            Width - 8)
+      continue;
+
+    /* Both right shifts preserve the initial unsigned bound. Rebuild the
+       recurrence as a unit: independently narrowing its truncation users
+       leaves the cyclic word arithmetic live. Arithmetic right shifts become
+       logical shifts because the original sign bit is known zero, whereas
+       bit seven of the narrowed value may be set. */
+    unsigned EntryIndex = P->getIncomingValue(0) == Initial ? 0 : 1;
+    Instruction *EntryTerm = P->getIncomingBlock(EntryIndex)->getTerminator();
+    if (Initial == EntryTerm)
+      continue;
+    IRBuilder<> AtEntry(EntryTerm);
+    Value *Start = AtEntry.CreateTrunc(Initial, AtEntry.getInt8Ty());
+    auto *Byte = PHINode::Create(AtEntry.getInt8Ty(), 2, P->getName() + ".byte",
+                                 P->getIterator());
+    Byte->setDebugLoc(P->getDebugLoc());
+    Byte->addIncoming(Start, P->getIncomingBlock(EntryIndex));
+    IRBuilder<> AtStep(Step);
+    Value *Next =
+        C->getZExtValue() >= 8
+            ? AtStep.getInt8(0)
+            : AtStep.CreateLShr(Byte, AtStep.getInt8(C->getZExtValue()),
+                                Step->getName() + ".byte", Step->isExact());
+    Byte->addIncoming(Next, P->getIncomingBlock(1 - EntryIndex));
+    IRBuilder<> AtPhi(P->getParent(), P->getParent()->getFirstNonPHIIt());
+    P->replaceAllUsesWith(AtPhi.CreateZExt(Byte, P->getType()));
+    Step->replaceAllUsesWith(AtStep.CreateZExt(Next, Step->getType()));
+    Step->eraseFromParent();
+    P->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
 
 /// Base a complete forward byte stream on its first accessed address.
 /// Accept word induction over groups of 4 to 32 bytes loaded in address order.
@@ -225,9 +297,16 @@ public:
 /// conditional memory accesses retain their execution conditions.
 bool Z80PrepareLoops::runOnFunction(Function &F) {
   const auto &ST = *TM.getSubtargetImpl(F);
-  if ((!PrepareLoopMasks && !RotateCountedLoops && !RebaseForwardCursors) ||
+  if ((!PrepareLoopMasks && !RotateCountedLoops && !RebaseForwardCursors &&
+       !NarrowShiftRecurrences) ||
       skipFunction(F) || !ST.is16Bit() || ST.hasEZ80Ops())
     return false;
+  bool Changed = false;
+  /* Rotate the original loop before adding extensions for its wider users.
+     Such extensions can otherwise obscure the isolated countdown test. */
+  auto Finish = [&] {
+    return (NarrowShiftRecurrences && narrowShiftRecurrences(F)) || Changed;
+  };
   SmallVector<BinaryOperator *, 8> Shifts;
   for (Instruction &I : instructions(F))
     if (auto *B = dyn_cast<BinaryOperator>(&I))
@@ -236,7 +315,7 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
           isa<ConstantInt>(B->getOperand(0)) &&
           !isa<ConstantInt>(B->getOperand(1))) {
         if (Shifts.size() == 32)
-          return false;
+          return Finish();
         Shifts.push_back(B);
       }
   bool MayRotate = RotateCountedLoops && llvm::any_of(F, [](BasicBlock &BB) {
@@ -261,12 +340,12 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
         });
       });
   if ((!PrepareLoopMasks || Shifts.empty()) && !MayRotate && !MayRebase)
-    return false;
+    return Finish();
   DominatorTree DT(F);
   LoopInfo LI(DT);
-  bool Changed = MayRebase && rebaseForwardCursors(LI, DT);
+  Changed |= MayRebase && rebaseForwardCursors(LI, DT);
   if (!MayRotate && (!PrepareLoopMasks || Shifts.empty()))
-    return Changed;
+    return Finish();
   AssumptionCache AC(F);
   TargetLibraryInfoImpl TLII(TM.getTargetTriple());
   TargetLibraryInfo TLI(TLII, &F);
@@ -320,7 +399,7 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
     }
   }
   if (!PrepareLoopMasks)
-    return Changed;
+    return Finish();
   for (BinaryOperator *Shift : Shifts) {
     const SCEV *Count = SE.getSCEV(Shift->getOperand(1));
     auto *AR = dyn_cast<SCEVAddRecExpr>(Count);
@@ -361,7 +440,7 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
     Shift->eraseFromParent();
     Changed = true;
   }
-  return Changed;
+  return Finish();
 }
 
 char Z80PrepareLoops::ID;
