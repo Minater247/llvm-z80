@@ -19,10 +19,10 @@
 ; EZ80-LABEL: name: classify
 ; EZ80: LD8gp
 ;
-; Stores alone and a comparison using the loaded byte as its second operand
-; retain the general load choice.
+; Local repeated stores share an accumulator load. A comparison using the
+; loaded byte as its second operand retains the general load choice.
 ; CHECK-LABEL: name: two_stores
-; CHECK: LD8gp
+; CHECK: $a = LD8ap
 ; CHECK-LABEL: name: other_compare
 ; CHECK: LD8gp
 target triple = "z80"

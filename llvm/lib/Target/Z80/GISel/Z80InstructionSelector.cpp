@@ -1378,8 +1378,52 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
   }
   MachineInstr *ValMI = MRI.getVRegDef(ValReg);
   bool CopyByte = !IsLoad && Ty.getSizeInBits() == 8 && ValMI &&
-                  ValMI->getOpcode() == TargetOpcode::G_LOAD &&
-                  MRI.hasOneNonDBGUse(ValReg);
+                  ValMI->getOpcode() == TargetOpcode::G_LOAD;
+  if (CopyByte && !MRI.hasOneNonDBGUse(ValReg)) {
+    /* Local repeated stores can share an accumulator load while both
+       addresses remain eligible for BC/DE. Keep consumers across control
+       flow and mixed arithmetic on their existing byte path, and bound the
+       search for widely shared values. */
+    unsigned Uses = 0;
+    SmallPtrSet<const MachineInstr *, 4> Consumers;
+    for (const MachineInstr &Use : MRI.use_nodbg_instructions(ValReg)) {
+      if (++Uses > 4 || Use.getParent() != ValMI->getParent() ||
+          (Use.getOpcode() != TargetOpcode::G_STORE &&
+           !(Use.isCopy() && Use.getOperand(0).getReg() == Z80::A))) {
+        CopyByte = false;
+        break;
+      }
+      Consumers.insert(&Use);
+    }
+    if (CopyByte) {
+      unsigned Budget = 32;
+      auto It = std::next(ValMI->getIterator());
+      for (; !Consumers.empty() && It != I.getParent()->end() && Budget--;
+           ++It) {
+        if (Consumers.erase(&*It) || It->isDebugInstr())
+          continue;
+        if (It->mayLoadOrStore() || It->isCall() || It->isInlineAsm() ||
+            It->isTerminator() || It->modifiesRegister(Z80::A, &TRI))
+          break;
+        unsigned Opc = It->getOpcode();
+        if (!isPreISelGenericOpcode(Opc))
+          continue;
+        if (Opc == TargetOpcode::G_ADD) {
+          auto Offset = getIConstantVRegVal(It->getOperand(2).getReg(), MRI);
+          if (Offset && (Offset->isOne() || Offset->isAllOnes()))
+            continue;
+        }
+        if (Opc != TargetOpcode::G_CONSTANT &&
+            Opc != TargetOpcode::G_INTTOPTR &&
+            Opc != TargetOpcode::G_PTRTOINT && Opc != TargetOpcode::G_PTR_ADD &&
+            Opc != TargetOpcode::G_TRUNC &&
+            Opc != TargetOpcode::G_MERGE_VALUES &&
+            Opc != TargetOpcode::G_UNMERGE_VALUES)
+          break;
+      }
+      CopyByte = Consumers.empty();
+    }
+  }
   bool ArithmeticByte = false;
   if (!IsLoad && Ty == LLT::scalar(8) && ValMI &&
       !MRI.hasOneNonDBGUse(ValReg) &&
