@@ -1186,14 +1186,18 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
     auto StableValue = Constant(Constant, R, StableSub, 0);
     bool Eligible = true, ShortUses = true, CrossBlock = false;
     bool StableUses = false, MultipleUseBlocks = false;
+    bool FreshVariableDefs = true;
     const MachineBasicBlock *UseBlock = nullptr;
     const MachineBasicBlock *StableBlock = nullptr;
     unsigned VariableDefs = 0, StableDefs = 0, WholeDefs = 0;
     unsigned FullUses = 0, AdjacentUses = 0;
     for (const auto &MO : MRI.def_operands(R)) {
-      if (MO.getSubReg() == VariableSub)
+      if (MO.getSubReg() == VariableSub) {
         ++VariableDefs;
-      else if (MO.getSubReg() == StableSub) {
+        for (const auto &Use : MO.getParent()->uses())
+          if (Use.isReg() && Use.getReg() == R && Use.readsReg())
+            FreshVariableDefs = false;
+      } else if (MO.getSubReg() == StableSub) {
         ++StableDefs;
         StableBlock = MO.getParent()->getParent();
       } else if (MO.getSubReg())
@@ -1250,9 +1254,14 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
        would otherwise extend pair lifetimes and inhibit rematerialization.
        A nonconstant stable byte pays for separation when several word uses
        share its lifetime across blocks and variable-byte definitions. */
+    /* A fresh byte assembled with a hoisted constant is a temporary word,
+       rather than a loop-carried counter. Reconstructing that constant keeps
+       its pair from spanning calls and other iterations solely for one lane. */
+    bool FreshWord = StableDefs == 1 && FreshVariableDefs && CrossBlock &&
+                     MF.getFrameInfo().hasCalls();
     bool Profitable =
         StableValue
-            ? ((!ShortUses || MultipleUseBlocks || StableUses) &&
+            ? ((!ShortUses || MultipleUseBlocks || StableUses || FreshWord) &&
                !(VariableDefs > 1 && FullUses == 1 && !StableUses))
             : (StableDefs == 1 && VariableDefs > 1 && FullUses > 1 && CrossBlock);
     /* Repeated neighboring accesses deliberately share one stable address.

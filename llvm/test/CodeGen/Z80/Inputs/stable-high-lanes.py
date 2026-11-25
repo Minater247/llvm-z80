@@ -54,6 +54,13 @@ def main():
                     assert cpu.sp == sp + 2 and cpu.get('ix') == ix
                     count += 1
                     cpu = execution.CPU(rng)
+                    cpu.put('c', high)
+                    sp, ix = cpu.sp, cpu.get('ix')
+                    cpu.run(program, entry='fresh_word')
+                    assert cpu.get('hl') == 2 * high
+                    assert cpu.sp == sp + 2 and cpu.get('ix') == ix
+                    count += 1
+                    cpu = execution.CPU(rng)
                     cpu.put('e', high)
                     cpu.put('c', low)
                     expected = cpu.mem[0x4000 + low]
