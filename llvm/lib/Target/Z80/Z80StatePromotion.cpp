@@ -332,15 +332,49 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
       break;
   }
   bool Changed = Inlined;
+  DenseMap<Function *, SmallVector<ConstantInt *, 4>> AvailableAddresses[2];
+  DenseMap<Function *, MapVector<ConstantInt *, unsigned>> LeafCounts;
   for (Function *F : Leaves) {
-    MapVector<ConstantInt *, unsigned> Counts;
+    auto &Counts = LeafCounts[F];
     for (Instruction &I : instructions(F))
       if (auto *A = absoluteByteAddress(I))
         ++Counts[A];
+    unsigned Slot = 0;
+    for (auto [A, Count] : Counts) {
+      if (Count < 2)
+        continue;
+      for (User *U : F->users()) {
+        auto *Caller = cast<CallInst>(U)->getFunction();
+        auto &Available = AvailableAddresses[Slot][Caller];
+        if (!llvm::is_contained(Available, A))
+          Available.push_back(A);
+      }
+      if (++Slot == 2)
+        break;
+    }
+  }
+  for (Function *F : Leaves) {
     SmallVector<ConstantInt *, 2> Addresses;
-    for (auto [A, Count] : Counts)
+    for (auto [A, Count] : LeafCounts[F])
       if (Count >= 2 && Addresses.size() < 2)
         Addresses.push_back(A);
+    for (auto [A, Count] : LeafCounts[F]) {
+      if (Addresses.size() == 2)
+        break;
+      if (Count >= 2)
+        continue;
+      /* A caller already passing this address to another leaf can share its
+         setup. Keep the same bank-argument slot so the helpers agree on the
+         resident pair. Require this opportunity at every call site; isolated
+         single accesses retain their absolute form. */
+      if (llvm::all_of(F->users(), [&](User *U) {
+            auto *Caller = cast<CallInst>(U)->getFunction();
+            auto Found = AvailableAddresses[Addresses.size()].find(Caller);
+            return Found != AvailableAddresses[Addresses.size()].end() &&
+                   llvm::is_contained(Found->second, A);
+          }))
+        Addresses.push_back(A);
+    }
     if (Addresses.empty())
       continue;
     SmallVector<Type *> Params(F->getFunctionType()->params());

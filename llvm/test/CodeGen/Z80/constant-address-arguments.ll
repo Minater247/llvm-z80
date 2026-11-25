@@ -24,6 +24,24 @@ define internal fastcc void @device() nounwind {
   ret void
 }
 
+; Each address occurs once here. Callers already carry both addresses for
+; device(), so this helper can share their setup and bank convention.
+define internal fastcc void @fast_device() nounwind {
+  call void asm sideeffect "di", "~{memory}"()
+  store volatile i8 42, ptr inttoptr (i16 8960 to ptr)
+  %cursor = load i16, ptr inttoptr (i16 -16384 to ptr), align 1
+  %p = inttoptr i16 %cursor to ptr
+  %sample = load i8, ptr %p
+  store volatile i8 %sample, ptr inttoptr (i16 8961 to ptr)
+  %hi = and i16 %cursor, -256
+  %inc = add i16 %cursor, 1
+  %lo = and i16 %inc, 255
+  %next = or i16 %hi, %lo
+  store i16 %next, ptr inttoptr (i16 -16384 to ptr), align 1
+  call void asm sideeffect "ei", "~{memory}"()
+  ret void
+}
+
 define internal fastcc void @poll() nounwind {
 entry:
   br label %wait
@@ -46,10 +64,13 @@ loop:
   %p = phi ptr [ %output, %entry ], [ %after, %loop ]
   call fastcc void @device()
   call fastcc void @poll()
+  call fastcc void @fast_device()
   call fastcc void @device()
   call fastcc void @poll()
+  call fastcc void @fast_device()
   call fastcc void @device()
   call fastcc void @poll()
+  call fastcc void @fast_device()
   store i8 %left, ptr %p
   %after = getelementptr i8, ptr %p, i16 1
   %next = sub i8 %left, 1

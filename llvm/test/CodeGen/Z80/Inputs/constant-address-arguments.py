@@ -54,7 +54,7 @@ for allocator in ('z80', 'greedy'):
             assert ('"z80-address-arguments"' in prepared) == (bank and enabled)
             assembly = out.read_text()
             if bank and enabled and allocator == 'z80':
-                for name in ('device', 'poll'):
+                for name in ('device', 'poll', 'fast_device'):
                     body = assembly.split('\n'+name+':', 1)[1].split('.Lfunc_end', 1)[0]
                     assert len(re.findall(r'\bexx\b', body)) == 2, body
                     assert not re.search(r'\b(push|pop)\b', body), body
@@ -68,13 +68,15 @@ for allocator in ('z80', 'greedy'):
                             cpu.put('de', 0x9000)
                             cpu.put('c', count)
                             expected = []
-                            for i in range(count * 6):
+                            for i in range(count * 9):
                                 sample = cpu.mem[0xa000 | ((start+i) & 255)]
-                                expected += [(port, 39), (port+1, 21), (port, 42), (port+1, sample)]
+                                if i % 3 != 2:
+                                    expected += [(port, 39), (port+1, 21)]
+                                expected += [(port, 42), (port+1, sample)]
                             sp, ix = cpu.sp, cpu.get('ix')
                             cpu.run(program, entry='run')
                             assert cpu.trace == expected, (allocator, bank, enabled, port, seed, start, count, delay)
-                            assert cpu.mem[0xc000:0xc002] == bytes(((start+6*count) & 255, 0xa0))
+                            assert cpu.mem[0xc000:0xc002] == bytes(((start+9*count) & 255, 0xa0))
                             assert cpu.mem[0x9000:0x9000+count] == bytes(range(count, 0, -1))
                             assert cpu.sp == sp+2 and cpu.get('ix') == ix
                             checks += 1
@@ -93,3 +95,17 @@ for variant in ('escaped', 'optnone'):
         [llc, '-mattr=+alternate-regs', '-verify-machineinstrs',
          '-stop-before=irtranslator', str(ir), '-o', '-'], text=True)
     assert '"z80-address-arguments"' not in prepared, variant
+
+# One caller without a reusable address keeps the single-access helper ordinary.
+text = Path(source).read_text() + """
+define void @isolated() nounwind {
+  call fastcc void @fast_device()
+  ret void
+}
+"""
+ir = directory / 'isolated.ll'
+ir.write_text(text)
+prepared = subprocess.check_output(
+    [llc, '-mattr=+alternate-regs', '-verify-machineinstrs',
+     '-stop-before=irtranslator', str(ir), '-o', '-'], text=True)
+assert 'define internal fastcc void @fast_device()' in prepared
