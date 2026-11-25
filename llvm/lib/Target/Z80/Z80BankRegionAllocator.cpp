@@ -92,7 +92,6 @@ public:
 bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   if (!ST.useAlternateRegs() || !MF.getProperties().hasTracksLiveness() ||
-      MF.getFunction().hasFnAttribute("interrupt") ||
       MF.getFunction().hasFnAttribute(Attribute::Naked) ||
       MF.getFunction().getCallingConv() == CallingConv::PreserveAll)
     return false;
@@ -105,6 +104,21 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
   // If AF' has no storage users, it can hold A while the other bank executes
   // a region that neither reads nor writes flags. Calls are region boundaries.
   bool FreeAF = !MF.getRegInfo().isPhysRegUsed(Z80::AF_ALT, true);
+  /* Interrupt frames save incoming AF' before any word-load region can use
+     it as scratch. Those saves do not occupy AF' within the handler body. */
+  if (!FreeAF && MF.getFunction().hasFnAttribute("interrupt")) {
+    FreeAF = true;
+    for (const auto &MBB : MF)
+      for (const auto &MI : MBB) {
+        if (MI.getFlag(MachineInstr::FrameSetup) ||
+            MI.getFlag(MachineInstr::FrameDestroy))
+          continue;
+        for (const auto &MO : MI.operands())
+          if (MO.isReg() && MO.getReg() &&
+              TRI.regsOverlap(MO.getReg(), Z80::AF_ALT))
+            FreeAF = false;
+      }
+  }
   bool Changed = false;
   SmallPtrSet<MachineInstr *, 8> Entries, Exits;
   // Adjacent operations already allocated to the alternate bank share one

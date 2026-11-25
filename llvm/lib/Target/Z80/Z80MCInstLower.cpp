@@ -112,6 +112,31 @@ void Z80MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
 
 void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
   unsigned Opc = MI->getOpcode();
+  if (Opc == Z80::BANK_PUSH24 || Opc == Z80::BANK_POP24 ||
+      Opc == Z80::BANK_PUSH16AF || Opc == Z80::BANK_POP16AF ||
+      Opc == Z80::BANK_PUSH24AF || Opc == Z80::BANK_POP24AF) {
+    bool Pair = Opc == Z80::BANK_PUSH24 || Opc == Z80::BANK_POP24;
+    bool Push = Opc == Z80::BANK_PUSH24 || Opc == Z80::BANK_PUSH16AF ||
+                Opc == Z80::BANK_PUSH24AF;
+    bool Wide = Pair || Opc == Z80::BANK_PUSH24AF || Opc == Z80::BANK_POP24AF;
+    MCInst Exchange;
+    Exchange.setOpcode(Pair ? Z80::EXX24 : Z80::EXAF);
+    EmitToStreamer(*OutStreamer, Exchange);
+    MCInst Stack;
+    if (Pair) {
+      Stack.setOpcode(Push ? Z80::PUSH24r : Z80::POP24r);
+      MCRegister R = MI->getOperand(0).getReg();
+      Stack.addOperand(MCOperand::createReg(R == Z80::UHL_ALT   ? Z80::UHL
+                                            : R == Z80::UDE_ALT ? Z80::UDE
+                                                                : Z80::UBC));
+    } else {
+      Stack.setOpcode(Push ? (Wide ? Z80::PUSH24AF : Z80::PUSH16AF)
+                           : (Wide ? Z80::POP24AF : Z80::POP16AF));
+    }
+    EmitToStreamer(*OutStreamer, Stack);
+    EmitToStreamer(*OutStreamer, Exchange);
+    return;
+  }
   if (Opc == Z80::SADDSAT8ar || Opc == Z80::SADDSAT8ai ||
       Opc == Z80::SADDSAT8ap) {
     auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {

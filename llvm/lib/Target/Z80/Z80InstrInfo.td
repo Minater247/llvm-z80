@@ -1557,3 +1557,19 @@ let hasSideEffects = 0 in {
     def BANK_LD16or : Pseudo<"", "", "", (outs), (ins off16:$dst, B16:$src)>;
   }
 }
+
+// Alternate-bank stack saves preserve the active bank and flag values.
+let hasSideEffects = 0 in {
+  let mayStore = 1, Defs = [SPL], Uses = [SPL] in
+  def BANK_PUSH24 : Pseudo<"", "", "", (outs), (ins ALT24:$src)>;
+  let mayLoad = 1, Defs = [SPL], Uses = [SPL] in
+  def BANK_POP24 : Pseudo<"", "", "", (outs ALT24:$dst), (ins)>;
+  let mayStore = 1, Defs = [SPS], Uses = [SPS, AF_ALT] in
+  def BANK_PUSH16AF : Pseudo<"", "", "", (outs), (ins)>;
+  let mayLoad = 1, Defs = [SPS, AF_ALT], Uses = [SPS] in
+  def BANK_POP16AF : Pseudo<"", "", "", (outs), (ins)>;
+  let mayStore = 1, Defs = [SPL], Uses = [SPL, AF_ALT] in
+  def BANK_PUSH24AF : Pseudo<"", "", "", (outs), (ins)>;
+  let mayLoad = 1, Defs = [SPL, AF_ALT], Uses = [SPL] in
+  def BANK_POP24AF : Pseudo<"", "", "", (outs), (ins)>;
+}

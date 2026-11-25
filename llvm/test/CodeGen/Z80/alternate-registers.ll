@@ -15,10 +15,15 @@
 ; OFF-NOT: exx
 ; OFF: reti
 ; ON-LABEL: handler:
-; ON: exx
+; Available banks can contain foreground values. This handler only changes
+; primary registers, so it saves those registers directly.
+; ON-NOT: exx
+; ON: push hl
 ; ON: inc hl
-; ON: exx
-; ON: reti
+; ON: pop hl
+; ON-NOT: exx
+; ON: ei
+; ON-NEXT: reti
 
 target triple = "z80"
 @g = global i16 0

@@ -167,5 +167,7 @@ def CSR_Z80_AllRegsAndFlags : CalleeSavedRegs<(add R16, AF)>;
 def CSR_EZ80_AllRegs : CalleeSavedRegs<(add R24, A)>;
 def CSR_EZ80_AllRegs16 : CalleeSavedRegs<(add (sub R24, UHL, UBC), HL, BC, A)>;
 def CSR_EZ80_AllRegsAndFlags : CalleeSavedRegs<(add R24, AF)>;
+def CSR_Z80_Interrupt : CalleeSavedRegs<(add R16, AF, ALT16, AF_ALT)>;
+def CSR_EZ80_Interrupt : CalleeSavedRegs<(add R24, AF, ALT24, AF_ALT)>;
 def CSR_Z80_TIFlags : CalleeSavedRegs<(add I16)>;
 def CSR_EZ80_TIFlags : CalleeSavedRegs<(add I24)>;

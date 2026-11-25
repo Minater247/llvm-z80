@@ -267,7 +267,6 @@ static bool selectBankInstructions(MachineFunction &MF) {
     changed = true;
   }
   if (!ST.useAlternateRegs() || !ST.is16Bit() || ST.hasEZ80Ops() ||
-      MF.getFunction().hasFnAttribute("interrupt") ||
       MF.getFunction().hasFnAttribute(Attribute::Naked) ||
       MF.getFunction().getCallingConv() == CallingConv::PreserveAll)
     return changed;

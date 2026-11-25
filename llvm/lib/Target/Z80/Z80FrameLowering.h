@@ -63,6 +63,8 @@ public:
 
   bool hasFPImpl(const MachineFunction &MF) const override;
   bool isFPSaved(const MachineFunction &MF) const;
+  void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
+                           RegScavenger *RS = nullptr) const override;
   void getCalleeSaves(const MachineFunction &MF,
                      BitVector &SavedRegs) const override;
   bool isProfitableForNoCSROpt(const Function &) const override {
@@ -93,11 +95,6 @@ private:
                             MachineInstr::MIFlag Flag = MachineInstr::NoFlags,
                             bool UnknownOffset = false) const;
 
-  void
-  shadowCalleeSavedRegisters(MachineBasicBlock &MBB,
-                             MachineBasicBlock::iterator MI, const DebugLoc &DL,
-                             MachineInstr::MIFlag Flag,
-                             const std::vector<CalleeSavedInfo> &CSI) const;
 };
 } // End llvm namespace
 

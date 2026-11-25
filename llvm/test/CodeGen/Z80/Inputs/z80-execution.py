@@ -35,6 +35,8 @@ class CPU:
         self.sp = 0xf000
         self.mem = bytearray(rng.randbytes(65536))
         self.cycles = 0
+        self.interrupts_enabled = False
+        self.saved_interrupts_enabled = False
         self.writes = set()
         self.reads = []
 
@@ -288,7 +290,7 @@ class CPU:
                                (4 if old == 128 else 0) | 2 | bool(old))
                 self.cycles += 8
             elif op in ('di', 'ei'):
-                self.interrupts_enabled = op == 'ei'
+                self.interrupts_enabled = self.saved_interrupts_enabled = op == 'ei'
                 self.cycles += 4
             elif op == 'out':
                 assert args[0] == '(c)', ('Unsupported output port', args)
@@ -345,9 +347,11 @@ class CPU:
                     self.calls += 1
                     self.max_call_depth = max(self.max_call_depth, len(returns))
                 self.cycles += 17 if take else 10
-            elif op == 'ret':
+            elif op in ('ret', 'reti', 'retn'):
                 assert not args, ('Unsupported conditional return', args)
-                self.cycles += 10
+                self.cycles += 10 if op == 'ret' else 14
+                if op != 'ret':
+                    self.interrupts_enabled = self.saved_interrupts_enabled
                 if returns:
                     pc = self.read('(sp)', 2)
                     assert pc == returns.pop(), 'Corrupted return address'

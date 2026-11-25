@@ -142,9 +142,9 @@ public:
 
 bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
-  // An interrupt handler may already be storing the interrupted main bank in
-  // this bank. Preserve-all functions likewise must not acquire new clobbers.
-  if (!ST.useAlternateRegs() || MF.getFunction().hasFnAttribute("interrupt") ||
+  // Interrupt frames preserve allocated bank registers. Preserve-all functions
+  // must not acquire clobbers outside their existing calling convention.
+  if (!ST.useAlternateRegs() ||
       MF.getFunction().hasFnAttribute(Attribute::Naked) ||
       MF.getFunction().getCallingConv() == CallingConv::PreserveAll)
     return false;

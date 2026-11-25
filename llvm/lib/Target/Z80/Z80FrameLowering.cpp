@@ -58,6 +58,30 @@ bool Z80FrameLowering::isFPSaved(const MachineFunction &MF) const {
   return hasFP(MF) && MF.getInfo<Z80MachineFunctionInfo>()->getUsesAltFP() ==
                           Z80MachineFunctionInfo::AFPM_None;
 }
+static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI);
+
+void Z80FrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                          BitVector &SavedRegs,
+                                          RegScavenger *RS) const {
+  TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
+  if (!MF.getFunction().hasFnAttribute("interrupt") ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return;
+  /* Frame setup and late scratch expansion run after allocation. Preserve
+     their possible clobbers as well as the explicitly allocated registers.
+     The dedicated IX save remains the responsibility of frame lowering. */
+  SavedRegs.set(Z80::AF);
+  if (hasEmptyFrame(MF, {}))
+    MF.getInfo<Z80MachineFunctionInfo>()->setHasEmptyFrame();
+  else {
+    SavedRegs.set(Is24Bit ? Z80::UHL : Z80::HL);
+    SavedRegs.set(Is24Bit ? Z80::UIY : Z80::IY);
+  }
+  for (MCPhysReg R : TRI->getIntraCallClobberedRegs(&MF))
+    if (R == Z80::AF_ALT && STI.useAlternateRegs())
+      SavedRegs.set(R);
+}
+
 void Z80FrameLowering::getCalleeSaves(const MachineFunction &MF,
                                     BitVector &SavedRegs) const {
   TargetFrameLowering::getCalleeSaves(MF, SavedRegs);
@@ -235,7 +259,9 @@ void Z80FrameLowering::emitPrologue(MachineFunction &MF,
       return TRI->regsOverlap(Reg, LiveIn.PhysReg);
     });
   };
-  bool PreserveIndexArgument = !Is24Bit && LiveAtEntry(ScratchReg);
+  bool PreserveIndexArgument = !Is24Bit &&
+                               !MF.getFunction().hasFnAttribute("interrupt") &&
+                               LiveAtEntry(ScratchReg);
   if (PreserveIndexArgument)
     ScratchReg = Z80::HL;
 
@@ -471,47 +497,12 @@ void Z80FrameLowering::emitEpilogue(MachineFunction &MF,
   }
 }
 
-// Only non-nested non-nmi interrupts may use an explicitly available bank.
-static bool shouldUseShadow(const MachineFunction &MF) {
-  const Function &F = MF.getFunction();
-  return MF.getSubtarget<Z80Subtarget>().useAlternateRegs() &&
-         F.getFnAttribute("interrupt").getValueAsString() == "Generic";
-}
-
-static MachineInstr& setImplicitUsesUndef(MachineInstr &MI) {
-  for (MachineOperand &MO : MI.implicit_operands())
-    if (MO.isReg() && MO.isUse())
-      MO.setIsUndef();
-  return MI;
-}
-
-void Z80FrameLowering::shadowCalleeSavedRegisters(
-    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, const DebugLoc &DL,
-    MachineInstr::MIFlag Flag, const std::vector<CalleeSavedInfo> &CSI) const {
-  assert(shouldUseShadow(*MBB.getParent()) &&
-         "Can't use shadow registers in this function.");
-  bool SaveAF = false, SaveG = false;
-  for (unsigned i = 0, e = CSI.size(); i != e; ++i) {
-    unsigned Reg = CSI[i].getReg();
-    if (Reg == Z80::AF)
-      SaveAF = true;
-    else if (Z80::G24RegClass.contains(Reg) || Z80::G16RegClass.contains(Reg))
-      SaveG = true;
-  }
-  if (SaveG)
-    setImplicitUsesUndef(
-        *BuildMI(MBB, MI, DL, TII.get(Is24Bit ? Z80::EXX24 : Z80::EXX16))
-             .setMIFlag(Flag));
-  if (SaveAF)
-    setImplicitUsesUndef(
-        *BuildMI(MBB, MI, DL, TII.get(Z80::EXAF)).setMIFlag(Flag));
-}
-
 static Z80MachineFunctionInfo::AltFPMode
 shouldUseAltFP(MachineFunction &MF, MCRegister AltFPReg,
                const TargetRegisterInfo *TRI) {
   MachineFrameInfo& MFI = MF.getFrameInfo();
-  if (MF.getFunction().hasOptSize() || MFI.hasVarSizedObjects() ||
+  if (MF.getFunction().hasFnAttribute("interrupt") ||
+      MF.getFunction().hasOptSize() || MFI.hasVarSizedObjects() ||
       MF.getTarget().Options.DisableFramePointerElim(MF))
     return Z80MachineFunctionInfo::AFPM_None;
   if (!MF.getRegInfo().isPhysRegUsed(AltFPReg))
@@ -618,15 +609,17 @@ static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   const auto &TRI = *ST.getRegisterInfo();
   const auto &TII = *ST.getInstrInfo();
-  /* Alternate callee saves use balanced stack operations without an address
-     base. They do not require a frame pointer when no frame objects remain. */
-  if (llvm::any_of(CSI, [](const CalleeSavedInfo &C) {
-        return !Z80::ALT16RegClass.contains(C.getReg());
-      }) || MFI.hasVarSizedObjects() ||
-      MFI.hasOpaqueSPAdjustment() || MFI.isFrameAddressTaken() ||
-      MFI.isReturnAddressTaken() || MFI.hasStackMap() || MFI.hasPatchPoint() ||
-      F.isVarArg() || F.hasOptNone() || F.hasFnAttribute(Attribute::Naked) ||
-      F.hasFnAttribute("interrupt") ||
+  /* Bank-state and interrupt callee saves use balanced stack operations
+     without an address base. They need no frame pointer when no frame objects
+     remain. */
+  if ((!F.hasFnAttribute("interrupt") &&
+       llvm::any_of(CSI, [](const CalleeSavedInfo &C) {
+         return !Z80::ALT16RegClass.contains(C.getReg());
+       })) ||
+      MFI.hasVarSizedObjects() || MFI.hasOpaqueSPAdjustment() ||
+      MFI.isFrameAddressTaken() || MFI.isReturnAddressTaken() ||
+      MFI.hasStackMap() || MFI.hasPatchPoint() || F.isVarArg() ||
+      F.hasOptNone() || F.hasFnAttribute(Attribute::Naked) ||
       F.hasFnAttribute("static_stack_needs_ix") || MF.needsFrameMoves() ||
       MF.getTarget().Options.DisableFramePointerElim(MF))
     return false;
@@ -673,18 +666,8 @@ bool Z80FrameLowering::assignCalleeSavedSpillSlots(
     FuncInfo.setUsesAltFP(shouldUseAltFP(MF, Is24Bit ? Z80::UIY : Z80::IY, TRI));
   MF.getRegInfo().freezeReservedRegs();
 
-  bool UseShadow = shouldUseShadow(MF);
-  unsigned CalleeSavedFrameSize = isFPSaved(MF) ? SlotSize : 0;
-  for (unsigned i = CSI.size(); i != 0; --i) {
-    unsigned Reg = CSI[i - 1].getReg();
-
-    // Non-index registers can be spilled to shadow registers.
-    if (UseShadow && !Z80::I24RegClass.contains(Reg) &&
-        !Z80::I16RegClass.contains(Reg))
-      continue;
-
-    CalleeSavedFrameSize += SlotSize;
-  }
+  unsigned CalleeSavedFrameSize =
+      (isFPSaved(MF) ? SlotSize : 0) + CSI.size() * SlotSize;
   FuncInfo.setCalleeSavedFrameSize(CalleeSavedFrameSize);
 
   return true;
@@ -695,17 +678,9 @@ bool Z80FrameLowering::spillCalleeSavedRegisters(
     ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
   const MachineFunction &MF = *MBB.getParent();
   const MachineRegisterInfo &MRI = MF.getRegInfo();
-  bool UseShadow = shouldUseShadow(MF);
   DebugLoc DL = MBB.findDebugLoc(MI);
-  if (UseShadow)
-    shadowCalleeSavedRegisters(MBB, MI, DL, MachineInstr::FrameSetup, CSI);
   for (unsigned i = CSI.size(); i != 0; --i) {
     unsigned Reg = CSI[i - 1].getReg();
-
-    // Non-index registers can be spilled to shadow registers.
-    if (UseShadow && !Z80::I24RegClass.contains(Reg) &&
-        !Z80::I16RegClass.contains(Reg))
-      continue;
 
     bool isLiveIn = MRI.isLiveIn(Reg);
     if (!isLiveIn)
@@ -728,8 +703,14 @@ bool Z80FrameLowering::spillCalleeSavedRegisters(
     // passed in callee saved registers.
     // Omitting the kill flags is conservatively correct even if the live-in
     // is not used after all.
-    if (Z80::ALT16RegClass.contains(Reg))
-      BuildMI(MBB, MI, DL, TII.get(Z80::BANK_PUSH16))
+    if (Reg == Z80::AF_ALT)
+      BuildMI(MBB, MI, DL,
+              TII.get(Is24Bit ? Z80::BANK_PUSH24AF : Z80::BANK_PUSH16AF))
+          .setMIFlag(MachineInstr::FrameSetup);
+    else if (Z80::ALT16RegClass.contains(Reg) ||
+             Z80::ALT24RegClass.contains(Reg))
+      BuildMI(MBB, MI, DL,
+              TII.get(Is24Bit ? Z80::BANK_PUSH24 : Z80::BANK_PUSH16))
           .addReg(Reg, getKillRegState(CanKill))
           .setMIFlag(MachineInstr::FrameSetup);
     else if (Reg == Z80::AF)
@@ -746,18 +727,18 @@ bool Z80FrameLowering::restoreCalleeSavedRegisters(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
     MutableArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
   const MachineFunction &MF = *MBB.getParent();
-  bool UseShadow = shouldUseShadow(MF);
   DebugLoc DL = MBB.findDebugLoc(MI);
   for (unsigned i = 0, e = CSI.size(); i != e; ++i) {
     unsigned Reg = CSI[i].getReg();
 
-    // Non-index registers can be spilled to shadow registers.
-    if (UseShadow && !Z80::I24RegClass.contains(Reg) &&
-        !Z80::I16RegClass.contains(Reg))
-      continue;
-
-    if (Z80::ALT16RegClass.contains(Reg))
-      BuildMI(MBB, MI, DL, TII.get(Z80::BANK_POP16), Reg)
+    if (Reg == Z80::AF_ALT)
+      BuildMI(MBB, MI, DL,
+              TII.get(Is24Bit ? Z80::BANK_POP24AF : Z80::BANK_POP16AF))
+          .setMIFlag(MachineInstr::FrameDestroy);
+    else if (Z80::ALT16RegClass.contains(Reg) ||
+             Z80::ALT24RegClass.contains(Reg))
+      BuildMI(MBB, MI, DL, TII.get(Is24Bit ? Z80::BANK_POP24 : Z80::BANK_POP16),
+              Reg)
           .setMIFlag(MachineInstr::FrameDestroy);
     else if (Reg == Z80::AF)
       BuildMI(MBB, MI, DL, TII.get(Is24Bit ? Z80::POP24AF : Z80::POP16AF))
@@ -766,8 +747,6 @@ bool Z80FrameLowering::restoreCalleeSavedRegisters(
       BuildMI(MBB, MI, DL, TII.get(Is24Bit ? Z80::POP24r : Z80::POP16r), Reg)
           .setMIFlag(MachineInstr::FrameDestroy);
   }
-  if (UseShadow)
-    shadowCalleeSavedRegisters(MBB, MI, DL, MachineInstr::FrameDestroy, CSI);
   return true;
 }
 

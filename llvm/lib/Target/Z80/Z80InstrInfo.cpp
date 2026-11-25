@@ -58,17 +58,23 @@ int Z80InstrInfo::getSPAdjust(const MachineInstr &MI) const {
   case Z80::POP16r:
   case Z80::POP16AF:
   case Z80::BANK_POP16:
+  case Z80::BANK_POP16AF:
     return 2;
   case Z80::POP24r:
   case Z80::POP24AF:
+  case Z80::BANK_POP24:
+  case Z80::BANK_POP24AF:
     return 3;
   case Z80::PUSH16r:
   case Z80::PUSH16AF:
   case Z80::BANK_PUSH16:
+  case Z80::BANK_PUSH16AF:
   case Z80::PEA16o:
     return -2;
   case Z80::PUSH24r:
   case Z80::PUSH24AF:
+  case Z80::BANK_PUSH24:
+  case Z80::BANK_PUSH24AF:
   case Z80::PEA24o:
     return -3;
   }
@@ -225,6 +231,12 @@ Z80InstrInfo::getEmissionPseudoSize(const MachineInstr &MI) const {
   case Z80::BANK_BIT8pb:
   case Z80::BANK_LD8pi:
     return 4;
+  case Z80::BANK_PUSH24:
+  case Z80::BANK_POP24:
+  case Z80::BANK_PUSH16AF:
+  case Z80::BANK_POP16AF:
+  case Z80::BANK_PUSH24AF:
+  case Z80::BANK_POP24AF:
   case Z80::BANK_INC16:
   case Z80::BANK_PUSH16:
   case Z80::BANK_POP16:

@@ -1,0 +1,70 @@
+# RUN: llc -start-before=prologepilog -mattr=+alternate-regs -verify-machineinstrs %s -o %t.s
+# RUN: FileCheck %s < %t.s
+# RUN: %python %S/Inputs/interrupt-bank-preservation.py %t.s
+--- |
+  target triple = "z80"
+  define void @bank_irq() nounwind "interrupt"="Generic" { ret void }
+  define void @read_irq() nounwind "interrupt"="Generic" { ret void }
+  define void @advance_irq() nounwind "interrupt"="Generic" { ret void }
+...
+---
+name: bank_irq
+tracksRegLiveness: true
+# Explicit bank operands and late word-transfer scratch both need preservation.
+# CHECK-LABEL: bank_irq:
+# CHECK: ex af, af'
+# CHECK-NEXT: push af
+# CHECK-NEXT: ex af, af'
+# CHECK: exx
+# CHECK-NEXT: push bc
+# CHECK-NEXT: exx
+# CHECK: ei
+# CHECK-NEXT: reti
+body: |
+  bb.0:
+    liveins: $de, $a
+    $bc_alt = ALT_SAVE16 $de
+    $a_alt = ALT_SAVE8 $a
+    $hl = ALT_LOAD16 $bc_alt
+    LD16mr 20736, $hl :: (store (s16))
+    EI_RETI
+...
+---
+name: read_irq
+tracksRegLiveness: true
+# An incoming live A needs AF' scratch during the late banked read.
+# CHECK-LABEL: read_irq:
+# CHECK: ex af, af'
+# CHECK-NEXT: push af
+# CHECK: ld a, (bc)
+# CHECK-NEXT: exx
+# CHECK-NEXT: ld b, a
+# CHECK-NEXT: ex af, af'
+body: |
+  bb.0:
+    liveins: $de, $a
+    $bc_alt = ALT_SAVE16 $de
+    $hl = ALT_LOAD16 $bc_alt
+    $b = LD8gp $hl :: (load (s8))
+    LD8ma 20739, implicit $a :: (store (s8))
+    $a = LD8gg $b
+    LD8ma 20738, implicit $a :: (store (s8))
+    EI_RETI
+...
+---
+name: advance_irq
+tracksRegLiveness: true
+# A modified resident pair can execute directly in its bank.
+# CHECK-LABEL: advance_irq:
+# CHECK: inc bc
+body: |
+  bb.0:
+    liveins: $de
+    $bc_alt = ALT_SAVE16 $de
+    $hl = ALT_LOAD16 $bc_alt
+    $hl = INC16r $hl
+    $bc_alt = ALT_SAVE16 $hl
+    $hl = ALT_LOAD16 $bc_alt
+    LD16mr 20740, $hl :: (store (s16))
+    EI_RETI
+...

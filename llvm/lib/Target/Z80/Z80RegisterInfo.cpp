@@ -133,6 +133,12 @@ unsigned Z80RegisterInfo::getRegPressureLimit(const TargetRegisterClass *RC,
 
 const MCPhysReg *
 Z80RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+  if (MF->getFunction().hasFnAttribute("interrupt")) {
+    if (MF->getSubtarget<Z80Subtarget>().useAlternateRegs())
+      return Is24Bit ? CSR_EZ80_Interrupt_SaveList : CSR_Z80_Interrupt_SaveList;
+    return Is24Bit ? CSR_EZ80_AllRegsAndFlags_SaveList
+                   : CSR_Z80_AllRegsAndFlags_SaveList;
+  }
   if (!Is24Bit && MF->getFunction().hasFnAttribute("z80-address-arguments"))
     return MF->getFunction()
                    .getFnAttribute("z80-address-arguments")
