@@ -12,16 +12,19 @@
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <memory>
 
 using namespace llvm;
+using namespace llvm::PatternMatch;
 
 static cl::opt<bool> CachePrivateMemory(
     "z80-cache-private-memory", cl::Hidden, cl::init(true),
@@ -43,12 +46,87 @@ public:
 };
 } // namespace
 
+/// Store only the changed byte of a private word update. The preserved byte
+/// must come from a same-block load of that word, with no intervening write
+/// to it or opaque operation. Volatile, atomic and escaping objects retain
+/// their full accesses.
+static bool narrowPrivateWordStores(Module &M) {
+  bool Changed = false;
+  for (GlobalVariable &G : M.globals()) {
+    if (!G.hasLocalLinkage() || G.isConstant() || G.isThreadLocal() ||
+        G.getAddressSpace() || !G.getValueType()->isIntegerTy(16))
+      continue;
+    SmallVector<StoreInst *, 8> Stores;
+    bool Private = true;
+    for (User *U : G.users()) {
+      if (auto *L = dyn_cast<LoadInst>(U))
+        Private &= L->isSimple() && L->getType()->isIntegerTy(16);
+      else if (auto *S = dyn_cast<StoreInst>(U)) {
+        Private &= S->isSimple() && S->getPointerOperand() == &G &&
+                   S->getValueOperand()->getType()->isIntegerTy(16);
+        Stores.push_back(S);
+      } else
+        Private = false;
+    }
+    if (!Private)
+      continue;
+    for (StoreInst *S : Stores) {
+      if (S->getFunction()->hasOptNone() ||
+          S->getFunction()->hasFnAttribute(Attribute::Naked))
+        continue;
+      Value *Old = nullptr, *New = nullptr;
+      ConstantInt *Keep = nullptr, *Replace = nullptr;
+      if (!match(S->getValueOperand(),
+                 m_c_Or(m_c_And(m_CombineAnd(m_Value(Old),
+                                            m_Load(m_Specific(&G))),
+                                 m_ConstantInt(Keep)),
+                        m_c_And(m_Value(New), m_ConstantInt(Replace)))))
+        continue;
+      auto *L = dyn_cast<LoadInst>(Old);
+      if (!L || L->getPointerOperand() != &G ||
+          L->getParent() != S->getParent() || !L->comesBefore(S) ||
+          (Keep->getZExtValue() != 0xff00 && Keep->getZExtValue() != 0xff) ||
+          (Keep->getValue() ^ Replace->getValue()) != 0xffff)
+        continue;
+      bool Safe = true;
+      unsigned Budget = 64;
+      for (auto I = std::next(L->getIterator()); I != S->getIterator(); ++I) {
+        if (!Budget-- || isa<CallBase, FenceInst, AtomicRMWInst,
+                             AtomicCmpXchgInst>(*I) ||
+            (isa<LoadInst>(*I) && cast<LoadInst>(*I).isAtomic()) ||
+            (isa<StoreInst>(*I) &&
+             (cast<StoreInst>(*I).isAtomic() ||
+              getUnderlyingObject(cast<StoreInst>(*I).getPointerOperand()) == &G))) {
+          Safe = false;
+          break;
+        }
+      }
+      if (!Safe)
+        continue;
+      IRBuilder<> B(S);
+      bool High = Keep->getZExtValue() == 0xff;
+      Value *Pointer = &G;
+      unsigned Offset = High == M.getDataLayout().isLittleEndian();
+      if (Offset)
+        Pointer = B.CreateConstGEP1_32(B.getInt8Ty(), Pointer, Offset);
+      if (High)
+        New = B.CreateLShr(New, 8);
+      auto *Narrow = B.CreateStore(B.CreateTrunc(New, B.getInt8Ty()), Pointer);
+      Narrow->setAlignment(commonAlignment(S->getAlign(), Offset));
+      S->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 /// Keep nonescaping byte globals in SSA within loops. Known direct calls
 /// synchronize only the globals they read or write; unknown calls synchronize
 /// every cached value. Volatile and atomic objects retain their accesses.
 bool Z80PrivateMemory::runOnModule(Module &M) {
   if (!CachePrivateMemory)
     return false;
+  bool Changed = narrowPrivateWordStores(M);
   DenseMap<Function *, SmallVector<CallInst *, 8>> Calls;
   SmallPtrSet<Function *, 16> Unsupported;
   for (Function &F : M)
@@ -65,7 +143,6 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
           Calls[&F].push_back(cast<CallInst>(CB));
       }
     }
-  bool Changed = false;
   DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
   DenseMap<Function *, std::unique_ptr<LoopInfo>> Loops;
   DenseMap<Function *, std::unique_ptr<BranchProbabilityInfo>> Probabilities;
