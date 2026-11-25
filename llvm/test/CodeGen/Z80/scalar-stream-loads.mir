@@ -6,6 +6,9 @@
   define void @scalar_stream() { ret void }
   define void @live_accumulator() { ret void }
   define void @word_assembly() { ret void }
+  define void @copied_post_stream() { ret void }
+  define void @copied_word_assembly() { ret void }
+  define void @page_stream() { ret void }
 ...
 ---
 name: scalar_stream
@@ -80,3 +83,89 @@ body: |
 # CHECK: %1.sub_high:g16 = LD8gp
 # CHECK: %2.sub_low:g16 = LD8gp
 # CHECK: %2.sub_high:g16 = LD8gp
+---
+name: copied_post_stream
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %1:a16 = COPY $bc
+    %2:g8 = LD8gp %0 :: (load (s8))
+    LD8pg %1, %2 :: (store (s8))
+    %0 = INC16r %0
+    %3:g8 = LD8gp %0 :: (load (s8))
+    LD8pg %1, %3 :: (store (s8))
+    %0 = INC16r %0
+    %4:a16 = COPY %0
+    early-clobber %5:g8, %4:a16 = LD8_POST16 %4 :: (load (s8))
+    LD8pg %1, %5 :: (store (s8))
+    $hl = COPY %4
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+# CHECK-LABEL: name: copied_post_stream
+# CHECK: $a = BANK_LD8ap %0
+# CHECK: $a = BANK_LD8ap %0
+# CHECK: early-clobber $a, %4:b16 = BANK_LD8A_POST16 %4
+# CHECK-NEXT: %5:g8 = COPY killed $a
+# RESERVED-LABEL: name: copied_post_stream
+# RESERVED: early-clobber %5:g8, %4:a16 = LD8_POST16 %4
+
+---
+name: copied_word_assembly
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de
+    %0:a16 = COPY $de
+    %3:g8 = LD8gp %0 :: (load (s8))
+    undef %1.sub_low:g16 = COPY %3
+    %0 = INC16r %0
+    %4:g8 = LD8gp %0 :: (load (s8))
+    %1.sub_high:g16 = COPY %4
+    %0 = INC16r %0
+    %5:g8 = LD8gp %0 :: (load (s8))
+    undef %2.sub_low:g16 = COPY %5
+    %0 = INC16r %0
+    %6:g8 = LD8gp %0 :: (load (s8))
+    %2.sub_high:g16 = COPY %6
+    $de = COPY %1
+    $hl = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $de, implicit $hl
+...
+# CHECK-LABEL: name: copied_word_assembly
+# CHECK-COUNT-4: = LD8{{[gr]}}p
+# RESERVED-LABEL: name: copied_word_assembly
+# RESERVED-COUNT-4: = LD8{{[gr]}}p
+
+---
+name: page_stream
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %1:a16 = COPY $bc
+    %2:g8 = LD8gp %0 :: (load (s8))
+    LD8pg %1, %2 :: (store (s8))
+    %0.sub_low = INC8r %0.sub_low, implicit-def dead $f
+    %3:g8 = LD8gp %0 :: (load (s8))
+    LD8pg %1, %3 :: (store (s8))
+    %0.sub_low = INC8r %0.sub_low, implicit-def dead $f
+    %4:g8 = LD8gp %0 :: (load (s8))
+    LD8pg %1, %4 :: (store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+# CHECK-LABEL: name: page_stream
+# CHECK-NOT: LD8gp
+# CHECK: $a = LD8ap %0
+# CHECK-NEXT: %2:g8 = COPY killed $a
+# CHECK: $a = LD8ap %0
+# CHECK: $a = LD8ap %0
+# RESERVED-LABEL: name: page_stream
+# RESERVED: %2:g8 = LD8gp
+# RESERVED: %3:g8 = LD8gp
+# RESERVED: %4:g8 = LD8gp

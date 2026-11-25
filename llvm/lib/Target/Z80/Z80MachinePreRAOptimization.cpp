@@ -325,31 +325,78 @@ static bool selectBankInstructions(MachineFunction &MF) {
     Live.addLiveOuts(MBB);
     for (auto &MI : llvm::reverse(MBB)) {
       Live.stepBackward(MI);
-      if (MI.getOpcode() == Z80::INC16r)
+      if (MI.getOpcode() == Z80::INC16r ||
+          MI.getOpcode() == Z80::INCL16 ||
+          (MI.getOpcode() == Z80::INC8r &&
+           MI.getOperand(0).getSubReg() == Z80::sub_low))
         Advanced.insert(MI.getOperand(0).getReg());
-      if (MI.getOpcode() == Z80::LD8gp && !MI.isBundled() &&
-          Live.available(Z80::A) && MI.getOperand(1).getReg().isVirtual() &&
-          !MI.getOperand(1).getSubReg() &&
+      bool Post = MI.getOpcode() == Z80::LD8_POST16;
+      unsigned PointerOp = Post ? 2 : 1;
+      if ((MI.getOpcode() == Z80::LD8gp || Post) && !MI.isBundled() &&
+          Live.available(Z80::A) && MI.getOperand(PointerOp).getReg().isVirtual() &&
+          !MI.getOperand(PointerOp).getSubReg() &&
           MI.getOperand(0).getReg().isVirtual() &&
           !MI.getOperand(0).getSubReg()) {
+        Register Value = MI.getOperand(0).getReg();
+        if (llvm::any_of(MRI.reg_nodbg_instructions(Value),
+                         [&](const MachineInstr &Use) {
+              return Use.isCopy() && Use.getOperand(1).getReg() == Value &&
+                     Use.getOperand(0).getSubReg();
+            }))
+          continue;
         Loads.push_back(&MI);
-        ++LoadCounts[MI.getOperand(1).getReg()];
+        Register Pointer = MI.getOperand(PointerOp).getReg();
+        ++LoadCounts[Pointer];
+        if (Post)
+          Advanced.insert(Pointer);
       }
     }
   }
+  /* A copied cursor and a fused postincrement still belong to the same
+     access stream. Count nearby whole-pair copies before choosing load forms;
+     otherwise fusion can strand the remaining accesses in HL/index classes. */
+  DenseMap<Register, unsigned> StreamLoads;
+  for (auto [Pointer, Count] : LoadCounts) {
+    SmallDenseSet<Register, 8> Neighbors;
+    Neighbors.insert(Pointer);
+    unsigned Budget = 32;
+    bool Steps = Advanced.contains(Pointer);
+    for (const auto &MI : MRI.reg_nodbg_instructions(Pointer)) {
+      if (!Budget--)
+        break;
+      if (!MI.isFullCopy() || MI.getOperand(1).isUndef())
+        continue;
+      Register Other = MI.getOperand(MI.getOperand(0).getReg() == Pointer ? 1 : 0)
+                           .getReg();
+      if (Other.isVirtual() && Neighbors.insert(Other).second) {
+        Count += LoadCounts.lookup(Other);
+        Steps |= Advanced.contains(Other);
+      }
+    }
+    if (Steps)
+      StreamLoads[Pointer] = Count;
+  }
   SmallDenseSet<Register, 16> Widened;
   for (auto *MI : Loads) {
-    Register Pointer = MI->getOperand(1).getReg();
-    if (!ScalarStreamLoads || !Advanced.contains(Pointer) ||
-        LoadCounts.lookup(Pointer) < 3)
+    bool Post = MI->getOpcode() == Z80::LD8_POST16;
+    Register Pointer = MI->getOperand(Post ? 2 : 1).getReg();
+    if (!ScalarStreamLoads || StreamLoads.lookup(Pointer) < 3)
       continue;
     auto &MBB = *MI->getParent();
-    BuildMI(MBB, MI, MI->getDebugLoc(), TII->get(Z80::LD8ap), Z80::A)
-        .add(MI->getOperand(1))
+    auto Load = BuildMI(MBB, MI, MI->getDebugLoc(),
+                        TII->get(Post ? Z80::LD8A_POST16 : Z80::LD8ap));
+    Load.addReg(Z80::A, RegState::Define | (Post ? RegState::EarlyClobber : 0));
+    if (Post) {
+      Load.add(MI->getOperand(1));
+      Widened.insert(MI->getOperand(1).getReg());
+    }
+    Load.add(MI->getOperand(Post ? 2 : 1))
         .cloneMemRefs(*MI)
         .setMIFlags(MI->getFlags());
+    auto Result = MI->getOperand(0);
+    Result.setIsEarlyClobber(false);
     BuildMI(MBB, MI, MI->getDebugLoc(), TII->get(TargetOpcode::COPY))
-        .add(MI->getOperand(0))
+        .add(Result)
         .addReg(Z80::A, RegState::Kill);
     MI->eraseFromParent();
     if (Pointer.isVirtual())
