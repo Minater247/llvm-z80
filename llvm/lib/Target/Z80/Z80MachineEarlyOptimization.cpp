@@ -16,6 +16,7 @@
 #include "Z80InstrInfo.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineDominators.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -194,6 +195,36 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
+  /* Independent loops need independent initialization lifetimes. PHI
+     elimination otherwise places both sets of copies before their shared
+     branch, making mutually exclusive counters and cursors interfere. Give
+     sibling loop entries their own blocks before those copies are formed. */
+  SmallVector<MachineBasicBlock *, 8> Candidates;
+  for (auto &MBB : MF)
+    if (llvm::count_if(MBB.successors(), [](const auto *Succ) {
+          return !Succ->empty() && Succ->front().isPHI();
+        }) > 1)
+      Candidates.push_back(&MBB);
+  if (Candidates.empty())
+    return Changed;
+  MachineDominatorTree DomTree(MF);
+  MachineLoopInfo Loops(DomTree);
+  SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 16> Entries;
+  for (auto *Entry : Candidates) {
+    auto &MBB = *Entry;
+    SmallVector<MachineBasicBlock *, 4> Headers;
+    for (auto *Succ : MBB.successors()) {
+      auto *Loop = Loops.getLoopFor(Succ);
+      if (Loop && Loop->getHeader() == Succ && !Loop->contains(&MBB) &&
+          !Succ->empty() && Succ->front().isPHI())
+        Headers.push_back(Succ);
+    }
+    if (Headers.size() > 1 && Entries.size() + Headers.size() <= 16)
+      for (auto *Header : Headers)
+        Entries.emplace_back(&MBB, Header);
+  }
+  for (auto [Entry, Header] : Entries)
+    Changed |= Entry->SplitCriticalEdge(Header, *this) != nullptr;
   return Changed;
 }
 

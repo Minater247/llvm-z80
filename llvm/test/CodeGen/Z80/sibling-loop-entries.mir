@@ -1,0 +1,61 @@
+# RUN: llc -run-pass=z80-machine-early-opt -verify-machineinstrs %s -o %t.mir
+# RUN: FileCheck %s < %t.mir
+# RUN: %python %S/Inputs/sibling-loop-entries.py llc %s %t.dir
+--- |
+  target triple = "z80"
+  define i16 @select_stream(ptr %source, i8 %mode) optsize minsize { ret i16 0 }
+...
+---
+name: select_stream
+tracksRegLiveness: true
+# Each loop initializes its own cursor and count on its incoming edge.
+# CHECK-LABEL: name: select_stream
+# CHECK: bb.0:
+# CHECK: successors: %bb.[[LEFT:[0-9]+]]{{.*}}%bb.[[RIGHT:[0-9]+]]
+# CHECK: bb.[[RIGHT]]:
+# CHECK: successors: %bb.3
+# CHECK: bb.[[LEFT]]:
+# CHECK: successors: %bb.1
+# CHECK: bb.1:
+# CHECK: PHI %0, %bb.[[LEFT]], %{{[0-9]+}}, %bb.1
+# CHECK: PHI %1, %bb.[[LEFT]], %{{[0-9]+}}, %bb.1
+# CHECK: bb.3:
+# CHECK: PHI %0, %bb.[[RIGHT]], %{{[0-9]+}}, %bb.3
+# CHECK: PHI %1, %bb.[[RIGHT]], %{{[0-9]+}}, %bb.3
+body: |
+  bb.0:
+    successors: %bb.1, %bb.3
+    liveins: $de, $a
+    %0:r16 = COPY $de
+    %1:r8 = LD8ri 8
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.3, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    %2:r16 = PHI %0, %bb.0, %4, %bb.1
+    %3:r8 = PHI %1, %bb.0, %5, %bb.1
+    $a = LD8ap %2 :: (load (s8))
+    LD8ma 16384, implicit $a :: (volatile store (s8))
+    %4:r16 = INC16r %2
+    %5:r8 = DEC8r %3, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.2:
+    $hl = COPY %4
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+  bb.3:
+    successors: %bb.3, %bb.4
+    %6:r16 = PHI %0, %bb.0, %8, %bb.3
+    %7:r8 = PHI %1, %bb.0, %9, %bb.3
+    $a = LD8ap %6 :: (load (s8))
+    LD8ma 16385, implicit $a :: (volatile store (s8))
+    %10:r16 = INC16r %6
+    %8:r16 = INC16r %10
+    %9:r8 = DEC8r %7, implicit-def $f
+    JQCC %bb.3, 0, implicit $f
+    JQ %bb.4
+  bb.4:
+    $hl = COPY %8
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
