@@ -46,7 +46,7 @@ ret
         rng = random.Random(724)
         for name in ('low_cursor', 'high_cursor', 'fixed_ports',
                      'runtime_high', 'runtime_low', 'runtime_stores',
-                     'runtime_reads', 'immutable_index', 'adjacent_calls'):
+                     'runtime_reads', 'runtime_accumulator', 'immutable_index', 'adjacent_calls'):
             for value in range(256):
                 cpu = execution.CPU(rng)
                 cpu.put('e', value)
@@ -81,11 +81,12 @@ ret
                     for step in range(4):
                         address = (((value - step) & 255) << 8) | 49
                         assert cpu.reads.count(address) == 1
-                elif name == 'runtime_reads':
-                    result = ((value ^ 90) << 8) | ((value + 3) & 255)
+                elif name in ('runtime_reads', 'runtime_accumulator'):
+                    stride = 2 if name == 'runtime_accumulator' else 1
+                    result = ((value ^ 90) << 8) | ((value + 3 * stride) & 255)
                     assert cpu.get('a') == before[result]
                     for step in range(4):
-                        address = ((value ^ 90) << 8) | ((value + step) & 255)
+                        address = ((value ^ 90) << 8) | ((value + step * stride) & 255)
                         assert cpu.reads.count(address) == 1
                 elif name.startswith('runtime_'):
                     start = ((value ^ 90) << 8) | value

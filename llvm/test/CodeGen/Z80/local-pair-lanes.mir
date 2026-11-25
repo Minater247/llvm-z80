@@ -2,7 +2,8 @@
 # RUN: %python %S/Inputs/local-pair-lanes.py --llc llc --mir %s --work %t
 #
 # Page cursors retain pairs for constant lanes or runtime read/modify/write
-# regions and release them across calls. Either byte lane can change.
+# regions. Runtime byte recurrences retain their pair across calls. Either byte
+# lane can change.
 --- |
   target triple = "z80"
   declare void @opaque()
@@ -15,6 +16,7 @@
   define void @runtime_reads() { ret void }
   define void @immutable_index() { ret void }
   define void @adjacent_calls() { ret void }
+  define void @runtime_accumulator() { ret void }
 ...
 ---
 name: low_cursor
@@ -129,16 +131,12 @@ name: runtime_high
 tracksRegLiveness: true
 # CHECK-LABEL: name: runtime_high
 # CHECK: bb.1:
-# CHECK: [[PAIR:%[0-9]+]].sub_low:r16 = COPY
-# CHECK-NEXT: [[PAIR]].sub_high:r16 = COPY
-# CHECK-NEXT: $a = LD8ap [[PAIR]]
-# CHECK: LD8pa [[PAIR]], $a
-# CHECK-NEXT: [[PAIR]].sub_low:r16 = INC8r [[PAIR]].sub_low
+# CHECK-NEXT: $a = LD8ap %0
+# CHECK: LD8pa %0, $a
+# CHECK-NEXT: %0.sub_low:r16 = INC8r %0.sub_low
 # CHECK: CALL16 @opaque
-# CHECK: [[NEXT:%[0-9]+]].sub_low:r16 = COPY
-# CHECK-NEXT: [[NEXT]].sub_high:r16 = COPY
-# CHECK-NEXT: $a = LD8ap [[NEXT]]
-# CHECK: LD8pa [[NEXT]], $a
+# CHECK-NEXT: $a = LD8ap %0
+# CHECK: LD8pa %0, $a
 body: |
   bb.0:
     successors: %bb.1(0x80000000)
@@ -163,16 +161,12 @@ name: runtime_low
 tracksRegLiveness: true
 # CHECK-LABEL: name: runtime_low
 # CHECK: bb.1:
-# CHECK: [[PAIR:%[0-9]+]].sub_high:r16 = COPY
-# CHECK-NEXT: [[PAIR]].sub_low:r16 = COPY
-# CHECK-NEXT: $a = LD8ap [[PAIR]]
-# CHECK: LD8pa [[PAIR]], $a
-# CHECK-NEXT: [[PAIR]].sub_high:r16 = DEC8r [[PAIR]].sub_high
+# CHECK-NEXT: $a = LD8ap %0
+# CHECK: LD8pa %0, $a
+# CHECK-NEXT: %0.sub_high:r16 = DEC8r %0.sub_high
 # CHECK: CALL16 @opaque
-# CHECK: [[NEXT:%[0-9]+]].sub_high:r16 = COPY
-# CHECK-NEXT: [[NEXT]].sub_low:r16 = COPY
-# CHECK-NEXT: $a = LD8ap [[NEXT]]
-# CHECK: LD8pa [[NEXT]], $a
+# CHECK-NEXT: $a = LD8ap %0
+# CHECK: LD8pa %0, $a
 body: |
   bb.0:
     successors: %bb.1(0x80000000)
@@ -197,13 +191,11 @@ name: runtime_stores
 tracksRegLiveness: true
 # CHECK-LABEL: name: runtime_stores
 # CHECK: bb.1:
-# CHECK: [[FIRST:%[0-9]+]].sub_low:r16 = COPY [[LOW:%[0-9]+]]
-# CHECK-NEXT: [[FIRST]].sub_high:r16 = COPY [[HIGH:%[0-9]+]]
-# CHECK-NEXT: LD8pa [[FIRST]], $a
-# CHECK-NEXT: [[LOW]]:r8 = INC8r [[LOW]]
-# CHECK: [[SECOND:%[0-9]+]].sub_low:r16 = COPY [[LOW]]
-# CHECK-NEXT: [[SECOND]].sub_high:r16 = COPY [[HIGH]]
-# CHECK-NEXT: LD8pa [[SECOND]], $a
+# CHECK: LD8pa %0, $a
+# CHECK-NEXT: %0.sub_low:r16 = INC8r %0.sub_low
+# CHECK: LD8pa %0, $a
+# CHECK: CALL16 @opaque
+# CHECK-NEXT: %0.sub_low:r16 = INC8r %0.sub_low
 body: |
   bb.0:
     successors: %bb.1(0x80000000)
@@ -233,11 +225,9 @@ tracksRegLiveness: true
 # Runtime page bytes retain a streaming pair through consecutive reads.
 # CHECK-LABEL: name: runtime_reads
 # CHECK: bb.1:
-# CHECK: [[PAIR:%[0-9]+]].sub_low:r16 = COPY
-# CHECK-NEXT: [[PAIR]].sub_high:r16 = COPY
-# CHECK-NEXT: $a = LD8ap [[PAIR]]
-# CHECK-NEXT: [[PAIR]].sub_low:r16 = INC8r [[PAIR]].sub_low
-# CHECK-NEXT: $a = LD8ap [[PAIR]]
+# CHECK-NEXT: $a = LD8ap %0
+# CHECK-NEXT: %0.sub_low:r16 = INC8r %0.sub_low
+# CHECK-NEXT: $a = LD8ap %0
 # CHECK: CALL16 @opaque
 body: |
   bb.0:
@@ -318,4 +308,42 @@ body: |
     ST8_ADJ %0, 1, $a :: (volatile store (s8))
     $de = COPY %0
     RET16 implicit-def $sps, implicit $sps, implicit $de
+...
+
+---
+name: runtime_accumulator
+tracksRegLiveness: true
+# The accumulator form is the same byte recurrence as an INC subregister.
+# CHECK-LABEL: name: runtime_accumulator
+# CHECK: bb.1:
+# CHECK-NEXT: $a = LD8ap %0
+# CHECK-NEXT: $a = COPY %0.sub_low
+# CHECK-NEXT: ADD8ai 2
+# CHECK-NEXT: %0.sub_low:r16 = COPY killed $a
+# CHECK-NEXT: $a = LD8ap %0
+# CHECK: CALL16 @opaque
+body: |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $e, $d
+    undef %0.sub_low:r16 = COPY $e
+    %0.sub_high:r16 = COPY $d
+    JQ %bb.1
+  bb.1:
+    $a = LD8ap %0 :: (volatile load (s8))
+    $a = COPY %0.sub_low
+    ADD8ai 2, implicit-def $a, implicit-def dead $f, implicit killed $a
+    %0.sub_low:r16 = COPY killed $a
+    $a = LD8ap %0 :: (volatile load (s8))
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    $a = COPY %0.sub_low
+    ADD8ai 2, implicit-def $a, implicit-def dead $f, implicit killed $a
+    %0.sub_low:r16 = COPY killed $a
+    $a = LD8ap %0 :: (volatile load (s8))
+    $a = COPY %0.sub_low
+    ADD8ai 2, implicit-def $a, implicit-def dead $f, implicit killed $a
+    %0.sub_low:r16 = COPY killed $a
+    $a = LD8ap %0 :: (volatile load (s8))
+    $de = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $de, implicit $a
 ...

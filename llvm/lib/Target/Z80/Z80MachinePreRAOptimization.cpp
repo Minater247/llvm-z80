@@ -1229,6 +1229,27 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
         for (const auto &Use : MO.getParent()->uses())
           if (Use.isReg() && Use.getReg() == R && Use.readsReg())
             FreshVariableDefs = false;
+        /* Byte additions use A before copying their result back into the
+           pair. Follow that bounded accumulator chain so a recurrence keeps
+           its stable lane just like an explicit subregister increment. */
+        if (MO.getParent()->isCopy() &&
+            MO.getParent()->getOperand(1).getReg() == Z80::A) {
+          auto It = MO.getParent()->getIterator();
+          auto Begin = MO.getParent()->getParent()->begin();
+          unsigned Budget = 16;
+          while (It != Begin && Budget--) {
+            --It;
+            if (It->isCall() || It->isInlineAsm() || It->isBundled())
+              break;
+            if (!It->modifiesRegister(Z80::A, MF.getSubtarget().getRegisterInfo()))
+              continue;
+            for (const auto &Use : It->uses())
+              if (Use.isReg() && Use.getReg() == R && Use.readsReg())
+                FreshVariableDefs = false;
+            if (!It->readsRegister(Z80::A, MF.getSubtarget().getRegisterInfo()))
+              break;
+          }
+        }
       } else if (MO.getSubReg() == StableSub) {
         ++StableDefs;
         StableBlock = MO.getParent()->getParent();
@@ -1285,7 +1306,8 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
        constants used as individual bytes or by several blocks, where they
        would otherwise extend pair lifetimes and inhibit rematerialization.
        A nonconstant stable byte pays for separation when several word uses
-       share its lifetime across blocks and variable-byte definitions. */
+       share its lifetime across blocks and independent variable-byte
+       definitions. A recurrence instead benefits from retaining its pair. */
     /* A fresh byte assembled with a hoisted constant is a temporary word,
        rather than a loop-carried counter. Reconstructing that constant keeps
        its pair from spanning calls and other iterations solely for one lane. */
@@ -1295,7 +1317,8 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
         StableValue
             ? ((!ShortUses || MultipleUseBlocks || StableUses || FreshWord) &&
                !(VariableDefs > 1 && FullUses == 1 && !StableUses))
-            : (StableDefs == 1 && VariableDefs > 1 && FullUses > 1 && CrossBlock);
+            : (StableDefs == 1 && VariableDefs > 1 && FullUses > 1 && CrossBlock &&
+               FreshVariableDefs);
     /* Repeated neighboring accesses deliberately share one stable address.
        Rebuilding it at every branch and call defeats that representation;
        leave its whole-pair lifetime for allocation to place or spill. */
