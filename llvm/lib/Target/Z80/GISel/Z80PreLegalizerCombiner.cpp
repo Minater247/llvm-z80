@@ -258,6 +258,116 @@ static bool combineMaskedWordShift(MachineInstr &MI, MachineIRBuilder &Builder,
   return true;
 }
 
+/// Choose the memory operand of commutative byte read/modify/write operations.
+/// Independent read streams can use BC/DE while the writable address occupies
+/// HL. Loaded lookup indices retain their original placement. In functions
+/// with calls, a fixed writable page limits the pair's preservation cost.
+static bool preferReadModifyWriteOperands(MachineFunction &MF) {
+  if (!MF.getSubtarget<Z80Subtarget>().is16Bit())
+    return false;
+  auto &MRI = MF.getRegInfo();
+  GISelValueTracking VT(MF);
+  bool HasCalls = llvm::any_of(MF, [](const MachineBasicBlock &MBB) {
+    return llvm::any_of(MBB,
+                        [](const MachineInstr &MI) { return MI.isCall(); });
+  });
+  bool Changed = false;
+  for (auto &MBB : MF)
+    for (auto &I : MBB) {
+      switch (I.getOpcode()) {
+      case TargetOpcode::G_ADD:
+      case TargetOpcode::G_AND:
+      case TargetOpcode::G_OR:
+      case TargetOpcode::G_XOR:
+      case TargetOpcode::G_SADDSAT:
+        break;
+      default:
+        continue;
+      }
+      if (MRI.getType(I.getOperand(0).getReg()) != LLT::scalar(8))
+        continue;
+      Register LHSReg = I.getOperand(1).getReg();
+      Register RHSReg = I.getOperand(2).getReg();
+      auto *LHS = MRI.getVRegDef(LHSReg);
+      auto *RHS = MRI.getVRegDef(RHSReg);
+      /* A read/modify/write address can share the ALU's memory operand with
+         its following store. Loading the other input through A also leaves
+         its address free to occupy BC or DE instead of an index pair. */
+      auto HasStore = [&](Register Pointer) {
+        unsigned Budget = 16;
+        for (const auto &Use : MRI.use_nodbg_instructions(Pointer)) {
+          if (!Budget--)
+            break;
+          if (Use.getParent() == I.getParent() && Use.mayStore())
+            return true;
+        }
+        return false;
+      };
+      auto IndependentAddress = [&](Register Pointer) {
+        SmallVector<Register, 8> Worklist{Pointer};
+        SmallDenseSet<Register, 16> Visited;
+        unsigned Budget = 16;
+        while (!Worklist.empty() && Budget--) {
+          Register R = Worklist.pop_back_val();
+          if (!R.isVirtual() || !Visited.insert(R).second)
+            continue;
+          const auto *Def = MRI.getVRegDef(R);
+          if (!Def || Def->mayLoad())
+            return false;
+          if (Def->isPHI())
+            continue;
+          switch (Def->getOpcode()) {
+          case TargetOpcode::COPY:
+          case TargetOpcode::G_CONSTANT:
+          case TargetOpcode::G_PTR_ADD:
+          case TargetOpcode::G_INTTOPTR:
+          case TargetOpcode::G_PTRTOINT:
+          case TargetOpcode::G_ADD:
+          case TargetOpcode::G_AND:
+          case TargetOpcode::G_OR:
+          case TargetOpcode::G_SHL:
+          case TargetOpcode::G_LSHR:
+          case TargetOpcode::G_TRUNC:
+          case TargetOpcode::G_ZEXT:
+            break;
+          default:
+            return false;
+          }
+          for (const auto &MO : Def->uses())
+            if (MO.isReg())
+              Worklist.push_back(MO.getReg());
+        }
+        return Worklist.empty();
+      };
+      auto CheapWritableAddress = [&](Register Pointer) {
+        if (!HasCalls)
+          return true;
+        if (MRI.getType(Pointer).getSizeInBits() != 16)
+          return false;
+        auto Bits = VT.getKnownBits(Pointer);
+        return ((Bits.Zero | Bits.One) & 0xff00) == 0xff00;
+      };
+      if (LHS && RHS && LHS->getOpcode() == TargetOpcode::G_LOAD &&
+          RHS->getOpcode() == TargetOpcode::G_LOAD &&
+          LHS->getParent() == I.getParent() &&
+          RHS->getParent() == I.getParent() && MRI.hasOneNonDBGUse(LHSReg) &&
+          MRI.hasOneNonDBGUse(RHSReg) && !LHS->hasOrderedMemoryRef() &&
+          !RHS->hasOrderedMemoryRef() &&
+          HasStore(LHS->getOperand(1).getReg()) &&
+          !HasStore(RHS->getOperand(1).getReg()) &&
+          CheapWritableAddress(LHS->getOperand(1).getReg()) &&
+          IndependentAddress(RHS->getOperand(1).getReg())) {
+        Changed = true;
+        VT.changingInstr(I);
+        std::swap(LHSReg, RHSReg);
+        I.getOperand(1).setReg(LHSReg);
+        I.getOperand(2).setReg(RHSReg);
+        VT.changedInstr(I);
+      }
+    }
+  return Changed;
+}
+
 bool Z80PreLegalizerCombinerImpl::tryCombineAll(MachineInstr &MI) const {
   if (MI.getOpcode() == TargetOpcode::G_PTR_ADD) {
     auto Offset = getIConstantVRegValWithLookThrough(MI.getOperand(2).getReg(), MRI);
@@ -967,8 +1077,13 @@ bool Z80PreLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
   /* Local folding first exposes existing byte address arithmetic. Narrow the
      remaining value graph afterwards, preserving those canonical forms and
      their placement relative to calls. */
-  if (EnableOpt)
+  if (EnableOpt) {
     Changed |= narrowByteOnlyValues(MF);
+    /* Preserve address dependencies and page facts for operand placement.
+       Selecting individual instructions first can hide those facts for only
+       part of a stream and introduce conflicting address constraints. */
+    Changed |= preferReadModifyWriteOperands(MF);
+  }
   return Changed;
 }
 
