@@ -2344,6 +2344,17 @@ def StandaloneDebug : InheritableAttr {
   let LangOpts = [CPlusPlus];
 }
 
+def Z80Interrupt : InheritableAttr,
+                   TargetSpecificAttr<TargetArch<["z80", "ez80"]>> {
+  let Spellings = [GCC<"interrupt">];
+  let Subjects = SubjectList<[Function]>;
+  let Args = [EnumArgument<"Interrupt", "InterruptType", /*is_string=*/true,
+                          ["", "IRQ", "NMI"], ["Generic", "Generic", "NMI"], 1>];
+  let ParseKind = "Interrupt";
+  let HasCustomParsing = 1;
+  let Documentation = [Undocumented];
+}
+
 def Z80ExpNoInts : InheritableAttr,
                    TargetSpecificAttr<TargetArch<["z80", "ez80"]>> {
   let Spellings = [GNU<"expnoints">, CXX11<"clang", "expnoints">,

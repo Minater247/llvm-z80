@@ -6227,9 +6227,44 @@ BTFDeclTagAttr *Sema::mergeBTFDeclTagAttr(Decl *D, const BTFDeclTagAttr &AL) {
   return ::new (Context) BTFDeclTagAttr(Context, AL, AL.getBTFDeclTag());
 }
 
+static void handleZ80InterruptAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+  auto *FD = dyn_cast<FunctionDecl>(D);
+  auto *Method = dyn_cast<CXXMethodDecl>(D);
+  if (!FD || !FD->getReturnType()->isVoidType() || FD->getNumParams() ||
+      FD->isVariadic() || (Method && !Method->isStatic())) {
+    S.Diag(AL.getLoc(), diag::err_z80_interrupt_signature);
+    return;
+  }
+  if (!AL.checkAtMostNumArgs(S, 1))
+    return;
+  StringRef Name;
+  SourceLocation ArgLoc;
+  if (AL.getNumArgs() &&
+      !S.checkStringLiteralArgumentAttr(AL, 0, Name, &ArgLoc))
+    return;
+  Z80InterruptAttr::InterruptType Kind;
+  if (!Z80InterruptAttr::ConvertStrToInterruptType(Name, Kind)) {
+    S.Diag(AL.getLoc(), diag::warn_attribute_type_not_supported)
+        << AL << Name << ArgLoc;
+    return;
+  }
+  if (const auto *Previous = FD->getAttr<Z80InterruptAttr>()) {
+    if (Previous->getInterrupt() != Kind)
+      S.Diag(AL.getLoc(), diag::err_attributes_are_not_compatible)
+          << AL << Previous << /*IsRegularKeywordAttribute=*/false;
+    return;
+  }
+  FD->addAttr(::new (S.Context) Z80InterruptAttr(S.Context, AL, Kind));
+  FD->addAttr(UsedAttr::CreateImplicit(S.Context));
+}
+
 static void handleInterruptAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   // Dispatch the interrupt attribute based on the current target.
   switch (S.Context.getTargetInfo().getTriple().getArch()) {
+  case llvm::Triple::z80:
+  case llvm::Triple::ez80:
+    handleZ80InterruptAttr(S, D, AL);
+    break;
   case llvm::Triple::msp430:
     S.MSP430().handleInterruptAttr(D, AL);
     break;

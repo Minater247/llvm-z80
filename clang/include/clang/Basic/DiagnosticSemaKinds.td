@@ -395,6 +395,8 @@ def err_anyx86_interrupt_attribute : Error<
   "have %select{a 'void' return type|"
   "only a pointer parameter optionally followed by an integer parameter|"
   "a pointer as the first parameter|a %2 type as the second parameter}1">;
+def err_z80_interrupt_signature : Error<
+  "Z80 interrupt handlers must have type 'void (void)'">;
 def err_anyx86_interrupt_called : Error<
   "interrupt service routine cannot be called directly">;
 def warn_anyx86_excessive_regsave : Warning<

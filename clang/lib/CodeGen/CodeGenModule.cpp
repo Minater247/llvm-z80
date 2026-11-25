@@ -2714,6 +2714,13 @@ void CodeGenModule::SetLLVMFunctionAttributesForDefinition(const Decl *D,
 
   if (D && D->hasAttr<Z80ExpNoIntsAttr>())
     B.addAttribute("z80-expnoints");
+  if (D)
+    if (const auto *A = D->getAttr<Z80InterruptAttr>()) {
+      B.addAttribute("interrupt", A->getInterrupt() == Z80InterruptAttr::NMI
+                                      ? "NMI"
+                                      : "Generic");
+      B.addAttribute(llvm::Attribute::NoInline);
+    }
 
   if (D && D->hasAttr<NoStackProtectorAttr>())
     ; // Do nothing.

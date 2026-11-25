@@ -6855,7 +6855,8 @@ ExprResult Sema::BuildResolvedCallExpr(Expr *Fn, NamedDecl *NDecl,
 
   // Functions with 'interrupt' attribute cannot be called directly.
   if (FDecl) {
-    if (FDecl->hasAttr<AnyX86InterruptAttr>()) {
+    if (FDecl->hasAttr<AnyX86InterruptAttr>() ||
+        FDecl->hasAttr<Z80InterruptAttr>()) {
       Diag(Fn->getExprLoc(), diag::err_anyx86_interrupt_called);
       return ExprError();
     }
