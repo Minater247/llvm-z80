@@ -1,0 +1,74 @@
+# RUN: llc -mattr=+alternate-regs -start-before=z80-machine-prera-opt -verify-machineinstrs %s -o %t.s
+# RUN: FileCheck %s < %t.s
+# RUN: %python %S/Inputs/bank-terminal-byte.py %t.s
+--- |
+  target triple = "z80"
+  define void @low() "z80-bank-addresses"="8192,8193" "z80-address-arguments" { ret void }
+  define void @high() "z80-bank-addresses"="8192,8193" "z80-address-arguments" { ret void }
+...
+---
+name: low
+tracksRegLiveness: true
+# The cursor's final byte export shares the surrounding memory operations'
+# bank activation. No pair transfer or additional bank exchange is needed.
+# CHECK-LABEL: low:
+# CHECK-NOT: push
+# CHECK: exx
+# CHECK-NOT: exx
+# CHECK: ld (hl), 7
+# CHECK-NEXT: ld bc, (49152)
+# CHECK-NEXT: ld a, (bc)
+# CHECK-NEXT: ld (de), a
+# CHECK-NEXT: inc c
+# CHECK-NEXT: ld a, c
+# CHECK-NEXT: ld (49152), a
+# CHECK-NEXT: exx
+# CHECK-NEXT: ret
+body: |
+  bb.0:
+    liveins: $hl_alt, $de_alt
+    %0:a16 = COPY $hl_alt
+    %1:r16 = COPY $de_alt
+    LD8pi %0, 7 :: (volatile store (s8))
+    %2:r16 = LD16rm 49152 :: (load (s16))
+    $a = LD8ap %2 :: (load (s8))
+    LD8pa %1, killed $a :: (volatile store (s8))
+    %2.sub_low:r16 = INC8r %2.sub_low, implicit-def dead $f
+    $a = COPY %2.sub_low
+    LD8ma 49152, implicit $a :: (store (s8))
+    $hl_alt = COPY %0
+    $de_alt = COPY %1
+    RET16 implicit-def $sps, implicit $sps, implicit $hl_alt, implicit $de_alt
+...
+---
+name: high
+tracksRegLiveness: true
+# The cursor's final byte export shares the surrounding memory operations'
+# bank activation. No pair transfer or additional bank exchange is needed.
+# CHECK-LABEL: high:
+# CHECK-NOT: push
+# CHECK: exx
+# CHECK-NOT: exx
+# CHECK: ld (hl), 7
+# CHECK-NEXT: ld bc, (49152)
+# CHECK-NEXT: ld a, (bc)
+# CHECK-NEXT: ld (de), a
+# CHECK-NEXT: ld a, b
+# CHECK-NEXT: ld (49153), a
+# CHECK-NEXT: exx
+# CHECK-NEXT: ret
+body: |
+  bb.0:
+    liveins: $hl_alt, $de_alt
+    %0:a16 = COPY $hl_alt
+    %1:r16 = COPY $de_alt
+    LD8pi %0, 7 :: (volatile store (s8))
+    %2:r16 = LD16rm 49152 :: (load (s16))
+    $a = LD8ap %2 :: (load (s8))
+    LD8pa %1, killed $a :: (volatile store (s8))
+    $a = COPY %2.sub_high
+    LD8ma 49153, implicit $a :: (store (s8))
+    $hl_alt = COPY %0
+    $de_alt = COPY %1
+    RET16 implicit-def $sps, implicit $sps, implicit $hl_alt, implicit $de_alt
+...

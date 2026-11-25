@@ -369,6 +369,7 @@ static bool selectBankInstructions(MachineFunction &MF) {
     SmallVector<MachineOperand *, 2> ByteUses;
     bool WholeCopy = false;
     bool WholeDef = false;
+    bool NeedsTerminalByte = false;
     bool GenericStore = false, AccumulatorStore = false;
     for (auto &MO : MRI.reg_nodbg_operands(R)) {
       const auto &MI = *MO.getParent();
@@ -379,13 +380,13 @@ static bool selectBankInstructions(MachineFunction &MF) {
       unsigned Opc = MI.getOpcode();
       if (MO.getSubReg()) {
         if ((Opc == Z80::INC8r || Opc == Z80::DEC8r) &&
-            BankArguments.contains(R) &&
             MO.getSubReg() == Z80::sub_low &&
             MI.getOperand(0).getReg() == R &&
             MI.getOperand(1).getReg() == R &&
             MI.getOperand(0).getSubReg() == Z80::sub_low &&
             MI.getOperand(1).getSubReg() == Z80::sub_low &&
             !MI.getOperand(0).isUndef() && !MI.getOperand(1).isUndef()) {
+          NeedsTerminalByte |= !BankArguments.contains(R);
           HasBankOperation = true;
           continue;
         }
@@ -450,15 +451,30 @@ static bool selectBankInstructions(MachineFunction &MF) {
         break;
       }
     }
-    /* Arithmetic pairs can expose their bytes through direct bank transfers.
-       Memory cursors retain their existing byte constraints: interleaved
-       address and byte accesses need a joint region cost before widening. */
+    /* A final byte observation ends the pair's lifetime. Exporting that byte
+       through A can share the last memory region's bank activation; no later
+       address use needs a transfer back. Interleaved byte/address lifetimes
+       retain their primary constraints until their joint costs are modeled. */
+    bool TerminalByte = false;
+    if (MemoryAddress && ByteDefs.empty() && ByteUses.size() == 1) {
+      auto *Read = ByteUses.front()->getParent();
+      SmallPtrSet<const MachineInstr *, 32> Before;
+      auto At = Read->getIterator();
+      Before.insert(Read);
+      for (unsigned Budget = 32; At != Read->getParent()->begin() && Budget--;)
+        Before.insert(&*--At);
+      TerminalByte = llvm::all_of(
+          MRI.reg_nodbg_operands(R), [&](const MachineOperand &MO) {
+            return Before.contains(MO.getParent());
+          });
+    }
     /* Widen mixed accumulator/ordinary stores together. A cursor serving
        only ordinary stores has no existing accumulator traffic to amortize
        its scratch transfers; retain its direct-address placement choices. */
     if ((GenericStore && !AccumulatorStore) ||
-        !Eligible || (!HasBankOperation && !(WholeCopy && !ByteDefs.empty())) ||
-        (ByteDefs.empty() && !ByteUses.empty() && MemoryAddress))
+        (NeedsTerminalByte && !TerminalByte) || !Eligible ||
+        (!HasBankOperation && !(WholeCopy && !ByteDefs.empty())) ||
+        (ByteDefs.empty() && !ByteUses.empty() && MemoryAddress && !TerminalByte))
       continue;
     if (!ByteDefs.empty()) {
       if (WholeDef || ByteDefs.size() != 2 ||
@@ -782,8 +798,15 @@ static void identifySingleBankRegion(MachineFunction &MF) {
         if (!MO.isReg() || !MO.getReg())
           continue;
         Register R = MO.getReg();
-        if (MO.getSubReg())
-          return;
+        if (MO.getSubReg()) {
+          if (!MI.isCopy() || MO.isDef() ||
+              MI.getOperand(0).getReg() != Z80::A || !R.isVirtual() ||
+              (MO.getSubReg() != Z80::sub_low &&
+               MO.getSubReg() != Z80::sub_high) ||
+              !TRI.getCommonSubClass(MRI.getRegClass(R), &Z80::ALT16RegClass))
+            return;
+          continue;
+        }
         if (R.isVirtual()) {
           const auto *RC = MRI.getRegClass(R);
           if (TRI.getCommonSubClass(RC, &Z80::ALT16RegClass))

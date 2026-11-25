@@ -301,6 +301,12 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   unsigned transferCost(MCRegister Dst, MCRegister Src, bool KillSrc) const {
     if (Dst == Src)
       return 0;
+    /* A byte exported through A shares the leaf's bank activation. The
+       joint bank-state objective charges exchanges at its actual boundary. */
+    if (Dst == Z80::A && Src != Z80::A_ALT &&
+        Z80::ALT8RegClass.contains(Src) &&
+        MF->getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion())
+      return OptSize || ST->hasEZ80Ops() ? 1 : 4;
     unsigned Index = (unsigned(KillSrc) * Z80::NUM_TARGET_REGS + Dst.id()) *
                          Z80::NUM_TARGET_REGS +
                      Src.id();
@@ -802,11 +808,14 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
     for (const auto &MBB : *MF) {
       BankSteps.push_back({-1, {3}});
       for (const auto &MI : MBB) {
-        if (MI.isCopy() || MI.getOpcode() == Z80::BANK_KNOWN16 ||
-            MI.isDebugInstr())
+        bool Export = MI.isCopy() && MI.getOperand(0).getReg() == Z80::A &&
+                      MI.getOperand(1).getSubReg();
+        if ((MI.isCopy() && !Export) ||
+            MI.getOpcode() == Z80::BANK_KNOWN16 || MI.isDebugInstr())
           continue;
         for (const auto &MO : MI.operands()) {
-          if (!MO.isReg() || !MO.getReg() || MO.getSubReg())
+          if (!MO.isReg() || !MO.getReg() ||
+              (MO.getSubReg() && !Export))
             continue;
           Register R = MO.getReg();
           if (R.isPhysical() ? !Z80::B16RegClass.contains(R)
@@ -816,7 +825,9 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
           auto O = Choices(MO);
           BankStep Step{O.NodeIndex, {0}};
           for (MCRegister P : O.Resolved)
-            Step.Modes.push_back(Z80::ALT16RegClass.contains(P) ? 2 : 1);
+            Step.Modes.push_back(Z80::ALT16RegClass.contains(P) ||
+                                         Z80::ALT8RegClass.contains(P)
+                                     ? 2 : 1);
           if (O.NodeIndex < 0 && O.Resolved.size() == 1)
             Step.Modes[0] = Step.Modes[1];
           BankSteps.push_back(std::move(Step));
