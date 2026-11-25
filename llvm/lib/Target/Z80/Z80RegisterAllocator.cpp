@@ -387,6 +387,8 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
              bool Refining = false);
   bool splitAroundCalls(const LiveInterval &LI,
                         SmallVectorImpl<Register> &NewRegs);
+  bool relocateLoopBlockers(const LiveInterval &LI, MCRegister Original,
+                            SmallVectorImpl<Register> &NewRegs);
   void refineIndexLoops();
   void refine();
   void refinePlacementRegions();
@@ -1799,6 +1801,177 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
   return MCRegister();
 }
 
+/// Free a primary pair for a profitable index-cursor loop. Return true after
+/// splitting the cursor; failed repairs restore the original placements.
+/// Registers outside the bounded repair group retain their assignments.
+bool Z80RegisterAllocator::relocateLoopBlockers(
+    const LiveInterval &LI, MCRegister Original,
+    SmallVectorImpl<Register> &NewRegs) {
+  SmallPtrSet<MachineLoop *, 8> Seen;
+  unsigned Remaining = 512;
+  for (const auto &MI : MRI->reg_nodbg_instructions(LI.reg())) {
+    auto *Loop = SA->Loops.getLoopFor(MI.getParent());
+    if (!Loop || !Seen.insert(Loop).second)
+      continue;
+    if (Seen.size() > 8)
+      break;
+    auto *Entry = Loop->getLoopPredecessor();
+    if (!Entry || Loop->getNumBlocks() > 16 ||
+        !LI.liveAt(LIS->getMBBEndIdx(Entry).getPrevSlot()) ||
+        !LI.liveAt(LIS->getMBBStartIdx(Loop->getHeader())))
+      continue;
+    auto *RC = TRI->getLargestLegalSuperClass(MRI->getRegClass(LI.reg()), *MF);
+    for (const auto &Use : MRI->reg_nodbg_instructions(LI.reg()))
+      if (RC && Loop->contains(Use.getParent()))
+        RC = Use.getRegClassConstraintEffectForVReg(
+            LI.reg(), RC, ST->getInstrInfo(), TRI, true);
+    if (!RC)
+      continue;
+    for (MCRegister Target : domain(LI.reg(), RC)) {
+      if (!Z80::G16RegClass.contains(Target))
+        continue;
+      SmallVector<std::pair<double, MCRegister>, 12> Costs = {{0, Original},
+                                                              {0, Target}};
+      accessCosts(LI.reg(), Costs, Loop);
+      auto Weight = [&](const MachineBasicBlock *MBB) {
+        return OptSize ? 1.0 : MBFI->getBlockFreqRelativeToEntryBlock(MBB);
+      };
+      double Budget = Costs[0].first - Costs[1].first -
+                      Weight(Entry) * transferCost(Target, Original, false);
+      SmallPtrSet<MachineBasicBlock *, 8> Exits;
+      for (auto *MBB : Loop->blocks())
+        if (LI.liveAt(LIS->getMBBEndIdx(MBB).getPrevSlot()))
+          for (auto *Succ : MBB->successors())
+            if (!Loop->contains(Succ) && LI.liveAt(LIS->getMBBStartIdx(Succ)))
+              Exits.insert(Succ->pred_size() == 1 ? Succ : MBB);
+      for (auto *Exit : Exits)
+        Budget -= Weight(Exit) * transferCost(Original, Target, false);
+      if (Budget <= 0)
+        continue;
+      SmallVector<Register, 8> Blockers;
+      bool Legal = true;
+      unsigned Scanned = 0;
+      for (auto *MBB : Loop->blocks()) {
+        SlotIndex Begin = LIS->getMBBStartIdx(MBB);
+        SlotIndex End = LIS->getMBBEndIdx(MBB);
+        for (MCRegUnitMaskIterator U(Target, TRI); U.isValid(); ++U) {
+          auto [Unit, Mask] = *U;
+          auto *Range = unitRange(LI, Mask);
+          if (!Range)
+            continue;
+          for (auto Segment = Range->find(Begin);
+               Segment != Range->end() && Segment->start < End; ++Segment) {
+            SlotIndex Start = std::max(Begin, Segment->start);
+            SlotIndex Stop = std::min(End, Segment->end);
+            if (LIS->getRegUnit(Unit).overlaps(Start, Stop))
+              Legal = false;
+            auto At = Matrix->getLiveUnions()[static_cast<unsigned>(Unit)].find(
+                Start);
+            for (; At.valid() && At.start() < Stop; ++At) {
+              Register R = At.value()->reg();
+              if (!llvm::is_contained(Blockers, R))
+                Blockers.push_back(R);
+            }
+          }
+        }
+        for (const auto &Inst : *MBB) {
+          if (++Scanned > 256) {
+            Legal = false;
+            break;
+          }
+          if (!Inst.isDebugInstr() &&
+              LI.liveAt(LIS->getInstructionIndex(Inst).getRegSlot()))
+            for (const auto &MO : Inst.operands())
+              if (MO.isRegMask() && MO.clobbersPhysReg(Target))
+                Legal = false;
+        }
+        if (!Legal || Blockers.size() > 8)
+          break;
+      }
+      if (!Legal || Blockers.empty() || Blockers.size() > 8)
+        continue;
+      /* A pair may be occupied by a byte whose next placement is itself
+         occupied. Include the shortest available relocation chain before
+         searching; keep the neighborhood and total search bounded. */
+      SmallVector<MCRegister, 8> Old;
+      SmallVector<SmallVector<std::pair<double, MCRegister>, 12>, 8> Options;
+      for (unsigned N = 0; N != Blockers.size(); ++N) {
+        Register R = Blockers[N];
+        Old.push_back(VRM->getPhys(R));
+        Costs.clear();
+        Costs.emplace_back(0, Old.back());
+        for (MCRegister P : domain(R))
+          if (!TRI->regsOverlap(P, Target) && !isIndex(P) &&
+              !Z80::ALT16RegClass.contains(P) && !Z80::ALT8RegClass.contains(P))
+            Costs.emplace_back(0, P);
+        accessCosts(R, Costs);
+        double Before = Costs.front().first;
+        Options.emplace_back();
+        for (auto [Cost, P] : drop_begin(Costs))
+          Options.back().emplace_back(Cost - Before, P);
+        llvm::stable_sort(Options.back(),
+                          [](auto A, auto B) { return A.first < B.first; });
+        SmallVector<Register, 8> Extra;
+        unsigned BestCount = 9;
+        for (auto [Cost, P] : Options.back()) {
+          const auto &Other = LIS->getInterval(R);
+          if (Matrix->checkRegMaskInterference(Other, P) ||
+              Matrix->checkRegUnitInterference(Other, P))
+            continue;
+          auto More = blockers(Other, P);
+          llvm::erase_if(More, [&](Register B) {
+            return llvm::is_contained(Blockers, B);
+          });
+          if (More.size() < BestCount && More.size() + Blockers.size() <= 8) {
+            Extra = std::move(More);
+            BestCount = Extra.size();
+          }
+        }
+        if (BestCount == 9) {
+          Legal = false;
+          break;
+        }
+        Blockers.append(Extra);
+      }
+      if (!Legal)
+        continue;
+      for (Register R : Blockers)
+        Matrix->unassign(LIS->getInterval(R));
+      auto Place = [&](auto &&Self, unsigned N, double Cost) -> bool {
+        if (!Remaining)
+          return false;
+        --Remaining;
+        if (N == Blockers.size())
+          return Cost + 1e-6 < Budget;
+        auto &Other = LIS->getInterval(Blockers[N]);
+        for (auto [Extra, P] : Options[N]) {
+          if (Matrix->checkInterference(Other, P) != LiveRegMatrix::IK_Free)
+            continue;
+          Matrix->assign(Other, P);
+          if (Self(Self, N + 1, Cost + Extra))
+            return true;
+          Matrix->unassign(Other);
+        }
+        return false;
+      };
+      bool Placed = Place(Place, 0, 0);
+      if (Placed && split(LI, NewRegs, false, Original, true)) {
+        for (unsigned I = 0; I != Blockers.size(); ++I)
+          NumReassigned += VRM->getPhys(Blockers[I]) != Old[I];
+        return true;
+      }
+      for (Register R : Blockers)
+        if (VRM->hasPhys(R))
+          Matrix->unassign(LIS->getInterval(R));
+      for (unsigned I = 0; I != Blockers.size(); ++I)
+        Matrix->assign(LIS->getInterval(Blockers[I]), Old[I]);
+      if (!Remaining)
+        return false;
+    }
+  }
+  return false;
+}
+
 /// Place profitable loop portions of allocated index cursors in primary pairs.
 /// Revisit each original range once, retaining assignments outside each loop
 /// and charging entry and exit transfers before splitting.
@@ -1817,6 +1990,7 @@ void Z80RegisterAllocator::refineIndexLoops() {
       Candidates.push_back(R);
   }
   bool Changed = false;
+  unsigned RepairAttempts = 0;
   for (Register R : Candidates) {
     if (!VRM->hasPhys(R) || !LIS->hasInterval(R) || LIS->getInterval(R).empty())
       continue;
@@ -1829,7 +2003,8 @@ void Z80RegisterAllocator::refineIndexLoops() {
        Earlier splitting can also leave a constrained complement containing
        another loop. Inspect these final placements once; their new ranges
        enter the terminal split stage, bounding subsequent allocation work. */
-    if (split(LI, NewRegs, false, Original, true))
+    if (split(LI, NewRegs, false, Original, true) ||
+        (RepairAttempts++ < 4 && relocateLoopBlockers(LI, Original, NewRegs)))
       Changed = true;
     else
       Matrix->assign(LI, Original);

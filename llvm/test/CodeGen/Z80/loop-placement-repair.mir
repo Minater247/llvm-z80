@@ -1,0 +1,104 @@
+# RUN: llc -start-before=z80-regalloc -verify-machineinstrs %s -o %t.s
+# RUN: FileCheck %s < %t.s
+# RUN: %python %S/Inputs/loop-placement-repair.py llc %s %t.dir
+#
+# The source crosses an HL definition before the loop. The accumulator's
+# address initially occupies HL, while a byte counter occupies E. Freeing a
+# cheap source register requires relocating the address and its conflicts.
+# The second function restricts the other address to HL and must retain it.
+# CHECK-LABEL: mix_loop:
+# CHECK: [[LOOP:.LBB[0-9]+_[0-9]+]]:
+# CHECK: ld a, ([[DEST:bc|de]])
+# CHECK-NEXT: add a, (hl)
+# CHECK-NEXT: ld ([[DEST]]), a
+# CHECK-NEXT: inc hl
+# CHECK-NOT: inc iy
+# CHECK: jr nz, [[LOOP]]
+# CHECK-LABEL: fixed_address:
+# CHECK: ld a, (hl)
+# CHECK-NEXT: add a, (iy)
+--- |
+  target triple = "z80"
+  define i16 @mix_loop(i16 %src) optsize { ret i16 0 }
+  define i16 @fixed_address(i16 %src) optsize { ret i16 0 }
+...
+---
+name: mix_loop
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $de
+    %0:a16 = COPY $de
+    $hl = LD16ri 16384
+    %1:r16 = COPY $hl
+    %2:r8 = COPY $e
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    %2 = DEC8r %2, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+  bb.2:
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: fixed_address
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $de
+    %0:a16 = COPY $de
+    $hl = LD16ri 16384
+    %1:h16 = COPY $hl
+    %2:r8 = COPY $e
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    $a = LD8ap %1 :: (load (s8))
+    ADD8ap %0, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %0 = INC16r %0
+    %1.sub_low = INC8r %1.sub_low, implicit-def dead $f
+    %2 = DEC8r %2, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+  bb.2:
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
