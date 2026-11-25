@@ -2572,14 +2572,30 @@ MachineInstr *Z80InstrInfo::optimizeLoadInstr(MachineInstr &MI,
     if (MO.isReg() && MO.readsReg())
       Inputs.push_back(MO.getReg());
   unsigned Distance = 0;
+  MachineInstr *DelayedStep = nullptr;
   for (auto I = std::next(DefMI->getIterator()); I != MI.getIterator(); ++I) {
-    if (I == MI.getParent()->end() || ++Distance > 32 ||
-        I->isLoadFoldBarrier() ||
-        llvm::any_of(Inputs, [&](Register R) {
-          return I->modifiesRegister(R, &getRegisterInfo());
-        }))
+    if (I == MI.getParent()->end() || ++Distance > 32 || I->isLoadFoldBarrier())
       return nullptr;
+    if (DelayedStep && I->readsRegister(Inputs.front(), &getRegisterInfo()))
+      return nullptr;
+    if (llvm::any_of(Inputs, [&](Register R) {
+          return I->modifiesRegister(R, &getRegisterInfo());
+        })) {
+      if (DelayedStep || DefMI->getOpcode() != Z80::LD8gp ||
+          Inputs.size() != 1 || !Inputs.front().isVirtual() ||
+          (I->getOpcode() != Z80::INC16r && I->getOpcode() != Z80::DEC16r) ||
+          I->isBundled() || I->getNumOperands() != 2 ||
+          I->getOperand(0).getReg() != Inputs.front() ||
+          I->getOperand(1).getReg() != Inputs.front() ||
+          I->getOperand(0).getSubReg() || I->getOperand(1).getSubReg())
+        return nullptr;
+      DelayedStep = &*I;
+    }
   }
+  if (DelayedStep &&
+      (MI.isBundled() || MI.readsRegister(Inputs.front(), &getRegisterInfo()) ||
+       MI.modifiesRegister(Inputs.front(), &getRegisterInfo())))
+    return nullptr;
 
   // Folding a byte load can extend a scarce address-pair live range in place
   // of one byte. In lookup/mixing loops, keeping several such addresses alive
@@ -2634,6 +2650,16 @@ MachineInstr *Z80InstrInfo::optimizeLoadInstr(MachineInstr &MI,
 
   // Check whether we can fold the def into SrcOperandId.
   if (MachineInstr *FoldMI = foldMemoryOperand(MI, SrcOperandIds, *DefMI)) {
+    /* Coalescing may update a stream cursor between its load and the ALU
+       consumer. A word increment leaves flags intact; when its new address
+       has no intervening users, delay it until after the folded read. This
+       removes the byte temporary without creating a second cursor lifetime. */
+    if (DelayedStep) {
+      auto *MBB = MI.getParent();
+      MBB->splice(std::next(MI.getIterator()), MBB, DelayedStep->getIterator());
+      MRI->clearKillFlags(Inputs.front());
+      MRI->markUsesInDebugValueAsUndef(Inputs.front());
+    }
     FoldAsLoadDefReg = Register();
     return FoldMI;
   }

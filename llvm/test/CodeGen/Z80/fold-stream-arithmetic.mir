@@ -1,0 +1,232 @@
+# RUN: llc -run-pass=peephole-opt -verify-machineinstrs %s -o %t.mir
+# RUN: FileCheck %s < %t.mir
+# RUN: %python %S/Inputs/fold-stream-arithmetic.py llc %t.mir %t.dir
+--- |
+  target triple = "z80"
+  define i16 @add_next(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @sat_next(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @sub_previous(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @observed_next(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @second_update(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @changed_lane(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @ordered(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @intervening_store(ptr %p, ptr %q) { ret i16 0 }
+  define i16 @live_flags(ptr %p, ptr %q) { ret i16 0 }
+...
+---
+name: add_next
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: add_next
+# CHECK-NOT: LD8gp
+# CHECK: ADD8ap %0
+# CHECK-NEXT: %0:a16 = INC16r %0
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = INC16r %0
+    $a = LD8ap %2 :: (load (s8))
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: sat_next
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: sat_next
+# CHECK-NOT: LD8gp
+# CHECK: SADDSAT8ap %0
+# CHECK-NEXT: %0:a16 = INC16r %0
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = INC16r %0
+    $a = LD8ap %2 :: (load (s8))
+    SADDSAT8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: sub_previous
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: sub_previous
+# CHECK-NOT: LD8gp
+# CHECK: SUB8ap %0
+# CHECK-NEXT: %0:a16 = DEC16r %0
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = DEC16r %0
+    $a = LD8ap %2 :: (load (s8))
+    SUB8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: observed_next
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: observed_next
+# CHECK: %1:g8 = LD8gp %0
+# CHECK: ADD8ar %1
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = INC16r %0
+    $hl = COPY %0
+    $a = LD8ap %2 :: (load (s8))
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: second_update
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: second_update
+# CHECK: %1:g8 = LD8gp %0
+# CHECK: ADD8ar %1
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = INC16r %0
+    %0 = INC16r %0
+    $a = LD8ap %2 :: (load (s8))
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: changed_lane
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: changed_lane
+# CHECK: %1:g8 = LD8gp %0
+# CHECK: ADD8ar %1
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = INC16r %0
+    %0.sub_low = LD8ri 77
+    $a = LD8ap %2 :: (load (s8))
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: ordered
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: ordered
+# CHECK: %1:g8 = LD8gp %0
+# CHECK: ADD8ar %1
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (volatile load (s8))
+    %0 = INC16r %0
+    $a = LD8ap %2 :: (load (s8))
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: intervening_store
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: intervening_store
+# CHECK: %1:g8 = LD8gp %0
+# CHECK: ADD8ar %1
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = INC16r %0
+    $a = LD8ri 99
+    LD8pa %2, $a :: (store (s8))
+    $a = LD8ap %2 :: (load (s8))
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: live_flags
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: a16 }
+  - { id: 1, class: g8 }
+  - { id: 2, class: r16 }
+# CHECK-LABEL: name: live_flags
+# CHECK-NOT: LD8gp
+# CHECK: ADD8ap %0
+# CHECK-NEXT: %0:a16 = INC16r %0
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:a16 = COPY $de
+    %2:r16 = COPY $bc
+    %1:g8 = LD8gp %0 :: (load (s8))
+    %0 = INC16r %0
+    $a = LD8ap %2 :: (load (s8))
+    ADD8ar %1, implicit-def $a, implicit-def $f, implicit $a
+    ADC8ai 0, implicit-def $a, implicit-def dead $f, implicit $a, implicit $f
+    LD8pa %2, $a :: (store (s8))
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
