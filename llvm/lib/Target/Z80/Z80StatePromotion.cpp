@@ -273,8 +273,7 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
   auto Eligible = [&](const Function &F) {
     const auto &ST = *TM.getSubtargetImpl(F);
     return ST.useAlternateRegs() && ST.is16Bit() && !ST.hasEZ80Ops() &&
-           !F.hasOptNone() && !F.hasFnAttribute(Attribute::Naked) &&
-           !F.hasFnAttribute("interrupt");
+           !F.hasOptNone() && !F.hasFnAttribute(Attribute::Naked);
   };
   /* Expose a small forwarding wrapper's own address uses alongside its
      leaf's accesses. The next specialization round can then carry both
@@ -282,7 +281,8 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
   SmallVector<CallInst *, 8> Wrappers;
   for (Function &F : M) {
     if (!F.hasLocalLinkage() || F.getCallingConv() != CallingConv::Fast ||
-        !Eligible(F) || F.hasOptNone() || F.getInstructionCount() > 12 ||
+        !Eligible(F) || F.hasFnAttribute("interrupt") || F.hasOptNone() ||
+        F.getInstructionCount() > 12 ||
         F.hasFnAttribute("z80-address-arguments"))
       continue;
     CallInst *Only = nullptr;
@@ -311,7 +311,7 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
   for (Function &F : M) {
     if (!F.hasLocalLinkage() || F.isDeclaration() || F.isVarArg() ||
         F.getCallingConv() != CallingConv::Fast || !Eligible(F) ||
-        F.hasFnAttribute("z80-state-bank") ||
+        F.hasFnAttribute("interrupt") || F.hasFnAttribute("z80-state-bank") ||
         F.hasFnAttribute("z80-preserve-state-bank") ||
         F.hasFnAttribute("z80-address-arguments") || F.hasPersonalityFn() ||
         F.getInstructionCount() > 64 || F.getNumUses() < 3 ||
@@ -445,10 +445,15 @@ class Z80StatePromotion : public ModulePass {
     const auto &ST = *TM.getSubtargetImpl(F);
     return ST.useAlternateRegs() && ST.is16Bit() && !ST.hasEZ80Ops() &&
            !F.isDeclaration() && !F.isVarArg() && !F.hasOptNone() &&
-           !F.hasFnAttribute(Attribute::Naked) &&
-           !F.hasFnAttribute("interrupt") && !F.hasPersonalityFn() &&
+           !F.hasFnAttribute(Attribute::Naked) && !F.hasPersonalityFn() &&
            (F.getCallingConv() == CallingConv::C ||
             F.getCallingConv() == CallingConv::Fast);
+  }
+
+  bool canSpecialize(const Function &F) const {
+    return eligible(F) && F.hasLocalLinkage() &&
+           F.getCallingConv() == CallingConv::Fast &&
+           !F.hasFnAttribute("interrupt");
   }
 
 public:
@@ -542,6 +547,7 @@ bool Z80StatePromotion::promoteState(Module &M) {
          unsupported update can spill the carried word in every caller. */
       if (S && eligible(*I->getFunction()) &&
           I->getFunction()->hasLocalLinkage() &&
+          !I->getFunction()->hasFnAttribute("interrupt") &&
           !isBankUpdate(S->getValueOperand(), G)) {
         Valid = false;
         break;
@@ -553,9 +559,7 @@ bool Z80StatePromotion::promoteState(Module &M) {
       continue;
     Propagate(Touched);
     for (Function *F : Touched)
-      if (eligible(*F) && F->hasLocalLinkage() &&
-          F->getCallingConv() == CallingConv::Fast &&
-          F->getReturnType()->isVoidTy())
+      if (canSpecialize(*F) && F->getReturnType()->isVoidTy())
         Score += F->getNumUses();
     // Amortize the entry/exit transfers over a repeatedly called helper chain.
     if (Score >= 4 && Score > BestScore) {
@@ -574,14 +578,16 @@ bool Z80StatePromotion::promoteState(Module &M) {
                 F->getReturnType()->isVoidTy();
     /* Root callers keep their ordinary interface and synchronize memory
        around opaque calls, including inline assembly barriers. Specialized
-       internal callees retain the stricter bank-state interface. */
-    if (F->hasLocalLinkage() && F->getCallingConv() == CallingConv::Fast)
+       internal callees retain the stricter bank-state interface. Interrupt
+       entries are roots even with local linkage: their register saves protect
+       foreground state, and their hardware entry signature stays unchanged. */
+    if (canSpecialize(*F))
       for (Instruction &I : instructions(F))
         if (auto *CB = dyn_cast<CallBase>(&I))
           Safe &= !CB->isInlineAsm();
     if (!Safe)
       continue;
-    if (F->hasLocalLinkage() && F->getCallingConv() == CallingConv::Fast) {
+    if (canSpecialize(*F)) {
       Safe = llvm::all_of(F->users(), [&](User *U) {
         auto *C = dyn_cast<CallInst>(U);
         return C && C->getCalledFunction() == F && !C->isMustTailCall() &&

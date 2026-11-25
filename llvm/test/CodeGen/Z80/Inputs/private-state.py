@@ -32,7 +32,8 @@ for allocator in ('z80', 'greedy'):
         for variant in ('ordinary', 'backward', 'word', 'disabled', 'volatile',
                         'escaped', 'unsupported', 'inline-leaf', 'barriers',
                         'noinline-call', 'multiple-callers', 'optnone-caller',
-                        'root-barrier', 'root-clobber'):
+                        'root-barrier', 'root-clobber', 'interrupt-root',
+                        'local-interrupt-root'):
             text = Path(source).read_text()
             if variant in ('inline-leaf', 'barriers', 'noinline-call',
                            'multiple-callers', 'optnone-caller'):
@@ -62,6 +63,12 @@ for allocator in ('z80', 'greedy'):
                 text = text.replace('  call fastcc void @observe_nested()',
                     f'  call void asm sideeffect "{asm}", "{clobbers}"()\n'
                     '  call fastcc void @observe_nested()')
+            elif variant in ('interrupt-root', 'local-interrupt-root'):
+                text = text.replace('define void @run() minsize optsize {',
+                    'define ' + ('internal fastcc ' if variant == 'local-interrupt-root' else '') +
+                    'void @run() minsize optsize nounwind "interrupt"="Generic" {')
+                if variant == 'local-interrupt-root':
+                    text += '\n@llvm.compiler.used = appending global [1 x ptr] [ptr @run], section "llvm.metadata"\n'
             elif variant == 'backward':
                 text = text.replace('add i16 %p, 1', 'add i16 %p, -1')
             elif variant == 'word':
@@ -86,6 +93,10 @@ for allocator in ('z80', 'greedy'):
                             '-regalloc='+allocator, '-verify-machineinstrs',
                             str(ir), '-o', str(path)], check=True)
             assembly = path.read_text()
+            interrupt = variant in ('interrupt-root', 'local-interrupt-root')
+            if interrupt:
+                assert 'run.state:' not in assembly
+                assert 'reti' in assembly
             if bank and variant in ('root-barrier', 'root-clobber'):
                 prepared = subprocess.check_output(
                     [llc, '-z80-promote-private-state', '-mattr=+alternate-regs',
@@ -159,7 +170,13 @@ ret
                 for _ in range(4 if extra else 0):
                     step()
                 ix = cpu.get('ix')
+                old_regs, old_alt = cpu.r.copy(), cpu.alt.copy()
                 cpu.run(program, entry='run')
+                if interrupt:
+                    assert cpu.r == old_regs, (ir, start, old_regs, cpu.r)
+                    if bank:
+                        assert cpu.alt == old_alt, (ir, start, old_alt, cpu.alt)
+                    assert cpu.interrupts_enabled
                 assert cpu.samples == samples, (ir, start, cpu.samples, samples)
                 assert int.from_bytes(cpu.mem[8192:8194], 'little') == cursor
                 assert int.from_bytes(cpu.mem[8194:8196], 'little') == observed
