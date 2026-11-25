@@ -1630,14 +1630,20 @@ LegalizerHelper::LegalizeResult LegalizerHelper::narrowScalar(MachineInstr &MI,
     if (TypeIdx != 1)
       return UnableToLegalize;
 
+    LLT DstTy = MRI.getType(MI.getOperand(0).getReg());
     uint64_t SizeOp1 = MRI.getType(MI.getOperand(1).getReg()).getSizeInBits();
-    if (NarrowTy.getSizeInBits() * 2 != SizeOp1) {
+    if (NarrowTy.getSizeInBits() * 2 != SizeOp1 ||
+        DstTy.getSizeInBits() > NarrowTy.getSizeInBits()) {
       LLVM_DEBUG(dbgs() << "Can't narrow trunc to type " << NarrowTy << "\n");
       return UnableToLegalize;
     }
 
     auto Unmerge = MIRBuilder.buildUnmerge(NarrowTy, MI.getOperand(1));
-    MIRBuilder.buildCopy(MI.getOperand(0), Unmerge.getReg(0));
+    // The low part can still be wider than the original truncation result.
+    if (DstTy == NarrowTy)
+      MIRBuilder.buildCopy(MI.getOperand(0), Unmerge.getReg(0));
+    else
+      MIRBuilder.buildTrunc(MI.getOperand(0), Unmerge.getReg(0));
     MI.eraseFromParent();
     return Legalized;
   }
