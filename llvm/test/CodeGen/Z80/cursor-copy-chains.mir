@@ -2,8 +2,8 @@
 # RUN: %python %S/Inputs/cursor-copy-chains.py --llc llc --mir %s --work %t
 #
 # Repeated byte updates can share a pair lane when each result is copied back
-# immediately. Escaping values, intervening observations and calls retain their
-# independent ranges.
+# at the original copy position. Intervening observations retain their old
+# address, while escaping bytes and calls retain independent ranges.
 --- |
   target triple = "z80"
   declare void @opaque()
@@ -13,6 +13,10 @@
   define void @observed_pair() { ret void }
   define void @call_boundary() { ret void }
   define void @call_groups() { ret void }
+  define void @extracted_cursor() { ret void }
+  define void @observed_byte() { ret void }
+  define void @live_update_flags() { ret void }
+  define void @intervening_flags() { ret void }
 ...
 ---
 name: low_copies
@@ -113,16 +117,13 @@ body: |
 name: observed_pair
 tracksRegLiveness: true
 # CHECK-LABEL: name: observed_pair
-# CHECK: %1:r8 = INC8r %1
-# CHECK: [[SAVED:%[0-9]+]]:r8 = COPY %1
-# CHECK: %1:r8 = INC8r %1
-# CHECK: [[OLD:%[0-9]+]].sub_low:r16 = COPY [[SAVED]]
-# CHECK-NEXT: [[OLD]].sub_high:r16 = LD8ri 49
-# CHECK-NEXT: LD8pa [[OLD]], $a
-# CHECK: [[UPDATED:%[0-9]+]]:r8 = COPY %1
-# CHECK-NEXT: [[NEW:%[0-9]+]].sub_low:r16 = COPY [[UPDATED]]
-# CHECK-NEXT: [[NEW]].sub_high:r16 = LD8ri 49
-# CHECK-NEXT: LD8pa [[NEW]], $a
+# CHECK: LD8pa [[PAIR:%[0-9]+]], $a
+# CHECK-NEXT: $a = LD8ri 34
+# CHECK-NEXT: LD8pa [[PAIR]], $a
+# CHECK-NEXT: [[PAIR]].sub_low:r16 = INC8r [[PAIR]].sub_low
+# CHECK-NEXT: LD8pa [[PAIR]], $a
+# CHECK-NEXT: [[PAIR]].sub_low:r16 = INC8r [[PAIR]].sub_low
+# CHECK-NEXT: LD8pa [[PAIR]], $a
 body: |
   bb.0:
     liveins: $e
@@ -211,6 +212,114 @@ body: |
     %0.sub_low:r16 = COPY %1
     LD8pa %0, $a :: (volatile store (s8))
     %1:r8 = INC8r %1, implicit-def dead $f
+    %0.sub_low:r16 = COPY %1
+    LD8pa %0, $a :: (volatile store (s8))
+    $b = COPY %1
+    $de = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $de, implicit $b
+...
+
+---
+name: extracted_cursor
+tracksRegLiveness: true
+# CHECK-LABEL: name: extracted_cursor
+# CHECK: LD8pa %0, $a
+# CHECK-NEXT: %0.sub_low:r16 = INC8r %0.sub_low
+# CHECK-NEXT: LD8pa %0, $a
+# CHECK-NEXT: %0.sub_low:r16 = INC8r %0.sub_low
+# CHECK-NEXT: LD8pa %0, $a
+body: |
+  bb.0:
+    liveins: $de
+    %0:r16 = COPY $de
+    %1:r8 = COPY %0.sub_low
+    $a = LD8ri 17
+    %1:r8 = INC8r %1, implicit-def dead $f
+    LD8pa %0, $a :: (volatile store (s8))
+
+    %0.sub_low:r16 = COPY %1
+    %1:r8 = INC8r %1, implicit-def dead $f
+    LD8pa %0, $a :: (volatile store (s8))
+    %0.sub_low:r16 = COPY %1
+    LD8pa %0, $a :: (volatile store (s8))
+    $b = COPY %1
+    $de = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $de, implicit $b
+...
+
+---
+name: observed_byte
+tracksRegLiveness: true
+# CHECK-LABEL: name: observed_byte
+# CHECK: %1:r8 = INC8r %1
+# CHECK: LD8pa %0, $a
+# CHECK: %0.sub_low:a16 = COPY %1
+body: |
+  bb.0:
+    liveins: $de
+    %0:a16 = COPY $de
+    %1:r8 = COPY %0.sub_low
+    $a = LD8ri 17
+    %1:r8 = INC8r %1, implicit-def dead $f
+    LD8pa %0, $a :: (volatile store (s8))
+    $b = COPY %1
+    LD8pg %0, $b :: (volatile store (s8))
+    %0.sub_low:a16 = COPY %1
+    %1:r8 = INC8r %1, implicit-def dead $f
+    LD8pa %0, $a :: (volatile store (s8))
+    %0.sub_low:a16 = COPY %1
+    LD8pa %0, $a :: (volatile store (s8))
+    $b = COPY %1
+    $de = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $de, implicit $b
+...
+
+---
+name: live_update_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_update_flags
+# CHECK: %1:r8 = INC8r %1
+# CHECK: LD8pa %0, $a
+# CHECK: %0.sub_low:r16 = COPY %1
+body: |
+  bb.0:
+    liveins: $de
+    %0:r16 = COPY $de
+    %1:r8 = COPY %0.sub_low
+    $a = LD8ri 17
+    %1:r8 = INC8r %1, implicit-def  $f
+    LD8pa %0, $a :: (volatile store (s8))
+    ADC8ai 0, implicit-def $a, implicit-def dead $f, implicit $a, implicit $f
+    %0.sub_low:r16 = COPY %1
+    %1:r8 = INC8r %1, implicit-def dead $f
+    LD8pa %0, $a :: (volatile store (s8))
+    %0.sub_low:r16 = COPY %1
+    LD8pa %0, $a :: (volatile store (s8))
+    $b = COPY %1
+    $de = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $de, implicit $b
+...
+
+---
+name: intervening_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: intervening_flags
+# CHECK: %1:r8 = INC8r %1
+# CHECK: LD8pa %0, $a
+# CHECK: %0.sub_low:r16 = COPY %1
+body: |
+  bb.0:
+    liveins: $de
+    %0:r16 = COPY $de
+    %1:r8 = COPY %0.sub_low
+    $a = LD8ri 17
+    %1:r8 = INC8r %1, implicit-def dead $f
+    LD8pa %0, $a :: (volatile store (s8))
+    OR8aa implicit-def $f, implicit $a
+    %0.sub_low:r16 = COPY %1
+    ADC8ai 0, implicit-def $a, implicit-def dead $f, implicit $a, implicit $f
+    %1:r8 = INC8r %1, implicit-def dead $f
+    LD8pa %0, $a :: (volatile store (s8))
     %0.sub_low:r16 = COPY %1
     LD8pa %0, $a :: (volatile store (s8))
     $b = COPY %1

@@ -970,9 +970,12 @@ static bool coalesceCursorUpdates(MachineFunction &MF) {
         continue;
       const auto &Dst = First.getOperand(0);
       const auto &Src = First.getOperand(1);
-      Register Pair = Dst.getReg(), Byte = Src.getReg();
-      unsigned Sub = Dst.getSubReg();
-      if (!Pair.isVirtual() || !Byte.isVirtual() || Src.getSubReg() ||
+      bool Extract = !Dst.getSubReg() && Src.getSubReg();
+      Register Pair = Extract ? Src.getReg() : Dst.getReg();
+      Register Byte = Extract ? Dst.getReg() : Src.getReg();
+      unsigned Sub = Extract ? Src.getSubReg() : Dst.getSubReg();
+      if (!Pair.isVirtual() || !Byte.isVirtual() ||
+          (!Extract && Src.getSubReg()) ||
           Src.isUndef() || (Sub != Z80::sub_low && Sub != Z80::sub_high) ||
           !Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(Pair)) ||
           !Z80::R8RegClass.hasSubClassEq(MRI.getRegClass(Byte)) ||
@@ -1005,8 +1008,35 @@ static bool coalesceCursorUpdates(MachineFunction &MF) {
             MI.getOperand(1).getReg() != Byte || MI.getOperand(1).isUndef())
           break;
         auto Next = std::next(It);
-        while (Next != MBB.end() && Next->isDebugInstr())
+        unsigned Distance = 16;
+        while (Next != MBB.end() && Distance--) {
+          if (Next->isDebugInstr()) {
+            ++Next;
+            continue;
+          }
+          if (Next->isCopy() && Next->getOperand(0).getReg() == Pair &&
+              Next->getOperand(0).getSubReg() == Sub)
+            break;
+          /* Delay a dead-flag update until its copy. An intervening load
+             must still observe the old address, while unrelated dead flag
+             definitions may remain in place. */
+          const auto *TRI = MF.getSubtarget().getRegisterInfo();
+          if (!MI.registerDefIsDead(Z80::F, TRI) || Next->isCall() ||
+              Next->isInlineAsm() || Next->isTerminator() || Next->isBundled() ||
+              Next->readsRegister(Z80::F, TRI) ||
+              (Next->modifiesRegister(Z80::F, TRI) &&
+               !Next->registerDefIsDead(Z80::F, TRI)) ||
+              llvm::any_of(Next->operands(), [&](const MachineOperand &MO) {
+                return MO.isRegMask() ||
+                       (MO.isReg() &&
+                        (MO.getReg() == Byte ||
+                         (MO.getReg() == Pair && MO.isDef() &&
+                          (!MO.getSubReg() || MO.getSubReg() == Sub ||
+                           MO.isUndef()))));
+              }))
+            break;
           ++Next;
+        }
         if (Next == MBB.end() || !Next->isCopy() || Next->isBundled() ||
             Next->getNumOperands() != 2 ||
             Next->getOperand(0).getReg() != Pair ||
@@ -1030,7 +1060,8 @@ static bool coalesceCursorUpdates(MachineFunction &MF) {
          Publish it before the next observer when the byte has later uses;
          this releases its duplicate lifetime within the group without
          constraining how either lane survives a call. */
-      for (auto *MI : Updates)
+      for (auto [MI, Copy] : llvm::zip(Updates, Copies)) {
+        MBB.splice(Copy->getIterator(), &MBB, MI->getIterator());
         for (unsigned Op : {0u, 1u}) {
           auto &MO = MI->getOperand(Op);
           MO.setReg(Pair);
@@ -1041,6 +1072,7 @@ static bool coalesceCursorUpdates(MachineFunction &MF) {
           } else
             MO.setIsKill(false);
         }
+      }
       for (auto *MI : Copies)
         MI->eraseFromParent();
       First.getOperand(0).setIsDead(false);
