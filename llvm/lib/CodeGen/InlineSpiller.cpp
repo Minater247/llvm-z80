@@ -76,7 +76,8 @@ RestrictStatepointRemat("restrict-statepoint-remat",
                        cl::desc("Restrict remat for statepoint operands"));
 
 namespace {
-class HoistSpillHelper : private LiveRangeEdit::Delegate {
+class HoistSpillHelper : private LiveRangeEdit::Delegate,
+                         private MachineFunction::Delegate {
   MachineFunction &MF;
   LiveIntervals &LIS;
   LiveStacks &LSS;
@@ -101,6 +102,16 @@ class HoistSpillHelper : private LiveRangeEdit::Delegate {
   using MergeableSpillsMap =
       MapVector<std::pair<int, VNInfo *>, SmallPtrSet<MachineInstr *, 16>>;
   MergeableSpillsMap MergeableSpills;
+  DenseMap<MachineInstr *, std::pair<int, VNInfo *>> SpillKeys;
+
+  void MF_HandleInsertion(MachineInstr &) override {}
+  void MF_HandleRemoval(MachineInstr &MI) override {
+    auto It = SpillKeys.find(&MI);
+    if (It == SpillKeys.end())
+      return;
+    MergeableSpills[It->second].erase(&MI);
+    SpillKeys.erase(It);
+  }
 
   /// This is the map from original register to a set containing all its
   /// siblings. To hoist a spill to another BB, we need to find out a live
@@ -133,7 +144,13 @@ public:
       : MF(mf), LIS(Analyses.LIS), LSS(Analyses.LSS), MDT(Analyses.MDT),
         VRM(vrm), MRI(mf.getRegInfo()), TII(*mf.getSubtarget().getInstrInfo()),
         TRI(*mf.getSubtarget().getRegisterInfo()), MBFI(Analyses.MBFI),
-        IPA(LIS, mf.getNumBlockIDs()) {}
+        IPA(LIS, mf.getNumBlockIDs()) {
+    /* Live-range edits can fold a spill into a different instruction while
+       deleting its original. Track removal by identity: its slot index may
+       already belong to the replacement when the notification arrives. */
+    MF.setDelegate(this);
+  }
+  ~HoistSpillHelper() override { MF.resetDelegate(this); }
 
   void addToMergeableSpills(MachineInstr &Spill, int StackSlot,
                             Register Original);
@@ -1375,19 +1392,20 @@ void HoistSpillHelper::addToMergeableSpills(MachineInstr &Spill, int StackSlot,
   VNInfo *OrigVNI = Place->second->getVNInfoAt(Idx.getRegSlot());
   std::pair<int, VNInfo *> MIdx = std::make_pair(StackSlot, OrigVNI);
   MergeableSpills[MIdx].insert(&Spill);
+  SpillKeys[&Spill] = MIdx;
 }
 
 /// When a spill is removed, remove the spill from MergeableSpills map.
 /// Return true if the spill is removed successfully.
 bool HoistSpillHelper::rmFromMergeableSpills(MachineInstr &Spill,
                                              int StackSlot) {
-  auto It = StackSlotToOrigLI.find(StackSlot);
-  if (It == StackSlotToOrigLI.end())
+  auto It = SpillKeys.find(&Spill);
+  if (It == SpillKeys.end())
     return false;
-  SlotIndex Idx = LIS.getInstructionIndex(Spill);
-  VNInfo *OrigVNI = It->second->getVNInfoAt(Idx.getRegSlot());
-  std::pair<int, VNInfo *> MIdx = std::make_pair(StackSlot, OrigVNI);
-  return MergeableSpills[MIdx].erase(&Spill);
+  assert(It->second.first == StackSlot && "Unexpected spill slot");
+  bool Removed = MergeableSpills[It->second].erase(&Spill);
+  SpillKeys.erase(It);
+  return Removed;
 }
 
 /// Check BB to see if it is a possible target BB to place a hoisted spill,

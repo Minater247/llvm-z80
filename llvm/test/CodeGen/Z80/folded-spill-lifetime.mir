@@ -1,0 +1,53 @@
+# RUN: llc -run-pass=z80-regalloc -verify-machineinstrs %s -o - | FileCheck %s
+#
+# Splitting a shared constant around a loop call leaves its spill as the
+# original definition's last use. Folding that store into an immediate
+# replaces the instruction previously recorded for spill hoisting.
+# CHECK-LABEL: name: spilled_constant
+# CHECK: LD8oi %stack.{{[0-9]+}}, 0, 1 :: (store (s8)
+# CHECK: CALL16 @opaque
+--- |
+  target triple = "z80"
+  declare void @opaque()
+  define void @spilled_constant() minsize optsize "target-features"="+alternate-regs" { ret void }
+...
+---
+name: spilled_constant
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $de
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2
+
+    ADJCALLSTACKDOWN16 0, 0, 0, implicit-def $sps, implicit $sps
+    ADJCALLSTACKUP16 0, 0, implicit-def $sps, implicit $sps
+    %0:r8 = LD8ri 1
+    %1:g8 = COPY %0
+    JQ %bb.2
+  bb.2:
+    successors: %bb.3
+
+    $a = COPY %1
+    AND8ar %0, implicit-def dead $a, implicit-def $f, implicit killed undef $a
+    JQ %bb.3
+  bb.3:
+    successors: %bb.4
+
+    ADJCALLSTACKDOWN16 0, 0, 0, implicit-def $sps, implicit $sps
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    ADJCALLSTACKUP16 0, 0, implicit-def $sps, implicit $sps
+    JQ %bb.4
+  bb.4:
+    successors: %bb.2
+
+    ADJCALLSTACKDOWN16 0, 0, 0, implicit-def $sps, implicit $sps
+    ADJCALLSTACKUP16 0, 0, implicit-def $sps, implicit $sps
+    JQ %bb.2
+
+...
