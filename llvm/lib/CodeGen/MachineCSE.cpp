@@ -501,10 +501,27 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
 
   // Heuristics #3: If the common subexpression is used by PHIs, do not reuse
   // it unless the defined value is already used in the BB of the new use.
-  bool HasPHI = false;
-  for (MachineInstr &UseMI : MRI->use_nodbg_instructions(CSReg)) {
+  bool HasPHI = false, LiveOut = false;
+  for (const MachineOperand &Use : MRI->use_nodbg_operands(CSReg)) {
+    const MachineInstr &UseMI = *Use.getParent();
     HasPHI |= UseMI.isPHI();
+    LiveOut |= !Use.isUndef() && UseMI.getParent() != CSBB;
     if (UseMI.getParent() == MI->getParent())
+      return true;
+  }
+
+  // A use beyond this predecessor already keeps the common value live
+  // through its outgoing branch. Reuse at the successor's first instruction
+  // adds no intervening instruction over which to carry that value. In
+  // particular, retaining both expressions can keep their shared input live
+  // across the edge and force an otherwise unnecessary register copy.
+  MachineBasicBlock *BB = MI->getParent();
+  if (HasPHI && LiveOut && BB->pred_size() == 1 &&
+      *BB->pred_begin() == CSBB) {
+    auto First = BB->getFirstNonPHI();
+    while (First != BB->end() && First->isDebugInstr())
+      ++First;
+    if (First == MI->getIterator())
       return true;
   }
 

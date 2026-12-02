@@ -1,0 +1,93 @@
+# RUN: llc -run-pass=machine-cse -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define i16 @successor_entry() { ret i16 0 }
+  define i16 @later_in_successor() { ret i16 0 }
+  define i16 @distant_exit() { ret i16 0 }
+...
+---
+name: successor_entry
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de, $a
+    successors: %bb.1, %bb.2
+    %0:r16 = COPY $de
+    %1:r16 = INC16r %0
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.1:
+    %2:r16 = INC16r %0
+    $hl = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+  bb.2:
+    %3:r16 = PHI %1, %bb.0
+    $hl = COPY %3
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+# CHECK-LABEL: name: successor_entry
+# CHECK: %1:r16 = INC16r %0
+# CHECK: bb.1:
+# CHECK-NOT: INC16r
+# CHECK: $hl = COPY %1
+# CHECK: bb.2:
+---
+name: later_in_successor
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de, $a
+    successors: %bb.1, %bb.2
+    %0:r16 = COPY $de
+    %1:r16 = INC16r %0
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.1:
+    $a = LD8ap %0 :: (load (s8))
+    LD8ma 24576, implicit $a :: (volatile store (s8))
+    %2:r16 = INC16r %0
+    $hl = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+  bb.2:
+    %3:r16 = PHI %1, %bb.0
+    $hl = COPY %3
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+# CHECK-LABEL: name: later_in_successor
+# CHECK: bb.1:
+# CHECK: %2:r16 = INC16r %0
+---
+name: distant_exit
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de, $a
+    successors: %bb.1, %bb.2
+    %0:r16 = COPY $de
+    %1:r16 = DEC16r %0
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.1:
+    %2:r16 = DEC16r %0
+    $hl = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+  bb.2:
+    successors: %bb.3
+    JQ %bb.3
+  bb.3:
+    %3:r16 = PHI %1, %bb.2
+    $hl = COPY %3
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+# CHECK-LABEL: name: distant_exit
+# CHECK: %1:r16 = DEC16r %0
+# CHECK: bb.1:
+# CHECK-NOT: DEC16r
+# CHECK: $hl = COPY %1
+# CHECK: bb.2:
