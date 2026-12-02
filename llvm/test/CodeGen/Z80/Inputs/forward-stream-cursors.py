@@ -37,9 +37,19 @@ checks = 0
 for allocator in ('z80', 'greedy'):
     for banks in ('-alternate-regs', '+alternate-regs'):
         for origin in ('last', 'first', 'middle'):
-            for kind in ('complete', 'duplicate', 'reversed'):
+            for kind in ('complete', 'tail', 'duplicate', 'reversed'):
                 text = Path(source).read_text()
                 offsets = (0, 1, 2, 3)
+                if kind == 'tail':
+                    text = text.replace('  ret i16 %early_address', """  %tailbase = inttoptr i16 %early_address to ptr
+  %tailptr = getelementptr i8, ptr %tailbase, i16 1
+  %tailvalue = load volatile i8, ptr %tailptr
+  store volatile i8 %tailvalue, ptr inttoptr (i16 16384 to ptr)
+  ret i16 %early_address""")
+                    text = text.replace('  ret i16 %last_group', """  %exitptr = inttoptr i16 %last_group to ptr
+  %exitvalue = load volatile i8, ptr %exitptr
+  store volatile i8 %exitvalue, ptr inttoptr (i16 16384 to ptr)
+  ret i16 %last_group""")
                 if kind == 'duplicate':
                     text = text.replace('ptr %base, i16 -1', 'ptr %base, i16 -2')
                     offsets = (0, 1, 1, 3)
@@ -68,7 +78,7 @@ for allocator in ('z80', 'greedy'):
                              str(ir)]
                     prepared = subprocess.check_output(
                         [*flags, '-stop-before=irtranslator', '-o', '-'], text=True)
-                    assert ('stream.next' in prepared) == (enabled and kind == 'complete')
+                    assert ('stream.next' in prepared) == (enabled and kind in ('complete', 'tail')), (allocator, banks, kind, origin, enabled, prepared)
                     assembly = subprocess.check_output([*flags, '-o', '-'], text=True)
                     program = x.Program(assembly)
                     for seed in range(16):
@@ -81,6 +91,8 @@ for allocator in ('z80', 'greedy'):
                                             reads.append((base+4*group+offset)&65535)
                                         if abort:
                                             break
+                                    if groups and kind == 'tail':
+                                        reads.append((base+3 if abort else base+4*(groups-1)+1)&65535)
                                     cpu = CPU(seed, set(reads))
                                     expected = []
                                     for address in reads:

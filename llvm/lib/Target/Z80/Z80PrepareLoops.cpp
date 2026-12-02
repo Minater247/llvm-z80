@@ -50,6 +50,111 @@ static cl::opt<bool> ReuseLoopExitOffsets(
     "z80-reuse-loop-exit-offsets", cl::Hidden, cl::init(true),
     cl::desc("Use advanced cursors for constant offsets after loop exits"));
 
+static cl::opt<bool> ReuseExitComparisons(
+    "z80-reuse-exit-comparisons", cl::Hidden, cl::init(true),
+    cl::desc("Test advanced exit cursors against a common constant"));
+
+/// Test an advanced merged cursor in place of its old value and edge constants.
+/// Equality of masked low bits is invariant under wrapping translations. Every
+/// incoming edge must produce the same translated constant; other predicates
+/// and constants outside the mask retain their original comparisons.
+static bool reuseExitComparisons(Function &F) {
+  bool Changed = false;
+  SmallPtrSet<Instruction *, 32> Dead;
+  unsigned Budget = 32;
+  for (BasicBlock &BB : F) {
+    SmallVector<PHINode *, 16> Phis;
+    for (PHINode &P : BB.phis())
+      if (P.getType()->isIntegerTy(16) && P.getNumIncomingValues() <= 4 &&
+          Phis.size() < 32)
+        Phis.push_back(&P);
+    if (Phis.size() < 2)
+      continue;
+    for (Instruction &I : BB) {
+      auto *Cmp = dyn_cast<ICmpInst>(&I);
+      if (!Cmp || !Cmp->isEquality() || !Budget)
+        continue;
+      auto *Mask = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+      auto *Bits = Mask && Mask->getOpcode() == Instruction::And
+                       ? dyn_cast<ConstantInt>(Mask->getOperand(1))
+                       : nullptr;
+      auto *Base = Bits ? dyn_cast<PHINode>(Mask->getOperand(0)) : nullptr;
+      if (!Base || Base->getParent() != &BB || !Base->hasOneUse() ||
+          !Mask->hasOneUse() || !Bits->getType()->isIntegerTy(16) ||
+          !Bits->getValue().isMask() || Base->getNumIncomingValues() > 4)
+        continue;
+      auto *Expected = dyn_cast<PHINode>(Cmp->getOperand(1));
+      auto *Constant = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+      if ((!Expected || Expected->getParent() != &BB ||
+           Expected->getNumIncomingValues() != Base->getNumIncomingValues()) &&
+          !Constant)
+        continue;
+      --Budget;
+      for (auto *Candidate : Phis) {
+        if (Candidate == Base || Candidate == Expected ||
+            Candidate->getNumIncomingValues() != Base->getNumIncomingValues())
+          continue;
+        std::optional<uint64_t> Test;
+        SmallVector<BinaryOperator *, 4> Adds;
+        bool Valid = true;
+        for (unsigned N = 0; N != Base->getNumIncomingValues(); ++N) {
+          auto *Pred = Base->getIncomingBlock(N);
+          Value *Old = Base->getIncomingValue(N);
+          auto *C = Constant;
+          if (!C) {
+            int Index = Expected->getBasicBlockIndex(Pred);
+            C = Index < 0 ? nullptr : dyn_cast<ConstantInt>(
+                                          Expected->getIncomingValue(Index));
+          }
+          int Index = Candidate->getBasicBlockIndex(Pred);
+          auto *Add = Index < 0 ? nullptr : dyn_cast<BinaryOperator>(
+                                              Candidate->getIncomingValue(Index));
+          auto *Amount = Add && Add->getOpcode() == Instruction::Add &&
+                                 Add->getOperand(0) == Old
+                             ? dyn_cast<ConstantInt>(Add->getOperand(1))
+                             : nullptr;
+          if (!C || (C->getZExtValue() & ~Bits->getZExtValue()) || !Amount ||
+              Amount->getSExtValue() < -32 || Amount->getSExtValue() > 32) {
+            Valid = false;
+            break;
+          }
+          uint64_t Value = (C->getZExtValue() + Amount->getSExtValue()) &
+                           Bits->getZExtValue();
+          if (Test && *Test != Value) {
+            Valid = false;
+            break;
+          }
+          Test = Value;
+          Adds.push_back(Add);
+        }
+        if (!Valid || !Test)
+          continue;
+        /* The new observation requires wrapping values even when a selected
+           edge previously left an overflow-poisoned addition unobserved. */
+        for (auto *Add : Adds)
+          Add->dropPoisonGeneratingFlags();
+        IRBuilder<> B(Cmp);
+        Cmp->setOperand(0, B.CreateAnd(Candidate, Bits, "cursor.test"));
+        Cmp->setOperand(1, B.getInt16(*Test));
+        Dead.insert(Mask);
+        Dead.insert(Base);
+        if (Expected)
+          Dead.insert(Expected);
+        Changed = true;
+        break;
+      }
+    }
+  }
+  SmallVector<Instruction *, 32> Remove(Dead.begin(), Dead.end());
+  for (unsigned Pass = 0; Pass != 2; ++Pass)
+    for (auto *&I : Remove)
+      if (I && I->use_empty()) {
+        I->eraseFromParent();
+        I = nullptr;
+      }
+  return Changed;
+}
+
 /// Reduce right-shift recurrences whose initial value fits in an unsigned byte.
 /// Preserve wider observations with zero extension, including early exits.
 /// Constant shifts of at least eight bits produce zero on the next iteration.
@@ -143,7 +248,7 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
       if (Stride < 4 || Stride > 32)
         continue;
       SmallVector<BinaryOperator *, 16> Offsets;
-      SmallVector<IntToPtrInst *, 4> LastPointers;
+      SmallVector<std::pair<Instruction *, int64_t>, 16> Pointers;
       SmallVector<LoadInst *, 64> Loads(2 * Stride - 1, nullptr);
       SmallPtrSet<IntToPtrInst *, 16> SeenPointers;
       bool Legal = true;
@@ -168,7 +273,6 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
           Offset = C->getSExtValue();
           Offsets.push_back(Add);
         } else if (auto *P = dyn_cast<IntToPtrInst>(U)) {
-          LastPointers.push_back(P);
           Address = &Phi;
         } else {
           Legal = false;
@@ -178,6 +282,7 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
           auto *P = dyn_cast<IntToPtrInst>(AU);
           if (!P || !SeenPointers.insert(P).second)
             continue;
+          Pointers.emplace_back(P, Offset);
           SmallVector<std::pair<User *, int64_t>, 16> MemoryUsers;
           for (User *PU : P->users()) {
             if (auto *GEP = dyn_cast<GetElementPtrInst>(PU)) {
@@ -189,6 +294,7 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
                 Legal = false;
                 break;
               }
+              Pointers.emplace_back(GEP, Offset + C->getSExtValue());
               for (User *GU : GEP->users()) {
                 if (MemoryUsers.size() == 64) {
                   Legal = false;
@@ -208,8 +314,10 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
             break;
           for (auto [PU, At] : MemoryUsers) {
             auto *Load = dyn_cast<LoadInst>(PU);
+            if (Load && !L->contains(Load))
+              continue;
             if (!Load || !Load->getType()->isIntegerTy(8) ||
-                !L->contains(Load) || P->getAddressSpace() || At >= Stride ||
+                P->getAddressSpace() || At >= Stride ||
                 At <= -Stride ||
                 (Loads[At + Stride - 1] && Loads[At + Stride - 1] != Load)) {
               Legal = false;
@@ -257,23 +365,32 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
       }
       Phi.setIncomingValueForBlock(Latch, Addresses.back());
       Step->eraseFromParent();
-      for (auto *Add : Offsets) {
-        int64_t Offset = cast<ConstantInt>(Add->getOperand(1))->getSExtValue();
+      /* Exit tails may observe a partly consumed group. Use the latest
+         dominating cursor for those addresses too, so an early-exit use
+         does not retain the original pair through every loop iteration. */
+      auto AddressAt = [&](Instruction *At, int64_t Offset) -> Value * {
         int64_t Index = Offset - FirstOffset;
-        Value *Address =
-            Index >= 0 && Index <= Stride ? Addresses[Index] : nullptr;
-        if (!Address || !DT.dominates(cast<Instruction>(Address), Add)) {
-          IRBuilder<> At(Add);
-          Address = At.CreateAdd(&Phi, At.getInt16(Offset - FirstOffset),
-                                 "stream.address");
+        unsigned Base = std::min<int64_t>(std::max<int64_t>(Index, 0), Stride);
+        while (Base && !DT.dominates(cast<Instruction>(Addresses[Base]), At))
+          --Base;
+        IRBuilder<> B(At);
+        return B.CreateAdd(Addresses[Base], B.getInt16(Index - Base),
+                           "stream.address");
+      };
+      for (auto [P, Offset] : llvm::reverse(Pointers)) {
+        if (!P->use_empty()) {
+          IRBuilder<> At(P);
+          P->replaceAllUsesWith(
+              At.CreateIntToPtr(AddressAt(P, Offset), P->getType()));
         }
-        Add->replaceAllUsesWith(Address);
-        Add->eraseFromParent();
+        P->eraseFromParent();
       }
-      for (auto *P : LastPointers) {
-        IRBuilder<> At(P);
-        P->setOperand(0, At.CreateAdd(&Phi, At.getInt16(-FirstOffset),
-                                      "stream.original"));
+      for (auto *Add : Offsets) {
+        if (!Add->use_empty()) {
+          int64_t Offset = cast<ConstantInt>(Add->getOperand(1))->getSExtValue();
+          Add->replaceAllUsesWith(AddressAt(Add, Offset));
+        }
+        Add->eraseFromParent();
       }
       Changed = true;
     }
@@ -386,10 +503,11 @@ public:
 bool Z80PrepareLoops::runOnFunction(Function &F) {
   const auto &ST = *TM.getSubtargetImpl(F);
   if ((!PrepareLoopMasks && !RotateCountedLoops && !RebaseForwardCursors &&
-       !NarrowShiftRecurrences && !ReuseLoopExitOffsets) ||
+       !NarrowShiftRecurrences && !ReuseLoopExitOffsets &&
+       !ReuseExitComparisons) ||
       skipFunction(F) || !ST.is16Bit() || ST.hasEZ80Ops())
     return false;
-  bool Changed = false;
+  bool Changed = ReuseExitComparisons && reuseExitComparisons(F);
   /* Rotate the original loop before adding extensions for its wider users.
      Such extensions can otherwise obscure the isolated countdown test. */
   auto Finish = [&] {
