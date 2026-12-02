@@ -86,12 +86,12 @@ exit:
   ret i16 %first
 }
 
-; Preserve the original rematerialization choice across an opaque call.
+; Reuse the adjacent cursor when it replaces the base across an opaque call.
 define i16 @call_boundary(i16 %base, i8 %choice) nounwind {
 ; CHECK-LABEL: name: call_boundary
 ; CHECK: bb.{{[0-9]+}}.tail:
 ; CHECK: CALL16 @opaque
-; CHECK: ADD16ao
+; CHECK: INC16r
 entry:
   %first = add i16 %base, 1
   %p1 = inttoptr i16 %first to ptr

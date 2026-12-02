@@ -32,9 +32,16 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineJumpTableInfo.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
+static cl::opt<bool> ReuseCrossingBases(
+    "z80-reuse-crossing-bases", cl::Hidden, cl::init(true),
+    cl::desc("Replace call-crossing bases with adjacent address cursors"));
+static cl::opt<bool> CallPagePairs(
+    "z80-call-page-pairs", cl::Hidden, cl::init(true),
+    cl::desc("Keep variable-page cursors in register pairs across calls"));
 using namespace MIPatternMatch;
 
 #define DEBUG_TYPE "Z80-isel"
@@ -689,6 +696,7 @@ static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
   Register OriginalBase = Base;
   Base = Root(Base);
   bool AcrossCall = false;
+  const MachineInstr *LastCall = nullptr;
   bool IndexCallArgument = false;
   SmallSet<Register, 16> UsedAfterCall;
   // Even keys identify register roots; odd keys identify constant pages.
@@ -716,6 +724,8 @@ static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
             MRI.getType(MO.getReg()).isValid() &&
             MRI.getType(MO.getReg()).getSizeInBits() == 16)
           UsedAfterCall.insert(MO.getReg());
+    if (!AcrossCall && (Candidate.isCall() || Candidate.isInlineAsm()))
+      LastCall = &Candidate;
     AcrossCall |= Candidate.isCall() || Candidate.isInlineAsm();
     if (Candidate.isCall())
       for (const auto &MO : Candidate.uses())
@@ -779,8 +789,31 @@ static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
        such a call can split the advancing cursor into expensive bank copies. */
     bool AlreadyCrossesCall = AcrossCall && !IndexCallArgument &&
         UsedAfterCall.contains(Candidate.getOperand(0).getReg());
+    bool ReplacesCrossingBase = false;
+    /* Replacing the base leaves just one word crossing the call. An index
+       argument can restrict its placement without adding a second live word;
+       retain the adjacent cursor instead of spilling and rebuilding the base. */
+    if (ReuseCrossingBases && AcrossCall && LastCall &&
+        LastCall->getParent() == I.getParent()) {
+      SmallPtrSet<const MachineInstr *, 32> BeforeCall;
+      unsigned Budget = 128;
+      for (const auto &Before : *I.getParent()) {
+        if (&Before == LastCall || !Budget--)
+          break;
+        BeforeCall.insert(&Before);
+      }
+      unsigned Uses = 0;
+      ReplacesCrossingBase = llvm::all_of(
+          MRI.use_nodbg_instructions(OriginalBase), [&](const auto &Use) {
+            if (++Uses > 32)
+              return false;
+            return &Use == &I || BeforeCall.contains(&Use) ||
+                   (Use.getParent() != I.getParent() &&
+                    Visited.contains(Use.getParent()));
+          });
+    }
     if (Extended && (((AcrossCall || OtherAddresses.size() > 1) &&
-                      !AlreadyCrossesCall) ||
+                      !AlreadyCrossesCall && !ReplacesCrossingBase) ||
                      MRI.use_nodbg_empty(Candidate.getOperand(0).getReg())))
       continue;
     auto Offset = getIConstantVRegVal(Add->getOperand(2).getReg(), MRI);
@@ -1791,10 +1824,26 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
         PtrMI = nullptr;
         break;
       }
-      if (MachineInstr *IntMI = MRI.getVRegDef(PtrMI->getOperand(1).getReg()))
+      if (MachineInstr *IntMI = MRI.getVRegDef(PtrMI->getOperand(1).getReg())) {
         if (IntMI->getOpcode() == TargetOpcode::G_CONSTANT)
           MOs.push_back(MachineOperand::CreateImm(
               IntMI->getOperand(1).getCImm()->getSExtValue() + Off));
+        /* Integer word addresses use the same displacement arithmetic as
+           pointer additions. Expose the base before selecting its add so
+           adjacent word and byte fields can share an index register. */
+        else if (STI.is16Bit() && !STI.hasEZ80Ops() &&
+                 Ty == LLT::scalar(16) &&
+                 IntMI->getOpcode() == TargetOpcode::G_ADD)
+          if (auto C = getIConstantVRegVal(IntMI->getOperand(2).getReg(), MRI)) {
+            int64_t NewOff = Off + C->getSExtValue();
+            if (isInt<8>(NewOff) && isInt<8>(NewOff + 1))
+              if (auto *Base = MRI.getVRegDef(IntMI->getOperand(1).getReg())) {
+                PtrMI = Base;
+                Off = NewOff;
+                continue;
+              }
+          }
+      }
       break;
     case TargetOpcode::G_GLOBAL_VALUE:
       if (PreferRegPtrFor8) {
@@ -2814,7 +2863,8 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
          loops. Reuse its value without moving any memory operation, retaining
          a single pair through the sequence instead of reconstructing each
          low-byte offset from the original cursor. */
-      if (!Previous && Original && !HasCalls && std::abs(Step) <= 16) {
+      if (!Previous && Original && (!HasCalls || (CallPagePairs && !PageConstant)) &&
+          std::abs(Step) <= 16) {
         if (!PageDominators)
           PageDominators.emplace(MF);
         auto *Node = PageDominators->getNode(I.getParent());
@@ -2841,7 +2891,8 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
         }
       }
       if (Previous) {
-        if (!HasCalls && MRI.getType(Base) == LLT::scalar(16)) {
+        if ((!HasCalls || (CallPagePairs && !PageConstant)) &&
+            MRI.getType(Base) == LLT::scalar(16)) {
           auto Inc = MIB.buildInstr(Direction > 0 ? Z80::INCL16 : Z80::DECL16,
                                     {DstReg}, {Previous});
           if (!constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI))
