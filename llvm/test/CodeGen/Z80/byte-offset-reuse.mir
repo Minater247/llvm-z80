@@ -1,0 +1,38 @@
+# RUN: llc -run-pass=z80-postlegalizer-combiner -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -z80-reuse-byte-offsets=false -run-pass=z80-postlegalizer-combiner -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=OFF
+--- |
+  target triple = "z80"
+  define void @offsets(ptr %port) { ret void }
+...
+---
+name: offsets
+legalized: true
+tracksRegLiveness: true
+# CHECK-LABEL: name: offsets
+# CHECK: [[FIRST:%[0-9]+]]:_(s8) = G_ADD {{%[0-9]+}}, {{%[0-9]+}}
+# CHECK: G_STORE
+# CHECK: [[ONE:%[0-9]+]]:_(s8) = G_CONSTANT i8 1
+# CHECK-NEXT: [[HIGH:%[0-9]+]]:_(s8) = G_LOAD
+# CHECK-NEXT: [[NEXT:%[0-9]+]]:_(s8) = G_ADD [[FIRST]], [[ONE]]
+# CHECK-NEXT: {{%[0-9]+}}:_(s16) = G_MERGE_VALUES [[NEXT]](s8), [[HIGH]](s8)
+# OFF-LABEL: name: offsets
+# OFF: {{%[0-9]+}}:_(s8) = nuw nsw G_ADD [[BASE:%[0-9]+]], {{%[0-9]+}}
+# OFF: {{%[0-9]+}}:_(s8) = nuw nsw G_ADD [[BASE]], {{%[0-9]+}}
+# OFF-NEXT: {{%[0-9]+}}:_(s8) = G_LOAD
+body: |
+  bb.0:
+    liveins: $c, $hl
+    %0:_(s8) = COPY $c
+    %10:_(p0) = COPY $hl
+    %1:_(s8) = G_CONSTANT i8 1
+    %2:_(s8) = G_CONSTANT i8 2
+    %3:_(s8) = G_CONSTANT i8 49
+    %4:_(s8) = nuw nsw G_ADD %0, %1
+    %5:_(s16) = G_MERGE_VALUES %4(s8), %3(s8)
+    G_STORE %5(s16), %10(p0) :: (volatile store (s16) into %ir.port, align 1)
+    %6:_(s8) = nuw nsw G_ADD %0, %2
+    %7:_(s8) = G_LOAD %10(p0) :: (volatile load (s8) from %ir.port)
+    %8:_(s16) = G_MERGE_VALUES %6(s8), %7(s8)
+    G_STORE %8(s16), %10(p0) :: (volatile store (s16) into %ir.port, align 1)
+    RET16 implicit-def $sps, implicit $sps
+...

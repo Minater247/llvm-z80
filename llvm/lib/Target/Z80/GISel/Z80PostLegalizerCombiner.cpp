@@ -24,12 +24,17 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Target/TargetMachine.h"
 
 #define DEBUG_TYPE "z80-postlegalizer-combiner"
 
 using namespace llvm;
+
+static cl::opt<bool> ReuseByteOffsets(
+    "z80-reuse-byte-offsets", cl::Hidden, cl::init(true),
+    cl::desc("Reuse advanced byte offsets for address construction and PHIs"));
 
 #define GET_GICOMBINER_DEPS
 #include "Z80GenPostLegalizeGICombiner.inc"
@@ -203,6 +208,111 @@ Z80PostLegalizerCombiner::Z80PostLegalizerCombiner(bool IsOptNone)
   initializeZ80PostLegalizerCombinerPass(*PassRegistry::getPassRegistry());
 }
 
+/// Reuse advanced bytes when forming addresses and incoming PHI values.
+/// Equivalent truncations share a base and additions wrap at byte width.
+/// Address construction reuses local single-use values; PHI inputs may also
+/// reuse values from dominating blocks. Memory operations retain their order.
+static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
+  auto &MRI = MF.getRegInfo();
+  struct Offset {
+    MachineInstr *MI;
+    int64_t Amount;
+    bool SingleUse;
+    unsigned Order;
+  };
+  DenseMap<Register, SmallVector<Offset, 8>> Offsets;
+  SmallVector<std::pair<Register, Offset>, 16> Inputs;
+  unsigned Order = 0;
+  for (auto &MBB : MF)
+    for (auto &MI : MBB) {
+      if (MI.getOpcode() != TargetOpcode::G_ADD ||
+          MRI.getType(MI.getOperand(0).getReg()) != LLT::scalar(8))
+        continue;
+      auto C = getIConstantVRegValWithLookThrough(MI.getOperand(2).getReg(), MRI);
+      if (!C || C->Value.isZero() || !C->Value.isSignedIntN(6))
+        continue;
+      Register Base = getSrcRegIgnoringCopies(MI.getOperand(1).getReg(), MRI);
+      auto *Def = MRI.getVRegDef(Base);
+      if (Def && Def->getOpcode() == TargetOpcode::G_TRUNC)
+        Base = getSrcRegIgnoringCopies(Def->getOperand(1).getReg(), MRI);
+      Offset Item{&MI, C->Value.getSExtValue(),
+                  MRI.hasOneNonDBGUse(MI.getOperand(0).getReg()), Order++};
+      auto &Choices = Offsets[Base];
+      if (Choices.size() < 32)
+        Choices.push_back(Item);
+      Register Result = MI.getOperand(0).getReg();
+      if (Inputs.size() < 128 &&
+          llvm::any_of(MRI.use_nodbg_instructions(Result), [](const auto &Use) {
+            return Use.getOpcode() == TargetOpcode::G_PHI ||
+                   Use.getOpcode() == TargetOpcode::G_MERGE_VALUES;
+          }))
+        Inputs.emplace_back(Base, Item);
+    }
+  bool Changed = false;
+  SmallVector<MachineInstr *, 16> Updated;
+  for (auto [Base, Input] : Inputs) {
+    auto &MI = *Input.MI;
+    Register Result = MI.getOperand(0).getReg();
+    bool PhiInput = MRI.hasOneNonDBGUse(Result) &&
+                    MRI.use_nodbg_begin(Result)->getParent()->getOpcode() ==
+                        TargetOpcode::G_PHI;
+    if (!PhiInput && !MRI.hasOneNonDBGUse(Result))
+      continue;
+    MachineInstr *Best = nullptr;
+    int64_t Delta = Input.Amount;
+    for (auto Candidate : Offsets.find(Base)->second) {
+      /* Positions remain stable until the later sinking walk. Same-block
+         dominance can use their order instead of scanning the block again
+         for every pair of candidate additions. */
+      if (Candidate.MI->getParent() == MI.getParent()) {
+        if (Candidate.Order >= Input.Order)
+          continue;
+      } else if (!PhiInput ||
+                 !MDT.dominates(Candidate.MI->getParent(), MI.getParent()))
+        continue;
+      if (!PhiInput && !Candidate.SingleUse)
+        continue;
+      int64_t Distance = Input.Amount - Candidate.Amount;
+      if (std::abs(Distance) < std::abs(Delta)) {
+        Best = Candidate.MI;
+        Delta = Distance;
+      }
+    }
+    if (!Best)
+      continue;
+    /* Byte legalization flattens offsets through wider additions. Restore
+       the useful dependency after combining, so an exit no longer keeps
+       the original address alive throughout a partially consumed group. */
+    Best->clearFlags(MachineInstr::NoUWrap | MachineInstr::NoSWrap);
+    MI.clearFlags(MachineInstr::NoUWrap | MachineInstr::NoSWrap);
+    MachineIRBuilder B(MI);
+    auto Amount = B.buildConstant(LLT::scalar(8), Delta);
+    MI.getOperand(1).setReg(Best->getOperand(0).getReg());
+    MI.getOperand(2).setReg(Amount.getReg(0));
+    Updated.push_back(&MI);
+    Changed = true;
+  }
+  /* Keep each update after accesses to its predecessor. Legalization may
+     have placed independent sums early; after chaining them, that placement
+     unnecessarily overlaps old and new cursors. Sink pure byte arithmetic
+     to its first local observer, stopping at calls and control flow. */
+  for (auto *MI : llvm::reverse(Updated)) {
+    auto &MBB = *MI->getParent();
+    auto Stop = std::next(MI->getIterator());
+    Register Result = MI->getOperand(0).getReg();
+    unsigned Budget = 32;
+    while (Stop != MBB.end() && Budget--) {
+      if (Stop->isCall() || Stop->isInlineAsm() || Stop->isTerminator() ||
+          Stop->readsRegister(Result, nullptr))
+        break;
+      ++Stop;
+    }
+    if (Stop != std::next(MI->getIterator()))
+      MBB.splice(Stop, &MBB, MI->getIterator());
+  }
+  return Changed;
+}
+
 bool Z80PostLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
   if (MF.getProperties().hasFailedISel())
     return false;
@@ -228,7 +338,10 @@ bool Z80PostLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
   Z80PostLegalizerCombinerImpl Impl(MF, CInfo, &TPC, *VT,
                                     /*CSEInfo*/ nullptr, RuleConfig, ST, MDT,
                                     LI);
-  return Impl.combineMachineInstrs();
+  bool Changed = Impl.combineMachineInstrs();
+  if (ReuseByteOffsets && EnableOpt && MDT && ST.is16Bit() && !ST.hasEZ80Ops())
+    Changed |= reuseByteOffsets(MF, *MDT);
+  return Changed;
 }
 
 char Z80PostLegalizerCombiner::ID = 0;
