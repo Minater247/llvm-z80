@@ -1511,6 +1511,11 @@ let Defs = [F], hasSideEffects = 0 in {
   def DECL16 : Pseudo<"", "", "$dst = $src", (outs R16:$dst), (ins R16:$src)>;
 }
 
+// Updating the page keeps the low byte in the same pair.
+let hasSideEffects = 0 in
+  def SETH16 : Pseudo<"", "", "$dst = $src", (outs R16:$dst),
+                      (ins R16:$src, i8imm:$page)>;
+
 // Bank-aware whole-pair operations preserve the inactive bank and flags.
 // They remain atomic until emission; ordinary byte operands still name A.
 let Defs = [SPS], Uses = [SPS], hasSideEffects = 0 in {
@@ -1528,6 +1533,8 @@ let hasSideEffects = 0 in {
   let Defs = [F] in
   def BANK_ADD16 : Pseudo<"", "", "$dst = $imp", (outs B16:$dst),
                           (ins B16:$imp, BO16:$src)>;
+  def BANK_SETH16 : Pseudo<"", "", "$dst = $src", (outs B16:$dst),
+                           (ins B16:$src, i8imm:$page)>;
   def BANK_INC16 : Pseudo<"", "", "$dst = $src", (outs B16:$dst), (ins B16:$src)>;
   def BANK_DEC16 : Pseudo<"", "", "$dst = $src", (outs B16:$dst), (ins B16:$src)>;
   let Defs = [F] in {

@@ -1,0 +1,75 @@
+# RUN: llc -mattr=+alternate-regs -start-before=postrapseudos -verify-machineinstrs %s -o %t.s
+# RUN: %python %S/Inputs/set-word-high.py %t.s
+--- |
+  target triple = "z80"
+  define void @set_hl() { ret void }
+  define void @set_de() { ret void }
+  define void @set_bc() { ret void }
+  define void @set_iy() { ret void }
+  define void @set_hl_alt() { ret void }
+  define void @set_de_alt() { ret void }
+  define void @set_bc_alt() { ret void }
+...
+---
+name: set_hl
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $hl, $f
+    $hl = SETH16 $hl, 98
+    RET16 implicit-def $sps, implicit $sps, implicit $hl, implicit $f
+...
+---
+name: set_de
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de, $f
+    $de = SETH16 $de, 98
+    RET16 implicit-def $sps, implicit $sps, implicit $de, implicit $f
+...
+---
+name: set_bc
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc, $f
+    $bc = SETH16 $bc, 98
+    RET16 implicit-def $sps, implicit $sps, implicit $bc, implicit $f
+...
+---
+name: set_iy
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $iy, $f
+    $iy = SETH16 $iy, 98
+    RET16 implicit-def $sps, implicit $sps, implicit $iy, implicit $f
+...
+---
+name: set_hl_alt
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $hl_alt, $f
+    $hl_alt = BANK_SETH16 $hl_alt, 98
+    RET16 implicit-def $sps, implicit $sps, implicit $hl_alt, implicit $f
+...
+---
+name: set_de_alt
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de_alt, $f
+    $de_alt = BANK_SETH16 $de_alt, 98
+    RET16 implicit-def $sps, implicit $sps, implicit $de_alt, implicit $f
+...
+---
+name: set_bc_alt
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc_alt, $f
+    $bc_alt = BANK_SETH16 $bc_alt, 98
+    RET16 implicit-def $sps, implicit $sps, implicit $bc_alt, implicit $f
+...

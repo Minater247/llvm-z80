@@ -265,7 +265,8 @@ void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
       Emit(Z80::EXX16);
     return;
   }
-  if (Opc == Z80::BANK_LD16ri || Opc == Z80::BANK_LD16rm ||
+  if (Opc == Z80::BANK_SETH16 || Opc == Z80::BANK_LD16ri ||
+      Opc == Z80::BANK_LD16rm ||
       Opc == Z80::BANK_LD16mr || Opc == Z80::BANK_INC16 ||
       Opc == Z80::BANK_DEC16 || Opc == Z80::BANK_INCL16 ||
       Opc == Z80::BANK_DECL16 || Opc == Z80::BANK_LD8ap ||
@@ -314,6 +315,11 @@ void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
         Z80MCInstLower Lower(*MF, *this);
         Emit(Z80::LD16ri,
              {Pair, *Lower.LowerMachineOperand(MI, MI->getOperand(1))});
+      } else if (Opc == Z80::BANK_SETH16) {
+        const auto &TRI = *getSubtarget().getRegisterInfo();
+        Emit(Z80::LD8ri,
+             {Reg(TRI.getSubReg(Main(MI->getOperand(0).getReg()), Z80::sub_high)),
+              MCOperand::createImm(MI->getOperand(2).getImm())});
       } else if (Opc == Z80::BANK_INCL16 || Opc == Z80::BANK_DECL16) {
         const auto &TRI = *getSubtarget().getRegisterInfo();
         auto Low = Reg(TRI.getSubReg(Main(MI->getOperand(Op).getReg()),

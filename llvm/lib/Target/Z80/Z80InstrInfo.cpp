@@ -227,6 +227,7 @@ Z80InstrInfo::getEmissionPseudoSize(const MachineInstr &MI) const {
                    Z80::HL_ALT
                ? 5
                : 6;
+  case Z80::BANK_SETH16:
   case Z80::BANK_LD8pg:
   case Z80::BANK_BIT8pb:
   case Z80::BANK_LD8pi:
@@ -1569,6 +1570,17 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   switch (unsigned Opc = MI.getOpcode()) {
   default:
     return false;
+  case Z80::BANK_SETH16:
+    if (Z80::ALT16RegClass.contains(MI.getOperand(0).getReg()))
+      return false;
+    [[fallthrough]];
+  case Z80::SETH16:
+    MI.setDesc(get(Z80::LD8ri));
+    MI.getOperand(0).setReg(
+        TRI.getSubReg(MI.getOperand(0).getReg(), Z80::sub_high));
+    MI.untieRegOperand(0);
+    MI.removeOperand(1);
+    break;
   case Z80::INCL16:
   case Z80::DECL16:
     MI.setDesc(get(Opc == Z80::INCL16 ? Z80::INC8r : Z80::DEC8r));

@@ -475,7 +475,8 @@ static bool selectBankInstructions(MachineFunction &MF) {
       AccumulatorStore |= Opc == Z80::LD8pa;
       MemoryAddress |= Opc == Z80::LD8ap || Opc == Z80::LD8pa ||
                        Opc == Z80::LD8A_POST16 || CanUseAccumulator;
-      HasBankOperation |= Opc == Z80::INCL16 || Opc == Z80::DECL16 ||
+      HasBankOperation |= Opc == Z80::SETH16 ||
+                          Opc == Z80::INCL16 || Opc == Z80::DECL16 ||
                           Opc == Z80::ADD16rr || Opc == Z80::INC16r ||
                           Opc == Z80::DEC16r || Opc == Z80::LD8ap ||
                           Opc == Z80::LD8pa || Opc == Z80::LD8A_POST16;
@@ -491,7 +492,8 @@ static bool selectBankInstructions(MachineFunction &MF) {
         BankAddresses.insert(R);
       if (Opc != TargetOpcode::COPY && Opc != Z80::BANK_KNOWN16 &&
           Opc != Z80::LD16ri && !BankMemory && Opc != Z80::ADD16rr &&
-          Opc != Z80::INCL16 && Opc != Z80::DECL16 && Opc != Z80::INC16r &&
+          Opc != Z80::SETH16 && Opc != Z80::INCL16 &&
+          Opc != Z80::DECL16 && Opc != Z80::INC16r &&
           Opc != Z80::DEC16r && Opc != Z80::LD8ap && Opc != Z80::LD8pa &&
           Opc != Z80::LD8A_POST16 && !CanUseAccumulator) {
         Eligible = false;
@@ -570,6 +572,7 @@ static bool selectBankInstructions(MachineFunction &MF) {
   // endpoints through the chain before widening any register class.
   auto UpdateOperand = [](const MachineInstr &MI) -> std::optional<unsigned> {
     switch (MI.getOpcode()) {
+    case Z80::SETH16:
     case Z80::INCL16:
     case Z80::DECL16:
     case Z80::INC16r:
@@ -709,6 +712,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
       case Z80::LD16ri:
         NewOpc = Z80::BANK_LD16ri;
         break;
+      case Z80::SETH16:
+        NewOpc = Z80::BANK_SETH16;
+        break;
       case Z80::INCL16:
         NewOpc = Z80::BANK_INCL16;
         break;
@@ -830,6 +836,7 @@ static void identifySingleBankRegion(MachineFunction &MF) {
                   Opc == Z80::BANK_LD8ap || Opc == Z80::BANK_LD8pa ||
                   Opc == Z80::BANK_INCL16 || Opc == Z80::BANK_DECL16 ||
                   Opc == Z80::BANK_INC16 || Opc == Z80::BANK_DEC16 ||
+                  Opc == Z80::BANK_SETH16 ||
                   Opc == Z80::BANK_LD16ri || Opc == Z80::BANK_KNOWN16 ||
                   Opc == Z80::BANK_LD8A_POST16 || Opc == Z80::BANK_LD16rm ||
                   Opc == Z80::BANK_LD16mr;

@@ -202,7 +202,8 @@ unsigned extraAccessCost(const MachineInstr &MI, unsigned Operand, MCRegister P,
         ((Opc == Z80::BANK_LD8pa || Opc == Z80::BANK_LD16ri ||
           Opc == Z80::BANK_BIT8pb || Opc == Z80::BANK_LD8pi ||
           Opc == Z80::BANK_INC16 || Opc == Z80::BANK_DEC16 ||
-          Opc == Z80::BANK_INCL16 || Opc == Z80::BANK_DECL16) &&
+          Opc == Z80::BANK_INCL16 || Opc == Z80::BANK_DECL16 ||
+          Opc == Z80::BANK_SETH16) &&
          Operand == 0))
       return Bytes ? 2 : 8;
   }

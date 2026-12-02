@@ -2830,7 +2830,7 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
         }
       }
       if (Previous) {
-        if (Original && !HasCalls) {
+        if (!HasCalls && MRI.getType(Base) == LLT::scalar(16)) {
           auto Inc = MIB.buildInstr(Direction > 0 ? Z80::INCL16 : Z80::DECL16,
                                     {DstReg}, {Previous});
           if (!constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI))
@@ -2866,6 +2866,48 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
             Use->setIsKill(false);
           }
         }
+        I.eraseFromParent();
+        return RBI.constrainGenericRegister(DstReg, *RC, MRI);
+      }
+    }
+    /* Bank arguments and words loaded beside bank-resident addresses can
+       replace their page in place. Independent lanes would force primary
+       construction. Keep ordinary inputs split: copying just the low byte can
+       be cheaper than a tied word copy into a different destination pair. */
+    if (STI.useAlternateRegs() && STI.is16Bit() && !STI.hasEZ80Ops()) {
+      auto Page = getIConstantVRegVal(I.getOperand(2).getReg(), MRI);
+      auto *Low = Page ? MRI.getVRegDef(I.getOperand(1).getReg()) : nullptr;
+      Register Word;
+      if (Low && Low->getOpcode() == TargetOpcode::G_TRUNC)
+        Word = Low->getOperand(1).getReg();
+      else if (Low && Low->getOpcode() == TargetOpcode::G_UNMERGE_VALUES &&
+               Low->getNumExplicitDefs() == 2 &&
+               Low->getOperand(0).getReg() == I.getOperand(1).getReg())
+        Word = Low->getOperand(2).getReg();
+      bool BankWord = false;
+      if (Word && MRI.getType(Word) == LLT::scalar(16)) {
+        Register Input = Word;
+        for (unsigned Budget = 0; Budget != 8; ++Budget) {
+          auto *Def = MRI.getVRegDef(Input);
+          if (Def && Def->getOpcode() == TargetOpcode::G_LOAD &&
+              MF.getFunction().hasFnAttribute("z80-address-arguments")) {
+            BankWord = true;
+            break;
+          }
+          if (!Def || !Def->isFullCopy())
+            break;
+          Input = Def->getOperand(1).getReg();
+          if (Input.isPhysical()) {
+            BankWord = Z80::ALT16RegClass.contains(Input);
+            break;
+          }
+        }
+      }
+      if (Page && BankWord) {
+        auto Set = MIB.buildInstr(Z80::SETH16, {DstReg},
+                                  {Word, Page->getZExtValue()});
+        if (!constrainSelectedInstRegOperands(*Set, TII, TRI, RBI))
+          return false;
         I.eraseFromParent();
         return RBI.constrainGenericRegister(DstReg, *RC, MRI);
       }

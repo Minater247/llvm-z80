@@ -150,6 +150,9 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
         return 0;
       MainOpc = Z80::ADD16rr;
       break;
+    case Z80::BANK_SETH16:
+      MainOpc = Z80::SETH16;
+      break;
     case Z80::BANK_LD16ri:
       MainOpc = Z80::LD16ri;
       break;
@@ -262,6 +265,8 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
               else
                 MO.setIsKill(false);
             }
+          if (MI.getOpcode() == Z80::SETH16)
+            TII.expandPostRAPseudo(MI);
         }
         for (auto &MI : MBB)
           if (MI.isReturn()) {
@@ -671,7 +676,8 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
             for (unsigned Op : {0u, 1u})
               Operation.getOperand(Op).setReg(
                   TRI.getSubReg(Operation.getOperand(Op).getReg(), Z80::sub_low));
-          if (Operation.getOpcode() == Z80::ADD16rr)
+          if (Operation.getOpcode() == Z80::ADD16rr ||
+              Operation.getOpcode() == Z80::SETH16)
             TII.expandPostRAPseudo(Operation);
         }
         auto Exit = BuildMI(MBB, End, DL, TII.get(Z80::EXX16));

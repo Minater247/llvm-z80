@@ -146,7 +146,7 @@ define void @different_pages(ptr %source, i8 %start) {
 ; Legalizing masked word arithmetic can create separate equal page constants.
 define void @wide_base(ptr %source, i16 %start) {
 ; CHECK-LABEL: name: wide_base
-; CHECK-COUNT-3: INC8r
+; CHECK-COUNT-3: INCL16
   %b0 = add i16 %start, 0
   %z0 = and i16 %b0, 255
   %a0 = or i16 %z0, 12544
