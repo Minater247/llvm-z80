@@ -1372,10 +1372,12 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
           } else {
             MIRBuilder.buildCopy(DE, DstReg);
             MIRBuilder.buildCopy(HL, SrcReg);
+            MachineInstr *LastTransfer = nullptr;
             if (ConstLen->Value.ule(6)) {
               unsigned count = ConstLen->Value.getZExtValue();
               while (count--) {
                 auto LDI = MIRBuilder.buildInstr(Is24Bit ? Z80::LDI24 : Z80::LDI16);
+                LastTransfer = LDI;
                 /* The count affects only unused flags in an unrolled copy.
                    Keep its clobber and mark the initial input undefined in
                    either register width. */
@@ -1396,9 +1398,55 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
               }
             } else {
               MIRBuilder.buildCopy(BC, LenReg);
-              MIRBuilder.buildInstr(Is24Bit ? Z80::LDIR24 : Z80::LDIR16)
-                  .addMemOperand(StoreMMO)
-                  .addMemOperand(LoadMMO);
+              LastTransfer =
+                  MIRBuilder.buildInstr(Is24Bit ? Z80::LDIR24 : Z80::LDIR16)
+                      .addMemOperand(StoreMMO)
+                      .addMemOperand(LoadMMO);
+            }
+            if (Opc == G_MEMCPY || Opc == G_MEMCPY_INLINE) {
+              auto IntegerAddress = [&](Register R) {
+                auto *Def = getDefIgnoringCopies(R, MRI);
+                return Def && Def->getOpcode() == G_INTTOPTR
+                           ? Def->getOperand(1).getReg()
+                           : Register();
+              };
+              Register SrcInteger = IntegerAddress(SrcReg);
+              Register DstInteger = IntegerAddress(DstReg);
+              SmallVector<MachineInstr *, 4> Ends;
+              unsigned Budget = 128;
+              for (auto It = std::next(MI.getIterator());
+                   It != MI.getParent()->end() && Budget--; ++It) {
+                if (It->getOpcode() != G_ADD && It->getOpcode() != G_PTR_ADD)
+                  continue;
+                Register Base = It->getOperand(1).getReg();
+                auto Offset = getIConstantVRegValWithLookThrough(
+                    It->getOperand(2).getReg(), MRI);
+                if (!Offset && It->getOpcode() == G_ADD) {
+                  Offset = getIConstantVRegValWithLookThrough(Base, MRI);
+                  Base = It->getOperand(2).getReg();
+                }
+                if (!Offset ||
+                    MRI.getType(It->getOperand(0).getReg()).getSizeInBits() !=
+                        LenTy.getSizeInBits() ||
+                    Offset->Value.zextOrTrunc(LenTy.getSizeInBits()) !=
+                        ConstLen->Value.zextOrTrunc(LenTy.getSizeInBits()))
+                  continue;
+                Register EndReg;
+                if (Base == SrcReg || Base == SrcInteger)
+                  EndReg = HL;
+                else if (Base == DstReg || Base == DstInteger)
+                  EndReg = DE;
+                if (!EndReg)
+                  continue;
+                /* Capture the transfer's end address before later work can
+                   clobber it. Integer-address cursors and pointer cursors
+                   observe the same wrapping register-width addition. */
+                LastTransfer->clearRegisterDeads(EndReg);
+                MIRBuilder.buildCopy(It->getOperand(0).getReg(), EndReg);
+                Ends.push_back(&*It);
+              }
+              for (auto *End : Ends)
+                End->eraseFromParent();
             }
           }
         } else {
