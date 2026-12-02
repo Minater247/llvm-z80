@@ -1280,9 +1280,7 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
   LLT LenTy = LLT::scalar(DL.getIndexSizeInBits(DstTy.getAddressSpace()));
   LenReg = MIRBuilder.buildZExtOrTrunc(LenTy, LenReg).getReg(0);
 
-  // We need to make sure the number of bytes is non-zero for this lowering to
-  // be correct.  Since we only need to lower constant-length intrinsics for
-  // now, just support those.
+  // A constant nonzero length permits unrolling or an unconditional transfer.
   if (Opc == G_MEMCPY_INLINE || !MF.getFunction().hasOptNone()) {
     if (auto ConstLen = getIConstantVRegValWithLookThrough(LenReg, MRI)) {
       // Doing something with zero bytes is a noop anyway.
@@ -1378,17 +1376,15 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
               unsigned count = ConstLen->Value.getZExtValue();
               while (count--) {
                 auto LDI = MIRBuilder.buildInstr(Is24Bit ? Z80::LDI24 : Z80::LDI16);
-                // we don't care about the input value of BC, so remove its use
+                /* The count affects only unused flags in an unrolled copy.
+                   Keep its clobber and mark the initial input undefined in
+                   either register width. */
                 if (count == ConstLen->Value.getZExtValue() - 1) {
-                  for (int i = LDI->getNumOperands() - 1; i >= 0; --i) {
-                      MachineOperand &Op = LDI->getOperand(i);
-                      if (Op.isReg() && Op.getReg() == Z80::BC) {
-                          LDI->removeOperand(i);
-                          continue;
-                      }
-                  }
-                  LDI.addReg(BC, RegState::ImplicitDefine);
+                  for (auto &Op : LDI->operands())
+                    if (Op.isReg() && Op.isUse() && Op.getReg() == BC)
+                      Op.setIsUndef(true);
                 }
+                LDI.addMemOperand(StoreMMO).addMemOperand(LoadMMO);
                 // at the end mark all defined registers as dead
                 if (count == 0) {
                   for (auto& OP : LDI->operands()) {
@@ -1400,24 +1396,9 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
               }
             } else {
               MIRBuilder.buildCopy(BC, LenReg);
-              unsigned len = ConstLen->Value.getZExtValue();
-              static const char *call_name[32] = {"_memcpy32", 0};
-              int name_index = len % 32;
-              if (!call_name[name_index]) {
-                  char buf[16];
-                  snprintf(buf, sizeof(buf), "_memcpy%02d", name_index);
-                  call_name[name_index] = strdup(buf);
-              }
-              MIRBuilder.buildInstr(Is24Bit ? Z80::CALL24 : Z80::CALL16)
-                .addExternalSymbol(call_name[name_index])
-                .addReg(DE, RegState::ImplicitKill)
-                .addReg(DE, RegState::ImplicitDefine + RegState::Dead)
-                .addReg(HL, RegState::ImplicitKill)
-                .addReg(HL, RegState::ImplicitDefine + RegState::Dead)
-                .addReg(BC, RegState::ImplicitKill)
-                .addReg(BC, RegState::ImplicitDefine + RegState::Dead)
-                .cloneMemRefs(MI)
-              ;
+              MIRBuilder.buildInstr(Is24Bit ? Z80::LDIR24 : Z80::LDIR16)
+                  .addMemOperand(StoreMMO)
+                  .addMemOperand(LoadMMO);
             }
           }
         } else {
