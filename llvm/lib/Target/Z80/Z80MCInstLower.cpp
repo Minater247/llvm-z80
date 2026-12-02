@@ -137,6 +137,28 @@ void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Exchange);
     return;
   }
+  if (Opc == Z80::INC16cc || Opc == Z80::DEC16cc ||
+      Opc == Z80::INCH16cc || Opc == Z80::DECH16cc) {
+    auto *Done = OutContext.createTempSymbol("step");
+    int64_t CC = MI->getOperand(2).getImm() ^ 1;
+    MCInst Skip;
+    Skip.setOpcode(CC < Z80::COND_PO ? Z80::JRCC : Z80::JP16CC);
+    Skip.addOperand(MCOperand::createExpr(MCSymbolRefExpr::create(Done, OutContext)));
+    Skip.addOperand(MCOperand::createImm(CC));
+    EmitToStreamer(*OutStreamer, Skip);
+    MCInst Step;
+    bool High = Opc == Z80::INCH16cc || Opc == Z80::DECH16cc;
+    bool Inc = Opc == Z80::INC16cc || Opc == Z80::INCH16cc;
+    Step.setOpcode(High ? (Inc ? Z80::INC8r : Z80::DEC8r)
+                        : (Inc ? Z80::INC16r : Z80::DEC16r));
+    MCRegister Reg = MI->getOperand(0).getReg();
+    if (High)
+      Reg = MF->getSubtarget().getRegisterInfo()->getSubReg(Reg, Z80::sub_high);
+    Step.addOperand(MCOperand::createReg(Reg));
+    EmitToStreamer(*OutStreamer, Step);
+    OutStreamer->emitLabel(Done);
+    return;
+  }
   if (Opc == Z80::SADDSAT8ar || Opc == Z80::SADDSAT8ai ||
       Opc == Z80::SADDSAT8ap) {
     auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {

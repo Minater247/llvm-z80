@@ -98,6 +98,9 @@ private:
                              MachineFunction &MF) const;
   bool selectMask(MachineInstr &I, MachineRegisterInfo &MRI,
                   MachineFunction &MF) const;
+  bool selectPageStep(MachineInstr &I, MachineRegisterInfo &MRI) const;
+  bool selectConditionalPageStep(MachineInstr &I, MachineRegisterInfo &MRI) const;
+  bool selectConditionalStep(MachineInstr &I, MachineRegisterInfo &MRI) const;
   bool selectBitfieldMerge(MachineInstr &I, MachineRegisterInfo &MRI) const;
   bool selectALU8(MachineInstr &I, MachineRegisterInfo &MRI, unsigned OpcReg,
                   unsigned OpcImm, bool IsCommutative) const;
@@ -415,6 +418,10 @@ bool Z80InstructionSelector::select(MachineInstr &I) const {
   if (Opc == TargetOpcode::G_IMPLICIT_DEF || Opc == TargetOpcode::G_PHI)
     return selectImplicitDefOrPHI(I, MRI);
 
+  if ((Opc == TargetOpcode::G_ADD || Opc == TargetOpcode::G_SUB) &&
+      (selectPageStep(I, MRI) || selectConditionalPageStep(I, MRI)))
+    return true;
+
   if (Opc == TargetOpcode::G_SUB) {
     Register Dst = I.getOperand(0).getReg();
     LLT Ty = MRI.getType(Dst);
@@ -471,6 +478,10 @@ bool Z80InstructionSelector::select(MachineInstr &I) const {
       }
     }
   }
+
+  if ((Opc == TargetOpcode::G_ADD || Opc == TargetOpcode::G_SUB) &&
+      selectConditionalStep(I, MRI))
+    return true;
 
   if (Opc == TargetOpcode::G_ADD && selectConsecutiveAdd(I, MRI))
     return true;
@@ -3807,6 +3818,112 @@ bool Z80InstructionSelector::selectFunnelShift(MachineInstr &I,
   }
   I.eraseFromParent();
   return true;
+}
+
+/// Add or subtract one page while preserving the word's low byte.
+/// High-byte arithmetic wraps naturally at the ends of the address space.
+bool Z80InstructionSelector::selectPageStep(
+    MachineInstr &I, MachineRegisterInfo &MRI) const {
+  Register Dst = I.getOperand(0).getReg();
+  if (!STI.is16Bit() || STI.hasEZ80Ops() ||
+      MRI.getType(Dst) != LLT::scalar(16))
+    return false;
+  auto Amount = getIConstantVRegVal(I.getOperand(2).getReg(), MRI);
+  if (!Amount || (Amount->getSExtValue() != 256 &&
+                  Amount->getSExtValue() != -256))
+    return false;
+  bool Dec = Amount->isNegative() != (I.getOpcode() == TargetOpcode::G_SUB);
+  Register Base = I.getOperand(1).getReg();
+  if (!RBI.constrainGenericRegister(Dst, Z80::R16RegClass, MRI) ||
+      !RBI.constrainGenericRegister(Base, Z80::R16RegClass, MRI))
+    return false;
+  MachineIRBuilder MIB(I);
+  auto High = MIB.buildInstr(TargetOpcode::COPY, {&Z80::R8RegClass}, {})
+                  .addReg(Base, 0, Z80::sub_high);
+  auto Step = MIB.buildInstr(Dec ? Z80::DEC8r : Z80::INC8r,
+                            {&Z80::R8RegClass}, {High});
+  auto Insert = MIB.buildInstr(TargetOpcode::INSERT_SUBREG, {Dst},
+                              {Base, Step, int64_t(Z80::sub_high)});
+  if (!selectCopy(*High, MRI) ||
+      !constrainSelectedInstRegOperands(*Step, TII, TRI, RBI) ||
+      !constrainSelectedInstRegOperands(*Insert, TII, TRI, RBI))
+    return false;
+  I.eraseFromParent();
+  return true;
+}
+
+/// Advance a word by one page when a zero-extended condition is true.
+/// Adding or subtracting 256 changes only the high byte, including wrapping
+/// from page 255 to zero. Retain the low byte in the tied pair.
+bool Z80InstructionSelector::selectConditionalPageStep(
+    MachineInstr &I, MachineRegisterInfo &MRI) const {
+  Register Dst = I.getOperand(0).getReg();
+  if (!STI.is16Bit() || STI.hasEZ80Ops() ||
+      MRI.getType(Dst) != LLT::scalar(16))
+    return false;
+  bool Sub = I.getOpcode() == TargetOpcode::G_SUB;
+  for (unsigned Op : {2u, 1u}) {
+    if (Sub && Op == 1)
+      break;
+    Register Offset = I.getOperand(Op).getReg();
+    auto *Shift = MRI.getVRegDef(Offset);
+    if (!Shift || Shift->getOpcode() != TargetOpcode::G_SHL ||
+        !MRI.hasOneNonDBGUse(Offset))
+      continue;
+    auto Amount = getIConstantVRegVal(Shift->getOperand(2).getReg(), MRI);
+    Register Bit = Shift->getOperand(1).getReg();
+    auto *Ext = MRI.getVRegDef(Bit);
+    if (!Amount || Amount->getZExtValue() != 8 || !Ext ||
+        Ext->getOpcode() != TargetOpcode::G_ZEXT ||
+        !MRI.hasOneNonDBGUse(Bit) ||
+        MRI.getType(Ext->getOperand(1).getReg()) != LLT::scalar(1))
+      continue;
+    MachineIRBuilder MIB(I);
+    Z80::CondCode CC = foldCond(Ext->getOperand(1).getReg(), MIB, MRI);
+    if (CC == Z80::COND_INVALID)
+      return false;
+    auto Step = MIB.buildInstr(Sub ? Z80::DECH16cc : Z80::INCH16cc, {Dst},
+                              {I.getOperand(3 - Op).getReg(), int64_t(CC)});
+    if (!constrainSelectedInstRegOperands(*Step, TII, TRI, RBI))
+      return false;
+    I.eraseFromParent();
+    return true;
+  }
+  return false;
+}
+
+/// Select a conditional word increment or decrement from a zero-extended bit.
+/// The single-use extension becomes a branch condition; both outcomes retain
+/// wrapping word arithmetic and leave other uses of the condition available.
+bool Z80InstructionSelector::selectConditionalStep(
+    MachineInstr &I, MachineRegisterInfo &MRI) const {
+  Register Dst = I.getOperand(0).getReg();
+  if (!STI.is16Bit() || STI.hasEZ80Ops() ||
+      MRI.getType(Dst) != LLT::scalar(16))
+    return false;
+  bool Sub = I.getOpcode() == TargetOpcode::G_SUB;
+  for (unsigned Op : {2u, 1u}) {
+    if (Sub && Op == 1)
+      break;
+    Register Bit = I.getOperand(Op).getReg();
+    auto *Ext = MRI.getVRegDef(Bit);
+    if (!Ext || Ext->getOpcode() != TargetOpcode::G_ZEXT ||
+        !MRI.hasOneNonDBGUse(Bit) ||
+        MRI.getType(Ext->getOperand(1).getReg()) != LLT::scalar(1))
+      continue;
+    Register Base = I.getOperand(3 - Op).getReg();
+    MachineIRBuilder MIB(I);
+    Z80::CondCode CC = foldCond(Ext->getOperand(1).getReg(), MIB, MRI);
+    if (CC == Z80::COND_INVALID)
+      return false;
+    auto Step = MIB.buildInstr(Sub ? Z80::DEC16cc : Z80::INC16cc,
+                              {Dst}, {Base, int64_t(CC)});
+    if (!constrainSelectedInstRegOperands(*Step, TII, TRI, RBI))
+      return false;
+    I.eraseFromParent();
+    return true;
+  }
+  return false;
 }
 
 bool Z80InstructionSelector::selectSetCond(unsigned ExtOpc, Register DstReg,

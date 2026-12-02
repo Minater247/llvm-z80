@@ -1,0 +1,29 @@
+# RUN: llc -mtriple=z80 -start-after=z80-branch-select %s -o %t.s
+# RUN: llc -mtriple=z80 -start-after=z80-branch-select -filetype=obj %s -o %t.o
+# RUN: llvm-mc -triple=z80 -filetype=obj %t.s -o %t.parsed.o
+# RUN: llvm-objcopy --dump-section .text=%t.bin %t.o
+# RUN: llvm-objcopy --dump-section .text=%t.parsed.bin %t.parsed.o
+# RUN: cmp %t.bin %t.parsed.bin
+# RUN: %python %S/Inputs/conditional-word-step-emission.py %t.s
+
+# Each pair is updated twice under complementary conditions. The second
+# update also verifies that the first preserves every condition flag.
+--- |
+  target triple = "z80"
+  define void @steps() { ret void }
+...
+---
+name: steps
+tracksRegLiveness: false
+body: |
+  bb.0:
+    $bc = INC16cc $bc, 0, implicit $f
+    $bc = INC16cc $bc, 1, implicit $f
+    $de = DEC16cc $de, 2, implicit $f
+    $de = DEC16cc $de, 3, implicit $f
+    $ix = INC16cc $ix, 4, implicit $f
+    $ix = INC16cc $ix, 5, implicit $f
+    $iy = DEC16cc $iy, 6, implicit $f
+    $iy = DEC16cc $iy, 7, implicit $f
+    RET16 implicit-def $sps, implicit $sps
+...

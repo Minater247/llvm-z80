@@ -1112,6 +1112,23 @@ def INC16r : I16<Idx0Pre, 0x03, "inc", "\t$dst", "$imp = $dst",
 def DEC16r : I16<Idx0Pre, 0x0B, "dec", "\t$dst", "$imp = $dst",
                  (outs R16:$dst), (ins R16:$imp),
                  [(set R16:$dst, (Z80dec_flag R16:$imp))]>;
+// A conditional step updates one pair and preserves the condition flags.
+// Retain the tied operand through allocation; emission supplies the short skip.
+let Uses = [F], Constraints = "$dst = $src", hasSideEffects = false in {
+  def INC16cc : Pseudo<"", "", "", (outs R16:$dst),
+                       (ins R16:$src, i8imm:$cc)>;
+  def DEC16cc : Pseudo<"", "", "", (outs R16:$dst),
+                       (ins R16:$src, i8imm:$cc)>;
+}
+// Conditional page steps retain the low byte and define flags on the taken
+// path. Treat flags as clobbered so later consumers keep their own tests.
+let Uses = [F], Defs = [F], Constraints = "$dst = $src",
+    hasSideEffects = false in {
+  def INCH16cc : Pseudo<"", "", "", (outs R16:$dst),
+                        (ins R16:$src, i8imm:$cc)>;
+  def DECH16cc : Pseudo<"", "", "", (outs R16:$dst),
+                        (ins R16:$src, i8imm:$cc)>;
+}
 def INC24r : I24<Idx0Pre, 0x03, "inc", "\t$dst", "$imp = $dst",
                  (outs R24:$dst), (ins R24:$imp),
                  [(set R24:$dst, (Z80inc_flag R24:$imp))]>;

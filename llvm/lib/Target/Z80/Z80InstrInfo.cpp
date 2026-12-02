@@ -188,6 +188,12 @@ Z80InstrInfo::getEmissionPseudoSize(const MachineInstr &MI) const {
   // scheduling and liveness-based optimizations. Branch relaxation needs their
   // exact encoded size, including an index prefix on the main-bank operand.
   switch (MI.getOpcode()) {
+  case Z80::INCH16cc:
+  case Z80::DECH16cc:
+  case Z80::INC16cc:
+  case Z80::DEC16cc:
+    return 3 + unsigned(MI.getOperand(2).getImm() >= Z80::COND_PO) +
+           unsigned(Z80::I16RegClass.contains(MI.getOperand(0).getReg()));
   case Z80::ALT_SPILL8o:
   case Z80::ALT_RELOAD8o:
     return 5;

@@ -1,0 +1,46 @@
+# RUN: llc -mtriple=z80 -start-after=z80-branch-select %s -o %t.s
+# RUN: llc -mtriple=z80 -start-after=z80-branch-select -filetype=obj %s -o %t.o
+# RUN: llvm-mc -triple=z80 -filetype=obj %t.s -o %t.parsed.o
+# RUN: llvm-objcopy --dump-section .text=%t.bin %t.o
+# RUN: llvm-objcopy --dump-section .text=%t.parsed.bin %t.parsed.o
+# RUN: cmp %t.bin %t.parsed.bin
+# RUN: %python %S/Inputs/conditional-page-emission.py %t.s
+--- |
+  target triple = "z80"
+  define void @page_bc() { ret void }
+  define void @page_de() { ret void }
+  define void @page_ix() { ret void }
+  define void @page_iy() { ret void }
+...
+---
+name: page_bc
+tracksRegLiveness: false
+body: |
+  bb.0:
+    $bc = INCH16cc $bc, 1, implicit-def $f, implicit $f
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: page_de
+tracksRegLiveness: false
+body: |
+  bb.0:
+    $de = DECH16cc $de, 3, implicit-def $f, implicit $f
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: page_ix
+tracksRegLiveness: false
+body: |
+  bb.0:
+    $ix = INCH16cc $ix, 5, implicit-def $f, implicit $f
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: page_iy
+tracksRegLiveness: false
+body: |
+  bb.0:
+    $iy = DECH16cc $iy, 7, implicit-def $f, implicit $f
+    RET16 implicit-def $sps, implicit $sps
+...
