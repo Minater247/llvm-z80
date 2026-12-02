@@ -2659,17 +2659,20 @@ static bool pageCursor(MachineInstr &MI, MachineRegisterInfo &MRI,
   };
   Page = MI.getOperand(2).getReg();
   Base = StripLow(MI.getOperand(1).getReg());
-  Add = MRI.getVRegDef(Base);
+  Add = nullptr;
   Step = 0;
-  if (Add && (Add->getOpcode() == TargetOpcode::G_ADD ||
-              Add->getOpcode() == TargetOpcode::G_PTR_ADD)) {
-    auto Offset = getIConstantVRegVal(Add->getOperand(2).getReg(), MRI);
+  for (unsigned Depth = 0; Depth != 32; ++Depth) {
+    auto *Next = MRI.getVRegDef(Base);
+    if (!Next || (Next->getOpcode() != TargetOpcode::G_ADD &&
+                  Next->getOpcode() != TargetOpcode::G_PTR_ADD))
+      break;
+    auto Offset = getIConstantVRegVal(Next->getOperand(2).getReg(), MRI);
     if (!Offset || !Offset->isSignedIntN(8))
-      return false;
-    Step = Offset->getSExtValue();
-    Base = StripLow(Add->getOperand(1).getReg());
-  } else {
-    Add = nullptr;
+      break;
+    if (!Add)
+      Add = Next;
+    Step = int8_t(uint8_t(Step + Offset->getSExtValue()));
+    Base = StripLow(Next->getOperand(1).getReg());
   }
   Original = Register();
   auto *High = MRI.getVRegDef(Page);
@@ -2699,12 +2702,34 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
     Register Base, Page, Original;
     int64_t Step;
     MachineInstr *Add;
-    /* With a separately supplied page, a shared low byte already has to be
-       computed. Reusing the pair would add another update instead of removing
-       that byte calculation. */
+    SmallVector<MachineOperand *, 8> SharedLowUses;
+    auto CanPublishLow = [&] {
+      Register Low = I.getOperand(1).getReg();
+      if (MRI.hasOneNonDBGUse(Low))
+        return true;
+      if (!PageDominators)
+        PageDominators.emplace(MF);
+      for (auto &Use : MRI.use_nodbg_operands(Low)) {
+        auto *MI = Use.getParent();
+        if (MI == &I)
+          continue;
+        bool Dominated;
+        if (MI->isPHI())
+          Dominated = PageDominators->dominates(
+              I.getParent(), MI->getOperand(Use.getOperandNo() + 1).getMBB());
+        else
+          Dominated = PageDominators->dominates(&I, MI);
+        if (!Dominated || SharedLowUses.size() == 32) {
+          SharedLowUses.clear();
+          return bool(Original);
+        }
+        SharedLowUses.push_back(&Use);
+      }
+      return true;
+    };
     if (STI.is16Bit() &&
         pageCursor(I, MRI, Base, Page, Original, Step, Add) && Step &&
-        (Original || MRI.hasOneNonDBGUse(I.getOperand(1).getReg()))) {
+        CanPublishLow()) {
       int64_t Direction = Step > 0 ? 1 : -1;
       Register Previous = Step == Direction ? Original : Register();
       auto PageConstant = getIConstantVRegVal(Page, MRI);
@@ -2826,6 +2851,20 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
           if (!constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI) ||
               !constrainSelectedInstRegOperands(*Insert, TII, TRI, RBI))
             return false;
+        }
+        if (!SharedLowUses.empty()) {
+          /* Publish the updated lane for later byte observers. Computing
+             it separately would retain both the old cursor and its updated
+             pair, defeating the sequential address representation. */
+          Register Byte = MRI.cloneVirtualRegister(I.getOperand(1).getReg());
+          auto Copy = MIB.buildInstr(TargetOpcode::COPY, {Byte}, {})
+                          .addReg(DstReg, 0, Z80::sub_low);
+          if (!selectCopy(*Copy, MRI))
+            return false;
+          for (auto *Use : SharedLowUses) {
+            Use->setReg(Byte);
+            Use->setIsKill(false);
+          }
         }
         I.eraseFromParent();
         return RBI.constrainGenericRegister(DstReg, *RC, MRI);

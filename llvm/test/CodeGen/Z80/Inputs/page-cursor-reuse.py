@@ -82,12 +82,13 @@ for start in range(256):
         assert cpu.sp == 0xf002 and cpu.get('ix') == ix
         assert cpu.trace == trace, ('shared_byte', start, source, cpu.trace)
         checks += 1
-for name, value in [('fill_zero', 0), ('fill_value', 173)]:
+for name, value, count in [('fill_zero', 0, 8), ('fill_value', 173, 8),
+                            ('fill_long', 173, 32)]:
     for start in range(256):
         cpu = TraceCPU(rng)
         cpu.put('c', start)
         expected = bytearray(cpu.mem)
-        destinations = [0x3100 | ((start + i) & 255) for i in range(8)]
+        destinations = [0x3100 | ((start + i) & 255) for i in range(count)]
         for dst in destinations:
             expected[dst] = value
         ix, alternate = cpu.get('ix'), dict(cpu.alt)
