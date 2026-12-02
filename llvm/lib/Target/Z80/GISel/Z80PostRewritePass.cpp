@@ -55,6 +55,77 @@ public:
 
 } // end anonymous namespace
 
+/// Remove writes of values already held in private spill slots.
+/// Follow physical copies and unchanged register lanes within a bounded local
+/// window. Calls, unknown side effects and potentially aliasing writes end the
+/// proof; ordinary hardware accesses retain their original order.
+static bool removeUnchangedSpills(MachineFunction &MF, SlotIndexes *Indexes) {
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  const auto &TRI = *MF.getSubtarget().getRegisterInfo();
+  const auto &MFI = MF.getFrameInfo();
+  if (!MFI.getObjectIndexEnd())
+    return false;
+  bool Changed = false;
+  for (auto &MBB : MF)
+    for (auto &MI : make_early_inc_range(MBB)) {
+      int FI;
+      unsigned Width = spillAccessWidth(MI.getOpcode());
+      Register Value = TII.isStoreToStackSlot(MI, FI);
+      if (!Width || !Value.isPhysical() || FI < 0 ||
+          !MFI.isSpillSlotObjectIndex(FI) || MI.isBundled() ||
+          (!MI.memoperands_empty() && MI.hasOrderedMemoryRef()) ||
+          MI.getOperand(2).isUndef())
+        continue;
+      auto Scan = MI.getIterator();
+      for (unsigned N = 0; Scan != MBB.begin() && N != 32; ++N) {
+        auto &Prev = *--Scan;
+        if (Prev.isCall() || Prev.isInlineAsm() || Prev.isTerminator() ||
+            Prev.isBundled() || Prev.hasUnmodeledSideEffects())
+          break;
+        int PrevFI;
+        Register Loaded = TII.isLoadFromStackSlot(Prev, PrevFI);
+        bool Same = Loaded == Value && PrevFI == FI;
+        if (!Loaded) {
+          Register Stored = TII.isStoreToStackSlot(Prev, PrevFI);
+          Same = Stored == Value && PrevFI == FI &&
+                 !Prev.getOperand(2).isUndef();
+        }
+        if (Same && spillAccessWidth(Prev.getOpcode()) == Width &&
+            (Prev.memoperands_empty() || !Prev.hasOrderedMemoryRef())) {
+          if (Indexes)
+            Indexes->removeMachineInstrFromMaps(MI);
+          MI.eraseFromParent();
+          Changed = true;
+          break;
+        }
+        if (Prev.mayStore() &&
+            MI.mayAlias(static_cast<AAResults *>(nullptr), Prev, false))
+          break;
+        if (Prev.isCopy() && !Prev.getOperand(1).isUndef() &&
+            !Prev.getOperand(0).getSubReg() &&
+            !Prev.getOperand(1).getSubReg()) {
+          Register Dst = Prev.getOperand(0).getReg();
+          Register Src = Prev.getOperand(1).getReg();
+          if (Dst == Value) {
+            Value = Src;
+            continue;
+          }
+          /* A pair copy also preserves its individual byte lanes. Following
+             the lane avoids treating an unrelated high-byte update as a
+             change to the byte being written back. */
+          if (unsigned Lane = TRI.getSubRegIndex(Dst, Value))
+            if (Register Part = TRI.getSubReg(Src, Lane)) {
+              Value = Part;
+              continue;
+            }
+        }
+        if (Prev.modifiesRegister(Value, &TRI))
+          break;
+      }
+    }
+  return Changed;
+}
+
 bool Z80PostRewritePass::matchOptimizeLoadAddCopy(MachineBasicBlock &MBB,
                                                   MachineInstr &MI, bool BCDead,
                                                   int64_t &NN) {
@@ -110,7 +181,7 @@ bool Z80PostRewritePass::matchOptimizeLoadAddCopy(MachineBasicBlock &MBB,
 }
 
 bool llvm::reuseZ80SpillLoads(MachineFunction &MF, SlotIndexes *Indexes) {
-  bool changed = false;
+  bool changed = removeUnchangedSpills(MF, Indexes);
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   const auto &TRI = *MF.getSubtarget().getRegisterInfo();
   const auto &MFI = MF.getFrameInfo();

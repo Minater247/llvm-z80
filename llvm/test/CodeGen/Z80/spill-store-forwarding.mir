@@ -183,7 +183,7 @@ stack:
 # CHECK: liveins:
 # CHECK: LD88or %stack.0, 0, $hl :: (volatile store
 # CHECK-NEXT: $hl = LD88ro %stack.0, 0
-# CHECK-NEXT: LD88or %stack.0, 0, $hl
+# CHECK-NOT: LD88or %stack.0, 0, $hl
 # CHECK-NEXT: RET16
 body: |
   bb.0:
@@ -223,7 +223,7 @@ stack:
 # CHECK: liveins:
 # CHECK: LD88or %stack.0, 1, $hl
 # CHECK-NEXT: $hl = LD88ro %stack.0, 0
-# CHECK-NEXT: LD88or %stack.0, 0, $hl
+# CHECK-NOT: LD88or %stack.0, 0, $hl
 # CHECK-NEXT: RET16
 body: |
   bb.0:

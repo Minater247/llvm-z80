@@ -1,0 +1,103 @@
+# RUN: llc -run-pass=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  declare void @opaque()
+  define void @byte_lane(ptr %port) { ret void }
+  define void @changed_byte() { ret void }
+  define void @aliased_write() { ret void }
+  define void @call_boundary() { ret void }
+  define void @partial_word() { ret void }
+...
+---
+name: byte_lane
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: byte_lane
+# CHECK: $c = LD8ro %stack.0, 0
+# CHECK: LD8pg $hl, $a
+# CHECK-NOT: LD8or %stack.0
+# CHECK: RET16
+body: |
+  bb.0:
+    liveins: $hl, $a
+    $c = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    $b = LD8ri 64
+    $iy = COPY $bc
+    $iyh = LD8ri 65
+    LD8pg $hl, $a :: (volatile store (s8) into %ir.port)
+    $e = COPY $iyl
+    LD8or %stack.0, 0, $e :: (store (s8) into %stack.0)
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: changed_byte
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: changed_byte
+# CHECK: $c = LD8ro %stack.0, 0
+# CHECK: INC8r
+# CHECK: LD8or %stack.0, 0, $c
+# CHECK: CALL16
+body: |
+  bb.0:
+    $c = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    $c = INC8r $c, implicit-def dead $f
+    LD8or %stack.0, 0, $c :: (store (s8) into %stack.0)
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    $e = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    RET16 implicit-def $sps, implicit $sps, implicit $e
+...
+---
+name: aliased_write
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: aliased_write
+# CHECK: $c = LD8ro %stack.0, 0
+# CHECK: LD8pg
+# CHECK: LD8or %stack.0, 0, $c
+body: |
+  bb.0:
+    liveins: $hl, $a
+    $c = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    LD8pg $hl, $a :: (store (s8))
+    LD8or %stack.0, 0, $c :: (store (s8) into %stack.0)
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    $e = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    RET16 implicit-def $sps, implicit $sps, implicit $e
+...
+---
+name: call_boundary
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: call_boundary
+# CHECK: CALL16
+# CHECK-NEXT: LD8or %stack.0, 0, $ixl
+body: |
+  bb.0:
+    $ixl = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    LD8or %stack.0, 0, $ixl :: (store (s8) into %stack.0)
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    $e = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    RET16 implicit-def $sps, implicit $sps, implicit $e
+...
+---
+name: partial_word
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+# CHECK-LABEL: name: partial_word
+# CHECK: LD88or %stack.0, 0, $bc
+body: |
+  bb.0:
+    liveins: $b
+    $c = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    LD88or %stack.0, 0, $bc :: (store (s16) into %stack.0)
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    $de = LD88ro %stack.0, 0 :: (load (s16) from %stack.0)
+    RET16 implicit-def $sps, implicit $sps, implicit $de
+...
