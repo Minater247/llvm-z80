@@ -1,0 +1,113 @@
+# RUN: llc -mattr=+alternate-regs -start-before=z80-regalloc -verify-machineinstrs %s -o %t.s
+# RUN: FileCheck %s < %t.s
+# RUN: %python %S/Inputs/alternate-cursor-loops.py llc %s %t.dir
+#
+# A cursor survives a call in the alternate bank. Its mixing loop also uses
+# primary HL and keeps DE live, leaving the counter in the remaining pair.
+# Releasing the byte counter allows ordinary loads and stores throughout the
+# loop. The call inside the loop keeps the counter out of index registers.
+# CHECK-LABEL: mixed_loop:
+# CHECK: [[LOOP:.LBB[0-9]+_[0-9]+]]:
+# CHECK: call loop_clobber
+# CHECK-NEXT: ld a, (bc)
+# CHECK-NOT: exx
+# CHECK: jr nz, [[LOOP]]
+--- |
+  target triple = "z80"
+  declare void @clobber()
+  declare void @loop_clobber()
+  define i16 @mixed_loop(i16 %p) optsize minsize { ret i16 %p }
+...
+---
+name: mixed_loop
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $de
+    %0:b16 = COPY $de
+    CALL16 @clobber, csr_z80_interrupt, implicit $sps, implicit-def $hl, implicit-def $bc, implicit-def $de, implicit-def $iy, implicit-def $a, implicit-def $f
+    %1:h16 = LD16ri 16384
+    $de = LD16ri 18000
+    %2:r8 = LD8ri 8
+    JQ %bb.1
+  bb.1:
+    liveins: $de
+    successors: %bb.1, %bb.2
+    CALL16 @loop_clobber, csr_z80_interrupt, implicit $sps, implicit-def $iy, implicit-def $a, implicit-def $f
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    $a = BANK_LD8ap %0 :: (load (s8))
+    ADD8ap %1, implicit-def $a, implicit-def dead $f, implicit $a :: (load (s8))
+    BANK_LD8pa %0, $a :: (store (s8))
+    %0 = BANK_INC16 %0
+    %2 = DEC8r %2, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.2:
+    liveins: $de
+    KILL $de
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...

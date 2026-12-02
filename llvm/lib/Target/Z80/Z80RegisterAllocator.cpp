@@ -59,7 +59,7 @@ using namespace llvm;
 
 static cl::opt<bool> IndexLoopRegions(
     "z80-index-loop-regions", cl::Hidden, cl::init(true),
-    cl::desc("Use primary pairs in profitable index-cursor loops"));
+    cl::desc("Use primary pairs in profitable cursor loops"));
 
 #define DEBUG_TYPE "z80-regalloc"
 STATISTIC(NumReassigned, "Number of Z80 virtual registers reassigned");
@@ -1856,9 +1856,11 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
   return MCRegister();
 }
 
-/// Free a primary pair for a profitable index-cursor loop. Return true after
+/// Free a primary pair for a profitable cursor loop. Return true after
 /// splitting the cursor; failed repairs restore the original placements.
 /// Registers outside the bounded repair group retain their assignments.
+/// A single byte blocker may spill when its estimated cost is less than half
+/// the saving from moving the cursor, including loop-entry and exit copies.
 bool Z80RegisterAllocator::relocateLoopBlockers(
     const LiveInterval &LI, MCRegister Original,
     SmallVectorImpl<Register> &NewRegs) {
@@ -1945,6 +1947,46 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
       }
       if (!Legal || Blockers.empty() || Blockers.size() > 8)
         continue;
+      /* Keep the direct conflicts separate from the relocation chains below.
+         A cheap counter can occupy the last primary pair even when every
+         instruction in a mixing loop benefits from that pair. Reserve the
+         cursor's loop interval before spilling the counter so its reloads
+         cannot reclaim the pair. Failed splits preserve all assignments. */
+      SmallVector<Register, 8> DirectBlockers = Blockers;
+      auto SpillCheapBlocker = [&] {
+        if (DirectBlockers.size() != 1)
+          return false;
+        Register R = DirectBlockers.front();
+        auto &Other = LIS->getInterval(R);
+        if (!Other.isSpillable() ||
+            TRI->getSpillSize(*MRI->getRegClass(R)) != 1)
+          return false;
+        bool Bytes = OptSize || ST->hasEZ80Ops();
+        double SpillCost = MF->getFrameInfo().hasStackObjects()
+                               ? 0 : (Bytes ? 16 : 80);
+        unsigned Uses = 0;
+        for (const auto &Use : MRI->reg_nodbg_instructions(R)) {
+          if (++Uses > 64)
+            return false;
+          if (Use.isDebugInstr() || Use.isKill() || Use.isImplicitDef())
+            continue;
+          unsigned Accesses = unsigned(Use.readsRegister(R, TRI)) +
+                              unsigned(Use.modifiesRegister(R, TRI));
+          SpillCost += frequency(Use) * Accesses * (Bytes ? 3 : 19);
+        }
+        if (SpillCost * 2 >= Budget)
+          return false;
+        MCRegister OldReg = VRM->getPhys(R);
+        Matrix->unassign(Other);
+        if (!split(LI, NewRegs, false, Original, true)) {
+          Matrix->assign(Other, OldReg);
+          return false;
+        }
+        LiveRangeEdit Edit(&Other, NewRegs, *MF, *LIS, VRM, this, &DeadRemats);
+        spiller().spill(Edit);
+        ++NumSpills;
+        return true;
+      };
       /* A pair may be occupied by a byte whose next placement is itself
          occupied. Include the shortest available relocation chain before
          searching; keep the neighborhood and total search bounded. */
@@ -1956,8 +1998,7 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
         Costs.clear();
         Costs.emplace_back(0, Old.back());
         for (MCRegister P : domain(R))
-          if (!TRI->regsOverlap(P, Target) && !isIndex(P) &&
-              !Z80::ALT16RegClass.contains(P) && !Z80::ALT8RegClass.contains(P))
+          if (!TRI->regsOverlap(P, Target))
             Costs.emplace_back(0, P);
         accessCosts(R, Costs);
         double Before = Costs.front().first;
@@ -1988,8 +2029,11 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
         }
         Blockers.append(Extra);
       }
-      if (!Legal)
+      if (!Legal) {
+        if (SpillCheapBlocker())
+          return true;
         continue;
+      }
       for (Register R : Blockers)
         Matrix->unassign(LIS->getInterval(R));
       auto Place = [&](auto &&Self, unsigned N, double Cost) -> bool {
@@ -2020,6 +2064,8 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
           Matrix->unassign(LIS->getInterval(R));
       for (unsigned I = 0; I != Blockers.size(); ++I)
         Matrix->assign(LIS->getInterval(Blockers[I]), Old[I]);
+      if (SpillCheapBlocker())
+        return true;
       if (!Remaining)
         return false;
     }
@@ -2038,13 +2084,15 @@ void Z80RegisterAllocator::refineIndexLoops() {
     Register R = Register::index2VirtReg(I);
     if (VRM->hasPhys(R) &&
         (Z80::I16RegClass.contains(VRM->getPhys(R)) ||
+         Z80::ALT16RegClass.contains(VRM->getPhys(R)) ||
          Z80::G16RegClass.contains(VRM->getPhys(R))) &&
         LIS->hasInterval(R) && !LIS->getInterval(R).empty() &&
         LIS->getInterval(R).isSpillable() &&
         llvm::any_of(MRI->reg_nodbg_instructions(R), [&](const auto &MI) {
           if (!SA->Loops.getLoopFor(MI.getParent()))
             return false;
-          if (Z80::I16RegClass.contains(VRM->getPhys(R)))
+          if (Z80::I16RegClass.contains(VRM->getPhys(R)) ||
+              Z80::ALT16RegClass.contains(VRM->getPhys(R)))
             return MI.mayLoadOrStore();
           if (!MI.isCopy() || MI.getOperand(0).getSubReg() ||
               MI.getOperand(1).getSubReg() || MI.getOperand(1).isUndef())
@@ -2066,12 +2114,14 @@ void Z80RegisterAllocator::refineIndexLoops() {
     Matrix->unassign(LI);
     Matrix->invalidateVirtRegs();
     SmallVector<Register, 8> NewRegs;
-    /* Repairs can move an already allocated cursor into an index register.
+    /* Repairs can move an already allocated cursor into an index register
+       or the alternate bank.
        Earlier splitting can also leave a constrained complement containing
        another loop. Inspect these final placements once; their new ranges
        enter the terminal split stage, bounding subsequent allocation work. */
     if (split(LI, NewRegs, false, Original, true) ||
-        (isIndex(Original) && RepairAttempts++ < 4 &&
+        ((isIndex(Original) || Z80::ALT16RegClass.contains(Original)) &&
+         RepairAttempts++ < 4 &&
          relocateLoopBlockers(LI, Original, NewRegs)))
       Changed = true;
     else
