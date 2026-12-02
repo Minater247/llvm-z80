@@ -70,8 +70,8 @@ static ConstantInt *absoluteByteAddress(Instruction &I) {
 }
 
 /// Recognize updates whose arithmetic can execute on an alternate pair.
-/// Word increments and byte-wrapping increments preserve bank residency;
-/// arbitrary masks require primary byte registers and end that residency.
+/// Word increments and byte-wrapping increments retain bank residency,
+/// including a constant replacement page. Other masks require primary bytes.
 bool isBankUpdate(Value *V, GlobalVariable &G) {
   auto FromState = [&](Value *V) {
     auto *L = dyn_cast<LoadInst>(V);
@@ -84,6 +84,12 @@ bool isBankUpdate(Value *V, GlobalVariable &G) {
   if (match(V, m_Add(m_Value(Base), m_ConstantInt(Step))) && FromState(Base))
     return Step->isOne() || Step->isMinusOne();
   Value *High = nullptr, *Low = nullptr;
+  ConstantInt *Page = nullptr;
+  if (match(V, m_c_Or(m_ConstantInt(Page),
+                       m_And(m_Value(Low), m_SpecificInt(0xff)))) &&
+      (Page->getZExtValue() & 0xff) == 0 &&
+      match(Low, m_Add(m_Value(Base), m_ConstantInt(Step))) && FromState(Base))
+    return Step->isOne() || Step->isMinusOne();
   if (!match(V, m_c_Or(m_And(m_Value(High), m_SpecificInt(0xff00)),
                        m_And(m_Value(Low), m_SpecificInt(0xff)))) ||
       !FromState(High) ||

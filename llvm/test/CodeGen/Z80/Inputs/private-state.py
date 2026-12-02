@@ -33,7 +33,7 @@ for allocator in ('z80', 'greedy'):
                         'escaped', 'unsupported', 'inline-leaf', 'barriers',
                         'noinline-call', 'multiple-callers', 'optnone-caller',
                         'root-barrier', 'root-clobber', 'interrupt-root',
-                        'local-interrupt-root'):
+                        'local-interrupt-root', 'fixed-page'):
             text = Path(source).read_text()
             if variant in ('inline-leaf', 'barriers', 'noinline-call',
                            'multiple-callers', 'optnone-caller'):
@@ -71,6 +71,9 @@ for allocator in ('z80', 'greedy'):
                     text += '\n@llvm.compiler.used = appending global [1 x ptr] [ptr @run], section "llvm.metadata"\n'
             elif variant == 'backward':
                 text = text.replace('add i16 %p, 1', 'add i16 %p, -1')
+            elif variant == 'fixed-page':
+                text = text.replace('%next = or i16 %hi, %lo',
+                                    '%next = or i16 25088, %lo')
             elif variant == 'word':
                 text = text.replace('%next = or i16 %hi, %lo',
                                     '%next = add i16 %p, 1')
@@ -156,6 +159,7 @@ ret
                     delta = -1 if variant == 'backward' else 1
                     cursor = ((cursor+1) & 65535 if variant == 'word'
                               else (cursor+1) & 16383 if variant == 'unsupported'
+                              else 0x6200 | ((cursor+1) & 255) if variant == 'fixed-page'
                               else (cursor & 0xff00) | ((cursor+delta) & 255))
 
                 for _ in range(8 if variant in ('root-barrier', 'root-clobber') else 4):
