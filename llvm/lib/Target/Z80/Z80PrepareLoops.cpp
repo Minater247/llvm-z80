@@ -46,6 +46,10 @@ static cl::opt<bool> NarrowShiftRecurrences(
     "z80-narrow-shift-recurrences", cl::Hidden, cl::init(true),
     cl::desc("Use byte arithmetic for bounded right-shift recurrences"));
 
+static cl::opt<bool> ReuseLoopExitOffsets(
+    "z80-reuse-loop-exit-offsets", cl::Hidden, cl::init(true),
+    cl::desc("Use advanced cursors for constant offsets after loop exits"));
+
 /// Reduce right-shift recurrences whose initial value fits in an unsigned byte.
 /// Preserve wider observations with zero extension, including early exits.
 /// Constant shifts of at least eight bits produce zero on the next iteration.
@@ -277,6 +281,90 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
   return Changed;
 }
 
+/// Compute a merged exit offset from addresses already advanced in each loop.
+/// Preserve wrapping word arithmetic and each incoming edge's value. Reuse
+/// only dominating additions within 32 bytes of the requested offset.
+static bool reuseLoopExitOffsets(ArrayRef<PHINode *> Phis, LoopInfo &LI,
+                                 DominatorTree &DT) {
+  bool Changed = false;
+  for (auto *Phi : Phis) {
+    if (!Phi->hasOneUse())
+      continue;
+    auto *Add = dyn_cast<BinaryOperator>(*Phi->user_begin());
+    auto *Amount = Add ? dyn_cast<ConstantInt>(Add->getOperand(1)) : nullptr;
+    if (!Add || Add->getOpcode() != Instruction::Add ||
+        Add->getOperand(0) != Phi || !Amount || Amount->isZero())
+      continue;
+    int64_t Offset = Amount->getSExtValue();
+    if (Offset < -32 || Offset > 32)
+      continue;
+    SmallVector<std::pair<Value *, int64_t>, 4> Bases;
+    bool Improved = false;
+    bool Legal = true;
+    for (unsigned I = 0; I != Phi->getNumIncomingValues(); ++I) {
+      Value *Base = Phi->getIncomingValue(I);
+      Instruction *At = Phi->getIncomingBlock(I)->getTerminator();
+      auto *Def = dyn_cast<Instruction>(Base);
+      if (Def && (Def == At || !DT.dominates(Def, At))) {
+        Legal = false;
+        break;
+      }
+      auto *Loop = Def ? LI.getLoopFor(Def->getParent()) : nullptr;
+      Value *Best = Base;
+      int64_t Delta = Offset;
+      if (Loop && !Loop->contains(Phi->getParent())) {
+        unsigned Budget = 64;
+        for (User *U : Base->users()) {
+          if (!Budget--)
+            break;
+          auto *Candidate = dyn_cast<BinaryOperator>(U);
+          auto *C = Candidate
+                        ? dyn_cast<ConstantInt>(Candidate->getOperand(1))
+                        : nullptr;
+          if (!Candidate || Candidate->getOpcode() != Instruction::Add ||
+              Candidate->getOperand(0) != Base || !C ||
+              !DT.dominates(Candidate, At))
+            continue;
+          int64_t Distance = Offset - C->getSExtValue();
+          if (std::abs(Distance) < std::abs(Delta)) {
+            Best = Candidate;
+            Delta = Distance;
+          }
+        }
+      }
+      Improved |= Best != Base;
+      Bases.emplace_back(Best, Delta);
+    }
+    if (!Legal || !Improved)
+      continue;
+    auto *Exit = PHINode::Create(Phi->getType(), Bases.size(), "cursor.exit",
+                                 Phi->getIterator());
+    Exit->setDebugLoc(Add->getDebugLoc());
+    DenseMap<BasicBlock *, Value *> Incoming;
+    for (unsigned I = 0; I != Bases.size(); ++I) {
+      auto [Base, Delta] = Bases[I];
+      /* An earlier addition may carry stronger overflow promises than the
+         exit expression. Its wrapping result is still suitable; removing
+         those promises prevents introducing poison on this new use. */
+      if (Base != Phi->getIncomingValue(I))
+        cast<BinaryOperator>(Base)->dropPoisonGeneratingFlags();
+      BasicBlock *Pred = Phi->getIncomingBlock(I);
+      auto &Value = Incoming[Pred];
+      if (!Value) {
+        IRBuilder<> B(Pred->getTerminator());
+        B.SetCurrentDebugLocation(Add->getDebugLoc());
+        Value = B.CreateAdd(Base, B.getInt16(Delta), "cursor.end");
+      }
+      Exit->addIncoming(Value, Pred);
+    }
+    Add->replaceAllUsesWith(Exit);
+    Add->eraseFromParent();
+    Phi->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
 namespace {
 class Z80PrepareLoops : public FunctionPass {
   const Z80TargetMachine &TM;
@@ -298,7 +386,7 @@ public:
 bool Z80PrepareLoops::runOnFunction(Function &F) {
   const auto &ST = *TM.getSubtargetImpl(F);
   if ((!PrepareLoopMasks && !RotateCountedLoops && !RebaseForwardCursors &&
-       !NarrowShiftRecurrences) ||
+       !NarrowShiftRecurrences && !ReuseLoopExitOffsets) ||
       skipFunction(F) || !ST.is16Bit() || ST.hasEZ80Ops())
     return false;
   bool Changed = false;
@@ -339,11 +427,26 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
                  });
         });
       });
-  if ((!PrepareLoopMasks || Shifts.empty()) && !MayRotate && !MayRebase)
+  SmallVector<PHINode *, 8> ExitPhis;
+  if (ReuseLoopExitOffsets)
+    for (BasicBlock &BB : F)
+      for (PHINode &P : BB.phis())
+        if (ExitPhis.size() < 32 && P.getType()->isIntegerTy(16) &&
+            P.hasOneUse() && P.getNumIncomingValues() <= 4) {
+          auto *Add = dyn_cast<BinaryOperator>(*P.user_begin());
+          auto *C = Add ? dyn_cast<ConstantInt>(Add->getOperand(1)) : nullptr;
+          if (Add && Add->getOpcode() == Instruction::Add &&
+              Add->getOperand(0) == &P && C && !C->isZero() &&
+              C->getSExtValue() >= -32 && C->getSExtValue() <= 32)
+            ExitPhis.push_back(&P);
+        }
+  if ((!PrepareLoopMasks || Shifts.empty()) && !MayRotate && !MayRebase &&
+      ExitPhis.empty())
     return Finish();
   DominatorTree DT(F);
   LoopInfo LI(DT);
   Changed |= MayRebase && rebaseForwardCursors(LI, DT);
+  Changed |= reuseLoopExitOffsets(ExitPhis, LI, DT);
   if (!MayRotate && (!PrepareLoopMasks || Shifts.empty()))
     return Finish();
   AssumptionCache AC(F);
