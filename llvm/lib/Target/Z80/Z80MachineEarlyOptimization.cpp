@@ -14,6 +14,8 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
 #include "Z80InstrInfo.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
@@ -50,6 +52,43 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
   const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
   MachineRegisterInfo &MRI = MF.getRegInfo();
+
+  DenseMap<std::pair<Register, MachineBasicBlock *>, Register> EdgeConstants;
+  SmallPtrSet<MachineInstr *, 16> Constants;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &Phi : MBB.phis())
+      for (unsigned N = 1; N < Phi.getNumOperands(); N += 2) {
+        auto &Op = Phi.getOperand(N);
+        Register R = Op.getReg();
+        if (!R.isVirtual() || Op.getSubReg() || Op.isUndef())
+          continue;
+        auto *Def = MRI.getVRegDef(R);
+        auto *Pred = Phi.getOperand(N + 1).getMBB();
+        if (!Def || Def->getParent() == Pred || Pred->succ_size() != 1 ||
+            Def->isBundled() || Def->getNumOperands() != 2 ||
+            !Def->getOperand(1).isImm() ||
+            (Def->getOpcode() != Z80::LD8ri &&
+             Def->getOpcode() != Z80::LD16ri &&
+             Def->getOpcode() != Z80::LD24ri))
+          continue;
+        Register &Local = EdgeConstants[{R, Pred}];
+        if (!Local) {
+          Local = MRI.createVirtualRegister(MRI.getRegClass(R));
+          auto *Copy = MF.CloneMachineInstr(Def);
+          Copy->getOperand(0).setReg(Local);
+          Copy->getOperand(0).setIsDead(false);
+          Pred->insert(Pred->getFirstTerminator(), Copy);
+        }
+        Op.setReg(Local);
+        Op.setIsKill(false);
+        Constants.insert(Def);
+        Changed = true;
+      }
+  for (auto *Def : Constants)
+    if (MRI.use_nodbg_empty(Def->getOperand(0).getReg())) {
+      MRI.markUsesInDebugValueAsUndef(Def->getOperand(0).getReg());
+      Def->eraseFromParent();
+    }
 
   for (MachineBasicBlock &MBB : MF) {
     MachineBasicBlock *TrueMBB = nullptr, *FalseMBB = nullptr;

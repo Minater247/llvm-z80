@@ -1,0 +1,45 @@
+# RUN: llc -run-pass=z80-machine-early-opt -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  declare void @clobber(i8)
+  define i8 @constant_result(i8 %condition) { ret i8 0 }
+...
+---
+name: constant_result
+tracksRegLiveness: true
+selected: true
+# CHECK-LABEL: name: constant_result
+# CHECK: bb.0:
+# CHECK: %1:r8 = LD8ri 1
+# CHECK: bb.2:
+# CHECK: $e = COPY %1
+# CHECK: CALL16 @clobber
+# CHECK: CALL16 @clobber
+# CHECK: [[LOCAL:%[0-9]+]]:r8 = LD8ri 1
+# CHECK-NEXT: JQ %bb.3
+# CHECK: %3:r8 = PHI [[LOCAL]], %bb.2, %2, %bb.1
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $e
+    %0:g8 = COPY $e
+    %1:r8 = LD8ri 1
+    BIT8gb %0, 0, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.1:
+    successors: %bb.3
+    %2:r8 = LD8ri 0
+    JQ %bb.3
+  bb.2:
+    successors: %bb.3
+    $e = COPY %1
+    CALL16 @clobber, csr_z80_c, implicit $sps, implicit $e
+    $e = LD8ri 9
+    CALL16 @clobber, csr_z80_c, implicit $sps, implicit $e
+    JQ %bb.3
+  bb.3:
+    %3:r8 = PHI %1, %bb.2, %2, %bb.1
+    $a = COPY %3
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
