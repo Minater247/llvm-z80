@@ -234,10 +234,10 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
-  /* Independent loops need independent initialization lifetimes. PHI
-     elimination otherwise places both sets of copies before their shared
-     branch, making mutually exclusive counters and cursors interfere. Give
-     sibling loop entries their own blocks before those copies are formed. */
+  // Independent loops need independent initialization lifetimes. PHI
+  // elimination otherwise places both sets of copies before their shared
+  // branch, making mutually exclusive counters and cursors interfere. Give
+  // sibling loop entries their own blocks before those copies are formed.
   SmallVector<MachineBasicBlock *, 8> Candidates;
   for (auto &MBB : MF)
     if (llvm::count_if(MBB.successors(), [](const auto *Succ) {

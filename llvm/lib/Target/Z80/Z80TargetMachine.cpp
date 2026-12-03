@@ -57,9 +57,9 @@ public:
   }
 
   unsigned getNumberOfRegisters(unsigned ClassID) const override {
-    /* Loop transforms budget the four primary pairs available alongside the
-       usual IX frame pointer. Alternate-bank transfers are priced after
-       instruction selection, and the target has no vector registers. */
+    // Loop transforms budget the four primary pairs available alongside the
+    // usual IX frame pointer. Alternate-bank transfers are priced after
+    // instruction selection, and the target has no vector registers.
     return ClassID == 0 ? 4 : 0;
   }
 
@@ -74,10 +74,10 @@ public:
         Ty->isIntegerTy() && Ty->getIntegerBitWidth() > 8 &&
         (Kind == TargetTransformInfo::TCK_RecipThroughput ||
          Kind == TargetTransformInfo::TCK_Latency))
-      /* Normalize pair arithmetic to a four-T-state byte ALU operation.
-         The first pair uses ADD (11 T states); subsequent pairs need ADC
-         (15 T states). Keep wider additions at least as costly as their
-         legalized pieces, including widths that use runtime helpers. */
+      // Normalize pair arithmetic to a four-T-state byte ALU operation. The
+      // first pair uses ADD at 11 T-states, and subsequent pairs need ADC at
+      // 15. Wider additions cost at least as much as their legalized pieces,
+      // including widths that use runtime helpers.
       return 3 + 4 * ((Ty->getIntegerBitWidth() + 15) / 16 - 1);
     return BaseT::getArithmeticInstrCost(Opcode, Ty, Kind, Op1, Op2, Args, Context);
   }

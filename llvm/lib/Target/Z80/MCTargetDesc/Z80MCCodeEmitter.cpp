@@ -57,8 +57,9 @@ class Z80MCCodeEmitter final : public MCCodeEmitter {
         Ctx.reportError(Loc, "Z80 immediate out of range");
     } else {
       const MCExpr *Expr = Op.getExpr();
-      // ELF relocations are relative to the displacement byte; the CPU uses
-      // the following instruction. Put this adjustment in the RELA addend.
+      // ELF relocations are relative to the displacement byte, while the CPU
+      // uses the following instruction. Account for the difference in the RELA
+      // addend.
       if (PCRel)
         Expr =
             MCBinaryExpr::createSub(Expr, MCConstantExpr::create(1, Ctx), Ctx);
@@ -254,7 +255,7 @@ void Z80MCCodeEmitter::encodeInstruction(const MCInst &MI,
       unsigned RegOp = Load ? 0 : (Flags & Z80II::HasOff) ? 2 : 1;
       unsigned PairIndex = indexPrefix(MI.getOperand(RegOp).getReg());
       if (PairIndex) {
-        // IX and IY swap roles under FD; ED uses the DD register ordering.
+        // IX and IY swap roles under FD. ED uses the DD register ordering.
         bool SameIndex = PairIndex == (Index ? Index : 0xDD);
         Opcode = Load ? (SameIndex ? 0x37 : 0x31) : (SameIndex ? 0x3F : 0x3E);
       } else

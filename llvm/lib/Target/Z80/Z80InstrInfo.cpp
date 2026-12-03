@@ -114,9 +114,9 @@ static void markUseUndef(MachineInstr &MI, Register Reg,
     MO->setIsUndef();
 }
 
-/// Identify an undefined physical lane before an instruction. The nearest
-/// definition or kill determines its state; block live-ins settle queries that
-/// reach block entry.
+/// Return whether a physical lane is undefined before an instruction. Use its
+/// nearest definition or kill, or block live-ins when the scan reaches block
+/// entry.
 static bool isUndefLane(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
                         MCRegister R, const TargetRegisterInfo &TRI) {
   while (I != MBB.begin()) {
@@ -124,7 +124,7 @@ static bool isUndefLane(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
     if (Info.DeadDef || Info.Clobbered || (Info.Killed && !Info.Defined))
       return true;
     // A pair use can include an undefined byte. Only a definition establishes
-    // a value for this lane; an intervening read cannot revive a killed lane.
+    // a value, so intervening reads cannot revive a killed lane.
     if (Info.Defined)
       return false;
   }
@@ -554,7 +554,6 @@ unsigned Z80InstrInfo::removeBranch(MachineBasicBlock &MBB,
       continue;
     if (!I->isBranch())
       break;
-    // Remove the branch.
     Bytes += getInstSizeInBytes(*I);
     I->eraseFromParent();
     I = MBB.end();
@@ -640,7 +639,6 @@ bool Z80::splitReg(
     return true;
   case 3:
     // Legalization should have taken care of this if we don't have eZ80 ops
-    //assert(Is24Bit && HasEZ80Ops && "Need eZ80 24-bit load/store");
     RC = Z80::R24RegClassID;
     LoOpc = HiOpc = Opc24;
     LoIdx = HiIdx = Z80::NoSubRegister;
@@ -669,7 +667,6 @@ void Z80InstrInfo::copyRegister(MachineBasicBlock &MBB,
     copyPhysReg(MBB, MI, DL, DstReg, SrcReg, KillSrc);
     return;
   }
-  // Identity copy.
   if (DstReg == SrcReg)
     return;
   BuildMI(MBB, MI, DL, get(TargetOpcode::COPY), DstReg)
@@ -708,14 +705,6 @@ void Z80InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   (void)RenamableSrc;
   LLVM_DEBUG(dbgs() << RI.getName(DstReg) << " = " << RI.getName(SrcReg)
                     << '\n');
-  /*for (auto Regs : {std::make_pair(DstReg, &SrcReg),
-                    std::make_pair(SrcReg, &DstReg)}) {
-    if (Z80::R8RegClass.contains(Regs.first) &&
-        (Z80::R16RegClass.contains(*Regs.second) ||
-         Z80::R24RegClass.contains(*Regs.second)))
-      *Regs.second = RI.getSubReg(*Regs.second, Z80::sub_low);
-  }*/
-  // Identity copy.
   if (DstReg == SrcReg)
     return;
   bool Is24Bit = Subtarget.is24Bit();
@@ -916,8 +905,8 @@ void Z80InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     SmallVector<MCRegister, 3> SavedLanes;
     if (DstReg == Z80::UBC || DstReg == Z80::BC ||
         DstReg == Z80::UDE || DstReg == Z80::DE) {
-      /* Preserve each defined HL lane through the temporary stack address.
-         Undefined lanes and the old destination impose no input dependency. */
+      // Preserve each defined HL lane through the temporary stack address.
+      // Undefined lanes and the old destination impose no input dependency.
       for (MCRegister R : {Z80::L, Z80::H, Z80::HLU})
         if ((R != Z80::HLU || Is24Bit) && !isUndefLane(MBB, MI, R, TRI))
           SavedLanes.push_back(R);
@@ -952,8 +941,8 @@ void Z80InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
       auto PushAF = BuildMI(MBB, MI, DL,
                             get(Is24Bit ? Z80::PUSH24AF : Z80::PUSH16AF));
       markUseUndef(*PushAF, Z80::AF, TRI);
-      /* POP AF restores the incoming values. Make those dependencies visible
-         to subsequent copy propagation even though the full AF use is undef. */
+      // POP AF restores the incoming values. Make those dependencies visible
+      // to subsequent copy propagation even though the full AF use is undef.
       for (MCRegister R : {Z80::A, Z80::F})
         if (!isUndefLane(MBB, PushAF->getIterator(), R, TRI))
           PushAF.addReg(R, RegState::Implicit);
@@ -1030,55 +1019,7 @@ void Z80InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   MCRegister SrcLoReg = RI.getSubReg(SrcReg, SubLo);
   MCRegister DstHiReg = RI.getSubReg(DstReg, SubHi);
   MCRegister SrcHiReg = RI.getSubReg(SrcReg, SubHi);
-/*bool DstLoSrcHiOverlap = RI.regsOverlap(DstLoReg, SrcHiReg);
-  bool SrcLoDstHiOverlap = RI.regsOverlap(SrcLoReg, DstHiReg);
-  if (DstLoSrcHiOverlap && SrcLoDstHiOverlap) {
-    assert(KillSrc &&
-           "Both parts of SrcReg and DstReg overlap but not killing source!");
-    // e.g. EUHL = LUDE so just swap the operands
-    MCRegister OtherReg;
-    if (canExchange(DstLoReg, SrcLoReg)) {
-      BuildMI(MBB, MI, DL, get(Subtarget.is24Bit() ? Z80::EX24DE : Z80::EX16DE))
-          .addReg(DstReg, RegState::ImplicitDefine)
-          .addReg(SrcReg, RegState::ImplicitKill);
-    } else if ((OtherReg = DstLoReg, RI.isSubRegisterEq(Z80::UHL, SrcLoReg)) ||
-               (OtherReg = SrcLoReg, RI.isSubRegisterEq(Z80::UHL, DstLoReg))) {
-      applySPAdjust(
-          BuildMI(MBB, MI, DL,
-                  get(Subtarget.is24Bit() ? Z80::PUSH24r : Z80::PUSH16r))
-              .addReg(OtherReg, RegState::Kill));
-      BuildMI(MBB, MI, DL,
-              get(Subtarget.is24Bit() ? Z80::EX24sa : Z80::EX16sa));
-      applySPAdjust(BuildMI(
-          MBB, MI, DL, get(Subtarget.is24Bit() ? Z80::POP24r : Z80::POP16r),
-          OtherReg));
-    } else {
-      applySPAdjust(
-          BuildMI(MBB, MI, DL,
-                  get(Subtarget.is24Bit() ? Z80::PUSH24r : Z80::PUSH16r))
-              .addReg(SrcLoReg, RegState::Kill));
-      applySPAdjust(
-          BuildMI(MBB, MI, DL,
-                  get(Subtarget.is24Bit() ? Z80::PUSH24r : Z80::PUSH16r))
-              .addReg(DstLoReg, RegState::Kill));
-      applySPAdjust(BuildMI(
-          MBB, MI, DL, get(Subtarget.is24Bit() ? Z80::POP24r : Z80::POP16r),
-          SrcLoReg));
-      applySPAdjust(BuildMI(
-          MBB, MI, DL, get(Subtarget.is24Bit() ? Z80::POP24r : Z80::POP16r),
-          DstLoReg));
-    }
-    // Check if top needs to be moved (e.g. EUHL = HUDE).
-    unsigned DstHiIdx = RI.getSubRegIndex(SrcLoReg, DstHiReg);
-    unsigned SrcHiIdx = RI.getSubRegIndex(DstLoReg, SrcHiReg);
-    if (DstHiIdx != SrcHiIdx)
-      copyPhysReg(MBB, MI, DL, DstHiReg,
-                  RI.getSubReg(DstLoReg, SrcHiIdx), KillSrc);
-  } else if (DstLoSrcHiOverlap) {
-    // Copy out SrcHi before SrcLo overwrites it.
-    copyPhysReg(MBB, MI, DL, DstHiReg, SrcHiReg, KillSrc);
-    copyPhysReg(MBB, MI, DL, DstLoReg, SrcLoReg, KillSrc);
-  } else*/ {
+ {
     // If SrcLoDstHiOverlap then copy out SrcLo before SrcHi overwrites it,
     // otherwise the order doesn't matter.
     // A whole-pair COPY may carry only one defined byte. Preserve that
@@ -1124,7 +1065,6 @@ void Z80InstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
     return;
   }
 
-  // Special cases
   switch (SrcReg) {
   case Z80::F: {
     Register TempReg = Is24Bit ? Z80::UHL : Z80::HL;
@@ -1152,9 +1092,9 @@ void Z80InstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
     if (Subtarget.has16BitEZ80Ops()) {
       Opc = Z80::LD16or;
     } else {
-      // Keep a spill as a full-register store. InlineSpiller updates lane
-      // liveness for that operand; synthesizing a subregister store here can
-      // leave the low lane dead at its new use after split/rematerialization.
+      // Spill the full register so InlineSpiller updates lane liveness for
+      // that operand. Synthesizing a subregister store here can leave its lane
+      // dead after splitting or rematerialization.
       Opc = Z80::LD88or;
     }
     break;
@@ -1194,7 +1134,6 @@ void Z80InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
     return;
   }
 
-  // Special cases
   switch (DstReg) {
   case Z80::F: {
     Register TempReg = Is24Bit ? Z80::UHL : Z80::HL;
@@ -1221,9 +1160,10 @@ void Z80InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
     Opc = Z80::LD8ro;
     break;
   case 2:
-    /* Keep the destination and memory access at the spill slot's width. In
-       ADL mode the byte-pair pseudo uses a full-width address to reload exactly
-       two bytes; the spiller can supply a virtual destination at this stage. */
+    // Keep the destination and memory access at the spill slot's width. In ADL
+    // mode the byte-pair pseudo reloads two bytes through a full-width
+    // address. The spiller may still supply a virtual destination at this
+    // stage.
     Opc = Subtarget.has16BitEZ80Ops() ? Z80::LD16ro : Z80::LD88ro;
     break;
   case 3:
@@ -1239,8 +1179,6 @@ void Z80InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
       .addMemOperand(MMO);
 }
 
-/// Return true and the FrameIndex if the specified
-/// operand and follow operands form a reference to the stack frame.
 bool Z80InstrInfo::isFrameOperand(const MachineInstr &MI, unsigned int Op,
                                   int &FrameIndex) const {
   if (MI.getOperand(Op).isFI() &&
@@ -1296,9 +1234,9 @@ static Register createIfVirtual(Register Reg, MachineRegisterInfo &MRI) {
 bool Z80InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
                                        const MachineBasicBlock *MBB,
                                        const MachineFunction &MF) const {
-  /* Import ABI inputs before computing addresses. Keeping two incoming byte
-     pairs live across an address addition can occupy every legal source pair;
-     spilling a virtual value cannot release these fixed physical lifetimes. */
+  // Import ABI inputs before computing addresses. An address addition
+  // alongside two incoming byte pairs can occupy every legal source pair.
+  // Spilling virtual values cannot release these fixed physical lifetimes.
   if (MBB == &MF.front() && MI.isCopy() &&
       MI.getOperand(0).getReg().isVirtual() &&
       MI.getOperand(1).getReg().isPhysical() &&
@@ -1335,7 +1273,7 @@ void Z80InstrInfo::rewriteFrameIndex(MachineInstr &MI, unsigned FIOperandNum,
     return;
   }
 
-  // Determine whether F is live at this insertion point; avoid saving if dead.
+  // Save F only when it is live at the insertion point.
   bool SaveFlags = BaseReg == Z80::SPL || BaseReg == Z80::SPS ||
                    MBB.computeRegisterLiveness(&getRegisterInfo(), Z80::F, II) !=
                        MachineBasicBlock::LQR_Dead;
@@ -1498,8 +1436,8 @@ Register Z80InstrInfo::isStoreToStackSlot(const MachineInstr &MI,
 }
 
 bool Z80InstrInfo::isIgnorableUse(const MachineOperand &MO) const {
-  /* Rematerialization uses the proven constant, independently of the bank's
-     current contents. The original instruction still reads its incoming pair. */
+  // Rematerialization uses the proven constant, independently of the bank's
+  // current contents. The original instruction still reads its incoming pair.
   return MO.getParent()->getOpcode() == Z80::BANK_KNOWN16;
 }
 
@@ -1567,7 +1505,7 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   const TargetRegisterInfo &TRI = getRegisterInfo();
   bool Is24Bit = Subtarget.is24Bit();
   bool UseLEA = Is24Bit && !MF.getFunction().hasOptSize();
-  // Helper: check pointwise liveness of a physical register at a specific location.
+  // Check physical-register liveness at the insertion point.
   auto isLive = [&](MCRegister R, MachineBasicBlock::iterator Where) {
     return MBB.computeRegisterLiveness(&getRegisterInfo(), R, Where) !=
            MachineBasicBlock::LQR_Dead;
@@ -1701,8 +1639,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     bool Restore = !MI.getOperand(0).isKill() &&
                    MBB.computeRegisterLiveness(&TRI, Base, Next) !=
                        MachineBasicBlock::LQR_Dead;
-    /* The pseudo preserves its base, including any callee-saved value that
-       prologue insertion has already decided needs no save. */
+    // The pseudo preserves its base, including any callee-saved value that
+    // prologue insertion has already decided needs no save.
     for (const MCPhysReg *Saved = TRI.getCalleeSavedRegs(&MF);
          !Restore && Saved && *Saved; ++Saved)
       Restore = TRI.regsOverlap(Base, *Saved);
@@ -1735,8 +1673,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     bool Restore = !MI.getOperand(Op).isKill() &&
                    MBB.computeRegisterLiveness(&TRI, Base, Next) !=
                        MachineBasicBlock::LQR_Dead;
-    /* Prologue insertion has already processed the pseudo's preserved base.
-       Keep that contract for callee-saved pairs even when its local value dies. */
+    // Prologue insertion has already processed the pseudo's preserved base.
+    // Keep that contract for callee-saved pairs even when its local value dies.
     for (const MCPhysReg *Saved = TRI.getCalleeSavedRegs(&MF);
          !Restore && Saved && *Saved; ++Saved)
       Restore = TRI.regsOverlap(Base, *Saved);
@@ -1948,9 +1886,9 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       auto Save = BuildMI(MBB, MI, DL,
                           get(Is24Bit ? Z80::PUSH24r : Z80::PUSH16r))
                       .addReg(ScratchReg, RegState::Undef);
-      /* The stack carries the incoming scratch value across the byte loads.
-         Keep its defined, live lanes visible to later liveness consumers;
-         otherwise they can discard the value restored by EX (SP) or POP. */
+      // The stack carries the incoming scratch value across byte loads. Keep
+      // its defined, live lanes visible so later liveness consumers preserve
+      // the value restored by EX (SP) or POP.
       for (unsigned Sub : {Z80::sub_low, Z80::sub_high, Z80::sub_upper})
         if (MCRegister Lane = TRI.getSubReg(ScratchReg, Sub))
           if (!isUndefLane(MBB, MI, Lane, TRI) && isLive(Lane, MI))
@@ -1962,21 +1900,17 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     if (LowOpc != HighOpc) {
       assert(LowOpc == Z80::LD8rp && HighOpc == Z80::LD8ro &&
              "Can't offset low only");
-      // Fixup if converting high to offset
       MIB.addImm(1);
     }
     MIB = BuildMI(MBB, MI, DL, get(LowOpc), TRI.getSubReg(Reg, Z80::sub_low))
               .addReg(AddrReg);
     if (HighOpc == Z80::LD8rp) {
-      // Compute high address
       BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::INC24r : Z80::INC16r), AddrReg)
           .addReg(AddrReg);
       if (!AddrOp.isKill())
-        // Restore address register
         BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::DEC24r : Z80::DEC16r),
                 AddrReg).addReg(AddrReg);
     } else if (LowOpc == Z80::LD8ro) {
-      // Fixup if both are offset
       MachineOperand &OffsetMO = MI.getOperand(2);
       MIB.add(OffsetMO);
       OffsetMO.setImm(OffsetMO.getImm() + 1);
@@ -1988,12 +1922,10 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::EX24sa : Z80::EX16sa),
                 ScratchReg).addReg(ScratchReg);
       else
-        // Set original register directly
         copyPhysReg(MBB, Next, DL, OrigReg, Reg);
     } else if (Overlap)
       copyPhysReg(MBB, Next, DL, OrigReg, Reg, true);
     if (SaveScratch)
-      // Restore scratch register or set original register
       applySPAdjust(*BuildMI(
           MBB, Next, DL, get(Is24Bit ? Z80::POP24r : Z80::POP16r),
           Index && Reg == Z80::HL
@@ -2037,9 +1969,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     MCRegister AddrReg = AddrOp.getReg();
     MachineOperand &SrcOp = MI.getOperand(MI.getNumExplicitOperands() - 1);
     MCRegister OrigReg = SrcOp.getReg();
-    // A spilled pair may have only one defined byte. The unsplit pair use is
-    // legal in that case; keep the undefined lane explicit when expanding it
-    // into separate byte uses.
+    // A spilled pair may have only one defined byte. Mark undefined lanes
+    // explicitly when expanding a valid pair use into separate byte uses.
     auto UndefLane = [&](MCRegister R) { return isUndefLane(MBB, MI, R, TRI); };
     bool UndefLow = UndefLane(TRI.getSubReg(OrigReg, Z80::sub_low));
     bool UndefHigh = UndefLane(TRI.getSubReg(OrigReg, Z80::sub_high));
@@ -2072,7 +2003,7 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
                   getUndefRegState(UndefLow));
       auto Low = BuildMI(MBB, MI, DL, get(Z80::LD8pa))
                      .addReg(AddrReg).addReg(Z80::A);
-      /* Source may alias AddrReg, whose increment can change the high byte. */
+      // Source may alias AddrReg, whose increment can change the high byte.
       BuildMI(MBB, MI, DL, get(Z80::LD8gg), Z80::A)
           .addReg(TRI.getSubReg(Source, Z80::sub_high),
                   getUndefRegState(UndefHigh));
@@ -2123,9 +2054,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     bool SavedScratchOnStack = false;
     bool SaveScratch = Index && (Is24Bit || isLive(ScratchReg, MI));
     if (Index && !SaveScratch) {
-      /* The primary scratch pair is disposable here. Copying the index
-         value directly avoids saving and restoring a dead pair around each
-         spill; the same liveness rule applies to index reloads above. */
+      // The primary scratch pair is dead, so it can hold the index value
+      // without preservation. Index reloads use the same liveness rule.
       copyPhysReg(MBB, MI, DL, Reg, OrigReg);
     } else if (Index) {
       MCRegister OrigSuperReg =
@@ -2141,7 +2071,6 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
                                     ? RegState::Undef
                                     : 0));
       if (UseLEA)
-        // Set scratch register
         BuildMI(MBB, MI, DL, get(Z80::LEA24ro), ScratchReg)
             .addReg(OrigSuperReg).addImm(0);
       else if (Reg == Z80::HL) {
@@ -2166,10 +2095,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
               Exchange.addReg(Lane.first, RegState::Implicit);
         SavedScratchOnStack = true;
       } else
-        // Set scratch register directly
         copyPhysReg(MBB, MI, DL, Reg, OrigReg);
     } else if (Overlap) {
-      // Save A
       MachineInstr &PushAF = applySPAdjust(
           *BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::PUSH24AF : Z80::PUSH16AF)));
       markUseUndef(PushAF, Z80::AF, TRI);
@@ -2180,7 +2107,6 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     if (LowOpc != HighOpc) {
       assert(LowOpc == Z80::LD8pr && HighOpc == Z80::LD8or &&
              "Can't offset low only");
-      // Fixup if converting high to offset
       SrcOp.ChangeToImmediate(1);
       MIB.addReg(HighReg);
     } else
@@ -2193,15 +2119,12 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         // Save high reg in A so it isn't clobbered by the inc below
         copyPhysReg(MBB, MI, DL, HighReg, OrigHighReg, false);
       }
-      // Compute high address
       BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::INC24r : Z80::INC16r), AddrReg)
           .addReg(AddrReg);
       if (!AddrOp.isKill())
-        // Restore address register
         BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::DEC24r : Z80::DEC16r),
                 AddrReg).addReg(AddrReg);
     } else if (LowOpc == Z80::LD8or) {
-      // Fixup if both are offset
       MachineOperand &OffsetMO = MI.getOperand(1);
       MIB.add(OffsetMO);
       OffsetMO.setImm(OffsetMO.getImm() + 1);
@@ -2219,11 +2142,9 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     applySPAdjust(*BuildMI(MBB, Next, DL,
                get(Is24Bit ? Z80::INC24s : Z80::INC16s)));
     } else if (SaveScratch)
-      // Restore scratch register
       applySPAdjust(*BuildMI(
           MBB, Next, DL, get(Is24Bit ? Z80::POP24r : Z80::POP16r), ScratchReg));
     else if (Overlap)
-      // Restore A
       applySPAdjust(
           *BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::POP24AF : Z80::POP16AF)));
     splitWordMemRefs(*MIB, MI);
@@ -2260,8 +2181,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     }
     MI.setDesc(get(Opc == Z80::CALL24r ? Z80::CALL24 : Z80::CALL16));
     MI.getOperand(0).ChangeToES(Symbol);
-    /* The helper jumps through the original destination register. Keep that
-       input live after replacing the explicit operand with the helper name. */
+    // The helper jumps through the original destination register. Keep that
+    // input live after replacing the explicit operand with the helper name.
     MachineInstrBuilder(MF, &MI).addReg(
         TargetReg, RegState::Implicit | getKillRegState(KillTarget));
     break;
@@ -2357,8 +2278,8 @@ bool Z80InstrInfo::analyzeCompare(const MachineInstr &MI, Register &SrcReg,
       if (Reg->isPhysical() && *Reg == I->getOperand(0).getReg())
         *Reg = I->getOperand(1).getReg();
   if (MI.getOpcode() == Z80::OR8ar || MI.getOpcode() == Z80::TST8ag) {
-    /* A self-test compares one value with zero. An OR or AND of distinct
-       values cannot reuse either operand's flags, even when A is implicit. */
+    // A self-test compares one value with zero. An OR or AND of distinct
+    // values cannot reuse either operand's flags, even when A is implicit.
     if (SrcReg != SrcReg2)
       return false;
     SrcReg2 = Register();
@@ -2366,11 +2287,8 @@ bool Z80InstrInfo::analyzeCompare(const MachineInstr &MI, Register &SrcReg,
   return true;
 }
 
-/// Check whether the first instruction, whose only purpose is to update flags,
-/// can be made redundant. CP8ar is made redundant by SUB8ar if the operands are
-/// the same.
-/// SrcReg, SrcReg2: register operands for FlagI.
-/// ImmValue: immediate for FlagI if it takes an immediate.
+/// Return whether OI produces the flags required by FI. SrcReg2 and ImmValue
+/// describe the comparison's register and immediate inputs, respectively.
 inline static bool isRedundantFlagInstr(MachineInstr &FI, Register SrcReg,
                                         Register SrcReg2, int ImmMask,
                                         int ImmValue, MachineInstr &OI) {
@@ -2417,8 +2335,8 @@ inline static bool isSZSettingInstr(MachineInstr &MI) {
 
 inline static bool isMatchingRMW(MachineInstr &LoadMI,
                                  MachineInstr &RMWMI) {
-  /* Ordinary memory can reuse the update's result flags. Ordered accesses
-     can observe externally changed memory between the update and reload. */
+  // Ordinary memory can reuse the update's result flags. Ordered accesses
+  // can observe externally changed memory between the update and reload.
   if (LoadMI.hasOrderedMemoryRef() || RMWMI.hasOrderedMemoryRef())
     return false;
   switch (LoadMI.getOpcode()) {
@@ -2457,9 +2375,6 @@ inline static bool isMatchingRMW(MachineInstr &LoadMI,
   }
 }
 
-/// Check if there exists an earlier instruction that operates on the same
-/// source operands and sets flags in the same way as Compare; remove Compare if
-/// possible.
 bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
                                         Register SrcReg2, int64_t CmpMask,
                                         int64_t CmpValue,
@@ -2500,8 +2415,8 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
     if (LookthroughReg.isVirtual()) {
       MI = MRI->getUniqueVRegDef(LookthroughReg);
     } else if (IsCmpZero && LookthroughReg == Z80::A) {
-      /* Accumulator ALU instructions define A implicitly. The virtual result
-         is a following COPY, so find A's reaching definition at that copy. */
+      // Accumulator ALU instructions define A implicitly. The virtual result
+      // is a following COPY, so find A's reaching definition at that copy.
       MI = nullptr;
       auto I = Use->getIterator();
       while (I != Use->getParent()->begin() && Budget) {
@@ -2559,7 +2474,6 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
       return false;
   }
 
-  // Return false if no candidates exist.
   if (!IsCmpZero && !SubInstr)
     return false;
 
@@ -2735,10 +2649,10 @@ MachineInstr *Z80InstrInfo::optimizeLoadInstr(MachineInstr &MI,
 
   // Check whether we can fold the def into SrcOperandId.
   if (MachineInstr *FoldMI = foldMemoryOperand(MI, SrcOperandIds, *DefMI)) {
-    /* Coalescing may update a stream cursor between its load and the ALU
-       consumer. A word increment leaves flags intact; when its new address
-       has no intervening users, delay it until after the folded read. This
-       removes the byte temporary without creating a second cursor lifetime. */
+    // Coalescing may update a cursor between its load and ALU consumer. A word
+    // increment preserves flags and can follow the folded read when its
+    // updated address has no intervening users. This removes the byte
+    // temporary while retaining one cursor lifetime.
     if (DelayedStep) {
       auto *MBB = MI.getParent();
       MBB->splice(std::next(MI.getIterator()), MBB, DelayedStep->getIterator());
@@ -2920,9 +2834,9 @@ Z80InstrInfo::foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
   if (Ops.size() != 1)
     return nullptr;
 
-  /* A shared store value can return to immediate form under pressure.
-     Retaining the immediate alternative lets the spiller release its byte
-     register without adding a rematerialization before every store. */
+  // A shared store value can return to immediate form under pressure.
+  // Retaining the immediate alternative lets the spiller release its byte
+  // register without adding a rematerialization before every store.
   if (LoadMI.getOpcode() == Z80::LD8ri ||
       LoadMI.getOpcode() == Z80::LD8r0) {
     unsigned Opc = 0;

@@ -7,8 +7,7 @@
 //===----------------------------------------------------------------------===//
 // Select POP for an initial word read in a straight-line, stack-free kernel.
 // The environment must promise that no interrupt, including NMI, can occur.
-// Entry adaptation and final SP restoration remain real instructions; callers
-// must account for them when evaluating complete function-call performance.
+// Save SP before installing the read cursor and restore it before returning.
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/Z80MCTargetDesc.h"
@@ -97,7 +96,7 @@ bool Z80StackStream::runOnMachineFunction(MachineFunction &MF) {
         Byte->getSize() != LocationSize::precise(1))
       return false;
   // Entry setup may clobber A, L and flags. Each must be defined before its
-  // first body use; H is explicitly preserved. IY holds the real SP to exit.
+  // first body use. Preserve H explicitly and keep the original SP in IY.
   bool ADefined = false, LDefined = false, FDefined = false;
   for (unsigned N = Begin + 4; N < Ops.size(); ++N) {
     auto &MI = *Ops[N];

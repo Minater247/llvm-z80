@@ -61,9 +61,9 @@ bool Z80RepeatedStoreOptPass::runOnMachineFunction(MachineFunction &MF) {
     if (llvm::count_if(MBB, [](const MachineInstr &MI) {
           return MI.getOpcode() == Z80::LD8pi;
         }) >= 3) {
-      /* A fixed live byte cannot be evicted by allocation. Retain immediate
-         stores where every legal value register is occupied; splitting such
-         a use would create a byte interval with no possible assignment. */
+      // A fixed live byte cannot be evicted by allocation. Keep immediate
+      // stores when every legal value register is occupied so splitting cannot
+      // create an unallocatable interval.
       LiveRegUnits Live(TRI);
       Live.addLiveOuts(MBB);
       for (const auto &MI : llvm::reverse(MBB)) {
@@ -75,10 +75,10 @@ bool Z80RepeatedStoreOptPass::runOnMachineFunction(MachineFunction &MF) {
           NeedsImmediate.insert(&MI);
       }
     }
-    /* Repeated immediate stores cost three extra T-states and one extra
-       byte each. Three uses repay a seven-T-state, two-byte materialization.
-       Keep the shared value local so a call or a distant store does not
-       extend its lifetime through unrelated register pressure. */
+    // Repeated immediate stores cost three extra T-states and one extra
+    // byte each. Three uses repay a seven-T-state, two-byte materialization.
+    // Keep the shared value local so a call or a distant store does not
+    // extend its lifetime through unrelated register pressure.
     for (auto I = MBB.begin(); I != MBB.end(); ++I) {
       auto &First = *I;
       if (First.getOpcode() != Z80::LD8pi || First.isBundled() ||
@@ -106,9 +106,9 @@ bool Z80RepeatedStoreOptPass::runOnMachineFunction(MachineFunction &MF) {
       }
       Changed = true;
     }
-    /* Z80 chooses optional absolute-store address sharing after allocation,
-       where it can retain the function's existing register clobbers. Keep
-       eZ80's existing virtual-address selection and folding behavior. */
+    // Z80 chooses optional absolute-store address sharing after allocation,
+    // where it can retain the function's existing register clobbers. Keep
+    // eZ80's existing virtual-address selection and folding behavior.
     if (MF.getSubtarget<Z80Subtarget>().hasEZ80Ops()) {
       for (auto I = MBB.begin(); I != MBB.end();) {
         auto &First = *I++;

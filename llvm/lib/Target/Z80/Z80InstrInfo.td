@@ -969,7 +969,7 @@ defm ADD : BinOp8RF <         0, "add">;
 defm ADC : BinOp8RFF<         1, "adc", adde>;
 defm SUB : BinOp8RF <         2, "sub", true, "\t$src">;
 defm SBC : BinOp8RFF<         3, "sbc", sube>;
-// The accumulator cancels itself: only carry supplies an input value.
+// Subtracting the accumulator from itself leaves only carry as an input.
 let Defs = [A, F], Uses = [F], isCodeGenOnly = 1 in
   def SBC8aa : I<NoPre, 0x9F, "sbc", "\ta, a", "", (outs), (ins)>;
 
@@ -1150,8 +1150,8 @@ def : Pat<(add R24:$imp,  1), (INC24r R24:$imp)>;
 def : Pat<(add R24:$imp, -1), (DEC24r R24:$imp)>;
 
 let Defs = [F] in {
-  // Keep pair placement open until allocation. DE uses exchanges through HL;
-  // BC uses a saved HL temporary. Every form preserves the other pairs.
+  // Keep pair placement open until allocation. DE uses exchanges through HL,
+  // while BC uses a saved HL temporary. Every form preserves the other pairs.
   def ADD16rr : Pseudo<"", "", "$imp = $dst",
                        (outs R16:$dst), (ins R16:$imp, O16:$src)>;
   def ADD16ao : I16<Idx01Pre, 0x09, "add", "\t$dst, $src", "$imp = $dst",
@@ -1477,9 +1477,9 @@ def : Pat<(bswap R16:$src),
           (REG_SEQUENCE R16, (i8 (EXTRACT_SUBREG R16:$src, sub_low)), sub_high,
                              (i8 (EXTRACT_SUBREG R16:$src, sub_high)), sub_low)>;
 
-// Preserve main-bank registers and flags, except the explicit load destination.
-// Expansion is deliberately after post-RA scheduling: each transfer restores
-// the primary bank before another instruction, call, or branch can execute.
+// Preserve main-bank registers and flags except the explicit load destination.
+// Expand after post-RA scheduling so each transfer restores the primary bank
+// before another instruction, call or branch executes.
 let hasSideEffects = 1 in {
   // These memory transfers preserve the primary accumulator and both flags.
   let mayStore = true, Uses = [A_ALT] in {
@@ -1530,8 +1530,8 @@ let hasSideEffects = 0 in
   def SETH16 : Pseudo<"", "", "$dst = $src", (outs R16:$dst),
                       (ins R16:$src, i8imm:$page)>;
 
-// Bank-aware whole-pair operations preserve the inactive bank and flags.
-// They remain atomic until emission; ordinary byte operands still name A.
+// Bank-aware whole-pair operations preserve the inactive bank and flags. Keep
+// them atomic until emission, with ordinary byte operands naming A.
 let Defs = [SPS], Uses = [SPS], hasSideEffects = 0 in {
   let mayStore = 1 in
   def BANK_PUSH16 : Pseudo<"", "", "", (outs), (ins ALT16:$src)>;
@@ -1569,8 +1569,8 @@ let hasSideEffects = 0 in {
   }
   let mayStore = 1 in {
     def BANK_LD16mr : Pseudo<"", "", "", (outs), (ins mem:$dst, B16:$src)>;
-    // Primary address registers store the byte directly. Other pairs use A;
-    // selection proves its old value is dead before exposing this choice.
+    // Primary address registers store the byte directly. Other pairs use A
+    // after selection proves its old value is dead.
     let Defs = [A] in
     def BANK_LD8pg : Pseudo<"", "", "", (outs), (ins B16:$dst, G8:$src)>;
     def BANK_LD8pa : Pseudo<"", "", "", (outs), (ins B16:$dst, A8:$src)>;

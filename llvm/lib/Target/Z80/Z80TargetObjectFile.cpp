@@ -25,10 +25,8 @@ MCSection *Z80ELFTargetObjectFile::SelectSectionForGlobal(
 
 MCSection *Z80ELFTargetObjectFile::getSectionForJumpTable(
     const Function &F, const TargetMachine &TM) const {
-  // Always place jump tables into a dedicated read-only section so they do not
-  // share address space with writable data or text that we may patch/relax.
-  // Use a single section name across the TU; uniqueness is not required.
-  // Keep it read-only and allocatable (.rodata-like).
+  // Place jump tables in a shared read-only section, separate from writable
+  // data and text subject to relaxation.
   MCContext &Ctx = getContext();
   MCSectionELF *Sec = Ctx.getELFSection(".rodata.jumptable", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
   return static_cast<MCSection *>(Sec);

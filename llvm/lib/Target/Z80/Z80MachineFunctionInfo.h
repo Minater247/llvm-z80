@@ -18,8 +18,8 @@
 
 namespace llvm {
 
-/// Z80MachineFunctionInfo - This class is derived from MachineFunction and
-/// contains private Z80 target-specific information for each MachineFunction.
+/// Track Z80 frame requirements, calling-convention state and bank allocation
+/// for a machine function.
 class Z80MachineFunctionInfo : public MachineFunctionInfo {
 public:
   enum AltFPMode { AFPM_None = 0, AFPM_Partial, AFPM_Full };
@@ -29,21 +29,17 @@ private:
   /// during a tail call.
   unsigned ArgFrameSize = 0;
 
-  /// CalleeSavedFrameSize - Size of the callee-saved register portion of the
-  /// stack frame in bytes.
+  /// Size of the callee-saved register portion of the stack frame in bytes.
   unsigned CalleeSavedFrameSize = 0;
 
-  /// VarArgsFrameIndex - FrameIndex for start of varargs area.
+  /// Frame index of the start of the variadic argument area.
   int VarArgsFrameIndex = 0;
 
-  /// SRetReturnReg - Some subtargets require that sret lowering includes
-  /// returning the value of the returned struct in a register. This field
-  /// holds the virtual register into which the sret argument is passed.
+  /// Virtual register holding the incoming structure-return pointer when the
+  /// calling convention requires returning it in a register.
   Register SRetReturnReg = 0;
 
-  /// HasIllegalLEA - We use LEA to materialize a frame index address even if it
-  /// is illegal.  Remember when if we do, to ensure a scavenging frame index is
-  /// created.
+  /// A frame-index LEA requires expansion and a scavenging frame index.
   bool HasIllegalLEA = false;
 
   /// Stack arguments are read through balanced POP/PUSH sequences, so the
@@ -55,7 +51,7 @@ private:
 
   bool HasSingleBankRegion = false;
 
-  /// UsesAltFP - We use an alternate frame pointer as an optimization.
+  /// The function uses an alternate frame pointer.
   AltFPMode UsesAltFP = AFPM_None;
 
 public:

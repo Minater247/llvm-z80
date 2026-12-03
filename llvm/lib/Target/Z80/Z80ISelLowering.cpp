@@ -49,10 +49,10 @@ bool Z80TargetLowering::isLegalAddressingMode(
     return false;
   if (!AM.BaseOffs)
     return true;
-  /* Indexed accesses encode a signed byte displacement. Pair accesses have
-     that encoding on eZ80; Z80 words need separate byte operations. Keeping
-     this limit visible prevents combines from dissolving a shared index
-     base into a new full-width addition for every record field. */
+  // Indexed accesses encode a signed byte displacement. eZ80 supports this
+  // encoding for pair accesses, while Z80 words require separate byte
+  // operations. Exposing the limit preserves shared index bases when combining
+  // record-field addresses.
   return isInt<8>(AM.BaseOffs) && Ty && Ty->isSized() && !Ty->isVectorTy() &&
          (DL.getTypeStoreSize(Ty) == 1 ||
           (Subtarget.hasEZ80Ops() && DL.getTypeStoreSize(Ty) <= 3));
@@ -65,7 +65,6 @@ Z80TargetLowering::Z80TargetLowering(const Z80TargetMachine &TM,
 
   setSchedulingPreference(Sched::RegPressure);
 
-  // Set up the register classes.
   addRegisterClass(MVT::i8, &Z80::R8RegClass);
   addRegisterClass(MVT::i16, &Z80::R16RegClass);
   if (Is24Bit)
@@ -73,12 +72,11 @@ Z80TargetLowering::Z80TargetLowering(const Z80TargetMachine &TM,
 
   setStackPointerRegisterToSaveRestore(Is24Bit ? Z80::SPL : Z80::SPS);
 
-  // Compute derived properties from the register classes
   computeRegisterProperties(STI.getRegisterInfo());
 
-  /* Z80-family shifts operate one bit at a time. Variable counts require
-     expansion, so shared lowering must price them as sequences when choosing
-     between comparisons and shift-based switch tests. */
+  // Z80-family shifts operate one bit at a time. Variable counts require
+  // expansion, so shared lowering must price them as sequences when choosing
+  // between comparisons and shift-based switch tests.
   for (MVT VT : {MVT::i8, MVT::i16, MVT::i24})
     for (unsigned Op : {ISD::SHL, ISD::SRL, ISD::SRA})
       setOperationAction(Op, VT, Expand);
@@ -117,12 +115,7 @@ unsigned Z80TargetLowering::getNumRegistersForCallingConv(
   return TargetLowering::getNumRegistersForCallingConv(Context, CC, VT);
 }
 
-/// Return true if the target has native support for the specified value type
-/// and it is 'desirable' to use the type for the given node type. e.g. On ez80
-/// i16 is legal, but undesirable since i16 instruction encodings are longer and
-/// slower.
 bool Z80TargetLowering::isTypeDesirableForOp(unsigned Opc, EVT VT) const {
-  // Check if it is a legal type.
   if (!TargetLowering::isTypeDesirableForOp(Opc, VT))
     return false;
   if (Subtarget.is16Bit())
@@ -150,7 +143,6 @@ bool Z80TargetLowering::isTypeDesirableForOp(unsigned Opc, EVT VT) const {
   }
 }
 
-/// Return true if x op y -> (SrcVT)((DstVT)x op (DstVT)y) is beneficial.
 bool Z80TargetLowering::isDesirableToShrinkOp(unsigned Opc, EVT SrcVT,
                                               EVT DstVT) const {
   if (!isTypeLegal(DstVT))
@@ -180,9 +172,8 @@ bool Z80TargetLowering::isDesirableToShrinkOp(unsigned Opc, EVT SrcVT,
   }
 }
 
-/// This method query the target whether it is beneficial for dag combiner to
-/// promote the specified node. If true, it should return the desired promotion
-/// type by reference.
+/// Return whether promoting the operation is profitable, setting PVT to the
+/// preferred type on success.
 bool Z80TargetLowering::IsDesirableToPromoteOp(SDValue Op, EVT &PVT) const {
   if (isDesirableToShrinkOp(Op.getOpcode(), MVT::i24, Op.getValueType()))
       return false;
@@ -268,8 +259,8 @@ MachineBasicBlock *Z80TargetLowering::EmitLoweredVariableShift(
   Check->addSuccessor(Step);
   Check->addSuccessor(Done);
 
-  /* Bias the count by one so the shared decrement tests the initial zero
-   * case and each subsequent iteration without an accumulator comparison. */
+  // Bias the count by one so the shared decrement tests both the initial zero
+  // case and each subsequent iteration without an accumulator comparison.
   BuildMI(BB, DL, TII.get(Z80::INC8r), InitialCount)
       .addReg(MI.getOperand(2).getReg());
   BuildMI(BB, DL, TII.get(Z80::JQ)).addMBB(Check);
@@ -345,7 +336,6 @@ Z80TargetLowering::EmitLoweredSelect(MachineInstr &MI,
   //   # fallthrough to copy1MBB
   BB = copy0MBB;
 
-  // Update machine-CFG edges
   BB->addSuccessor(copy1MBB);
 
   //  copy1MBB:
@@ -439,7 +429,6 @@ Z80TargetLowering::EmitLoweredMemMove(MachineInstr &MI,
         .add(MI.getOperand(I));
   BuildMI(LDIR_BB, DL, TII->get(Is24Bit ? Z80::LDIR24 : Z80::LDIR16));
   BuildMI(LDIR_BB, DL, TII->get(Z80::JQ)).addMBB(NextBB);
-  // Update machine-CFG edges
   LDIR_BB->addSuccessor(NextBB);
 
   // LDDR_BB:
@@ -491,7 +480,6 @@ void Z80TargetLowering::computeKnownBitsForTargetInstr(
   }
 }
 
-/// HandleByVal - Target-specific cleanup for ByVal support.
 void Z80TargetLowering::HandleByVal(CCState *State, unsigned &Size,
                                     Align Alignment) const {
   // Round up to a multiple of the stack slot size.
@@ -605,8 +593,8 @@ Z80TargetLowering::getInlineAsmMemConstraint(StringRef Constraint) const {
 }
 
 bool Z80TargetLowering::isIntDivCheap(EVT VT, AttributeList Attr) const {
-  /* Reciprocal multiplication expands a byte divide to a wider software
-     multiply on the base Z80. Keep division available to its byte lowering. */
+  // Reciprocal multiplication expands a byte divide to a wider software
+  // multiply on the base Z80. Keep division available to its byte lowering.
   if (VT == MVT::i16 ||
       (VT == MVT::i8 && !Subtarget.hasZ180Ops() && !Subtarget.hasEZ80Ops()))
     return true;

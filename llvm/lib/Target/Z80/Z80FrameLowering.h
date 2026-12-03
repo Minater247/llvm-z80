@@ -35,8 +35,7 @@ public:
   /// Z80 has no alignment requirements.
   bool targetHandlesStackFrameRounding() const override { return true; }
 
-  /// emitProlog/emitEpilog - These methods insert prolog and epilog code into
-  /// the function.
+  /// Insert the function prologue and epilogue.
   void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
 

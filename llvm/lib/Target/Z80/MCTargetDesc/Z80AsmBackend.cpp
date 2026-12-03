@@ -47,9 +47,9 @@ public:
   }
 
   bool finishLayout() const override {
-    /* Resolve extraction aliases after all assignments have been parsed.
-       The operand width stays fixed, so selecting a relocation here leaves
-       instruction offsets and relative branches unchanged. */
+    // Resolve extraction aliases after all assignments have been parsed.
+    // The operand width stays fixed, so selecting a relocation here leaves
+    // instruction offsets and relative branches unchanged.
     for (MCSection &Section : *Asm)
       for (MCFragment &Fragment : Section) {
         SmallVector<MCFixup, 4> ExtraFixups;

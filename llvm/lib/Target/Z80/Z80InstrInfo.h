@@ -14,7 +14,7 @@
 namespace llvm {
 namespace Z80 {
 /// Return the encoded size or T-state cost of a bank-capable pair addition.
-/// Src must be BC/DE or their alternate pairs; Dst may be any bank-capable
+/// Src must be BC/DE or their alternate pairs. Dst may be any bank-capable
 /// pair.
 unsigned bankAddCost(MCRegister Dst, MCRegister Src, bool Bytes);
 } // namespace Z80
@@ -44,8 +44,7 @@ CondCode GetBranchConditionForPredicate(CmpInst::Predicate Pred,
 																				bool &IsSigned, bool &IsSwapped,
 																				bool &IsConst);
 
-/// GetOppositeBranchCondition - Return the inverse of the specified cond,
-/// e.g. turning COND_Z to COND_NZ.
+/// Return the inverse branch condition, such as COND_NZ for COND_Z.
 CondCode GetOppositeBranchCondition(CondCode CC);
 
 CondCode parseConstraintCode(StringRef Constraint);
@@ -65,10 +64,7 @@ class Z80InstrInfo final : public Z80GenInstrInfo {
 public:
 	explicit Z80InstrInfo(Z80Subtarget &STI);
 
-	/// getRegisterInfo - TargetInstrInfo is a superset of MRegister info.  As
-	/// such, whenever a client has an instance of instruction info, it should
-	/// always be able to get register info as well (through this method).
-	///
+	/// Return the register information for this instruction set.
 	const Z80RegisterInfo &getRegisterInfo() const { return RI; }
 
   /// Preserve the entry ordering of copies from physical ABI inputs.
@@ -155,9 +151,8 @@ public:
 	bool analyzeCompare(const MachineInstr &MI, Register &SrcReg,
 											Register &SrcReg2, int64_t &CmpMask,
 											int64_t &CmpValue) const override;
-	/// Check if there exists an earlier instruction that operates on the same
-	/// source operands and sets flags in the same way as Compare; remove Compare
-	/// if possible.
+	/// Remove a comparison when an earlier instruction supplies the flags needed
+	/// by all its consumers. Return true if the comparison was removed.
 	bool optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
 														Register SrcReg2, int64_t CmpMask, int64_t CmpValue,
 														const MachineRegisterInfo *MRI) const override;
@@ -194,14 +189,12 @@ private:
 																			MachineBasicBlock::iterator InsertPt,
 																			unsigned Size = 0) const;
 
-	/// canExchange - This returns whether the two registers can be directly
-	/// exchanged with one EX instruction. Since the only register exchange
-	/// instruction is EX DE,HL, simply returns whether the two arguments are
-	/// super-registers of E and L, in any order.
+	/// Return whether the registers can be exchanged directly with EX DE,HL.
+	/// Accept the DE/HL pair in either order and in either word mode.
 	bool canExchange(MCRegister RegA, MCRegister RegB) const;
 
-	/// isFrameOperand - Return true and the FrameIndex if the specified
-	/// operand and follow operands form a reference to the stack frame.
+	/// Return whether the operand and following operands reference the stack
+	/// frame. Set FrameIndex to the referenced object on success.
 	bool isFrameOperand(const MachineInstr &MI, unsigned int Op,
 											int &FrameIndex) const;
 

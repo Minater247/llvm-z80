@@ -104,10 +104,10 @@ void llvm::Z80::inlineExtractAliases(MCAssembler &Asm) {
         getExtractOffset(Value, 3, Asm) || getExtractOffset(Value, 4, Asm))
       Aliases.push_back(&Symbol);
   }
-  /* Collect aliases before marking them: a forward chain must see the
-     original expression of each intermediate assignment. ELF can relocate
-     extracted bytes in section contents, but cannot encode extraction in a
-     symbol's st_value. Local aliases therefore remain assembly-only names. */
+  // Collect aliases before marking them so forward chains see each
+  // intermediate assignment's original expression. ELF supports extracted-byte
+  // relocations in section contents but cannot encode extraction in a symbol's
+  // st_value. Keep local aliases as assembly-only names.
   for (const MCSymbol *Symbol : Aliases) {
     const MCExpr *Value = Symbol->getVariableValue();
     const auto *ELFSymbol = cast<MCSymbolELF>(Symbol);

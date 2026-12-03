@@ -25,12 +25,10 @@ class Z80Subtarget;
 
 class Z80RegisterInfo final : public Z80GenRegisterInfo {
   const Z80Subtarget &ST;
-  /// Is24bit - Is the target 24-bits.
-  ///
+  /// The target uses 24-bit registers.
   bool Is24Bit;
 
-  /// StackPtr - Z80 physical register used as stack ptr.
-  ///
+  /// Physical stack-pointer register for the selected word mode.
   Register StackPtr;
 
 public:
@@ -41,15 +39,12 @@ public:
   float getSpillWeightScaleFactor(const TargetRegisterClass *RC,
                                   const MachineFunction &MF) const override;
 
-  /// Code Generation virtual methods...
-  ///
   bool trackLivenessAfterRegAlloc(const MachineFunction &MF) const override {
     // Z80MachineLateOptimization requires liveness.
     return true;
   }
 
-  /// getPointerRegClass - Returns a TargetRegisterClass used for pointer
-  /// values.
+  /// Return the register class for pointer values.
   const TargetRegisterClass *
   getPointerRegClass(unsigned Kind = 0) const override;
 
@@ -60,8 +55,7 @@ public:
   unsigned getRegPressureLimit(const TargetRegisterClass *RC,
                                MachineFunction &MF) const override;
 
-  /// getCalleeSavedRegs - Return a null-terminated list of all of the
-  /// callee-save registers on this target.
+  /// Return a zero-terminated list of callee-saved registers.
   const MCPhysReg *getCalleeSavedRegs(const MachineFunction *MF) const override;
   const uint32_t *getCallPreservedMask(const MachineFunction &MF,
                                        CallingConv::ID CC) const override;
@@ -69,10 +63,8 @@ public:
   ArrayRef<MCPhysReg>
   getIntraCallClobberedRegs(const MachineFunction *MF) const override;
 
-  /// getReservedRegs - Returns a bitset indexed by physical register number
-  /// indicating if a register is a special register that has particular uses
-  /// and should be considered unavailable at all times, e.g. SP, RA.  This is
-  /// used by register scaverger to determine what registers are free.
+  /// Return the set of registers unavailable for allocation in this function,
+  /// including special registers and any reserved banks.
   BitVector getReservedRegs(const MachineFunction &MF) const override;
 
   bool requiresRegisterScavenging(const MachineFunction &MF) const override {

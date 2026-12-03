@@ -40,10 +40,10 @@ float Z80RegisterInfo::getSpillWeightScaleFactor(
     const TargetRegisterClass *RC, const MachineFunction &MF) const {
   if (ST.hasEZ80Ops())
     return 1.0F;
-  /* Indexed byte accesses cost 19 T-states. A primary pair needs two;
-     an index pair also needs a saved HL scratch, EX (SP),HL and an index
-     PUSH/POP, costing 82 T-states in either direction. For size optimization,
-     these sequences occupy ten bytes compared with three for a byte spill. */
+  // Indexed byte accesses cost 19 T-states. A primary pair needs two such
+  // accesses. An index pair also needs a saved HL scratch, EX (SP),HL and an
+  // index PUSH/POP, costing 82 T-states in either direction. The index-pair
+  // sequence occupies ten bytes, compared with three for a byte spill.
   if (Z80::I16RegClass.hasSubClassEq(RC))
     return MF.getFunction().hasOptSize() ? 10.0F / 3.0F : 82.0F / 19.0F;
   return getRegSizeInBits(*RC) / 8.0F;
@@ -51,11 +51,11 @@ float Z80RegisterInfo::getSpillWeightScaleFactor(
 
 ArrayRef<MCPhysReg> Z80RegisterInfo::getIntraCallClobberedRegs(
     const MachineFunction *MF) const {
-  /* Bank regions may introduce accumulator scratch and AF' saves after IPRA
-     collects register usage. Other pair transfers preserve their scratch
-     registers; explicit operands already describe their lasting definitions.
-     Stack streaming can additionally overwrite L while installing its cursor.
-     Its IY save register is already defined by the indexed load it replaces. */
+  // Bank regions may introduce accumulator scratch and AF' saves after IPRA
+  // collects register usage. Other pair transfers preserve their scratch
+  // registers and describe lasting definitions through explicit operands.
+  // Stack streaming may also overwrite L while installing its cursor. Its IY
+  // save register is already defined by the indexed load it replaces.
   static const MCPhysReg AllClobbers[] = {Z80::AF, Z80::AF_ALT, Z80::L};
   static const MCPhysReg PrimaryClobbers[] = {Z80::AF, Z80::L};
   if (!MF)
@@ -76,8 +76,8 @@ ArrayRef<MCPhysReg> Z80RegisterInfo::getIntraCallClobberedRegs(
       if (AlternateAF)
         break;
     }
-  /* Only word-load regions can introduce an AF' save. Word stores and direct
-     bank operations preserve AF' without needing a scratch accumulator. */
+  // Only word-load regions can introduce an AF' save. Word stores and direct
+  // bank operations preserve AF' without needing a scratch accumulator.
   if (AlternateAF)
     return ArrayRef<MCPhysReg>(AllClobbers).take_front(Stream ? 3 : 2);
   return ArrayRef<MCPhysReg>(PrimaryClobbers).take_front(Stream ? 2 : 1);
@@ -283,9 +283,9 @@ bool Z80RegisterInfo::saveScavengerRegister(MachineBasicBlock &MBB,
   for (MachineBasicBlock::iterator II = MI; II != UseMI; ++II) {
     if (II->isDebugValue())
       continue;
-    /* Several scavenged pairs may surround one frame-index expansion. Their
-       saves nest, so this restore must precede a pop of an enclosing save.
-       Balanced transfers inside the interval keep their original order. */
+    // Several scavenged pairs may surround one frame-index expansion. Their
+    // saves nest, so this restore must precede a pop of an enclosing save.
+    // Balanced transfers inside the interval keep their original order.
     StackDepth -= TII.getSPAdjust(*II);
     if (II->modifiesRegister(Reg, this) || StackDepth < 0) {
       UseMI = II;

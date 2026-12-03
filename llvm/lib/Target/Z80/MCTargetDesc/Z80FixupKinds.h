@@ -23,17 +23,16 @@ enum Fixups {
   fixup_word1,
 };
 
-/// Recognize a shifted or masked value selecting bytes of a 32-bit address.
-/// On success, replace Expr with the value before extraction and return the
-/// starting byte. Leave Expr unchanged for absolute values and
-/// expressions that cannot be represented by Z80 extraction relocations.
+/// Recognize extraction of Size bytes from a 32-bit address. On success,
+/// replace Expr with the address before extraction and return the starting
+/// byte. Return std::nullopt and leave Expr unchanged for absolute values,
+/// unsupported widths or unrepresentable expressions.
 std::optional<unsigned> getExtractOffset(const MCExpr *&Expr, unsigned Size,
                                          const MCAssembler &Asm);
 
-/// Keep local extraction aliases in assembly expressions without exporting an
-/// ELF symbol whose address would require an unsupported symbol-table
-/// operation. Diagnose global aliases; resolved absolute assignments retain
-/// their symbols.
+/// Retain local extraction aliases in assembly expressions without exporting
+/// unsupported ELF symbol values. Diagnose global extraction aliases and
+/// preserve symbols for resolved absolute assignments.
 void inlineExtractAliases(MCAssembler &Asm);
 } // namespace Z80
 } // namespace llvm

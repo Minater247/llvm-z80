@@ -63,10 +63,10 @@ bool Z80PostSelectCombiner::runOnMachineFunction(MachineFunction &MF) {
       MachineInstr &MI = *I;
       ++I;
 
-      /* Reuse flags while result copies still name virtual values. Later
-         load folding can replace a result copy with a load directly into A,
-         after which the generic peephole pass excludes the physical source.
-         The target hook checks every flag consumer before removing a test. */
+      // Reuse flags while result copies still name virtual values. Later
+      // load folding can replace a result copy with a load directly into A,
+      // after which the generic peephole pass excludes the physical source.
+      // The target hook checks every flag consumer before removing a test.
       Register Src, Src2;
       int64_t Mask, Value;
       if (TII.analyzeCompare(MI, Src, Src2, Mask, Value) && Mask == -1 &&
@@ -88,9 +88,9 @@ bool Z80PostSelectCombiner::runOnMachineFunction(MachineFunction &MF) {
             llvm::any_of(llvm::drop_begin(MI.operands(), 2),
                          [](const auto &MO) { return !MO.isMetadata(); }))
           break;
-        /* Interrupt control has no general-register effects. Expose the real
-           instruction so register allocation can retain bank values across
-           it, while the original empty assembly keeps its ordering contract. */
+        // Interrupt control has no general-register effects. Expose the real
+        // instruction so register allocation can retain bank values across
+        // it, while the original empty assembly keeps its ordering contract.
         BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(Instruction));
         MI.getOperand(0).ChangeToES("");
         Changed = true;

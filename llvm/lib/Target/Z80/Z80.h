@@ -41,10 +41,9 @@ FunctionPass *createZ80PrepareLiveRangesPass();
 FunctionPass *createZ80MachineLateOptimizationPass();
 FunctionPass *createZ80BranchSelectorPass();
 FunctionPass *createZ80PostRewritePass();
-/// Reuse register values for local private-spill reloads and remove overwritten
-/// stores after physical register assignment. Preserve instruction indexes
-/// when supplied; surviving stack live
-/// intervals remain conservative after their accesses are removed.
+/// Forward private-spill reloads from registers and remove overwritten stores
+/// after physical assignment. Preserve supplied instruction indexes. Surviving
+/// stack live intervals conservatively cover any removed accesses.
 bool reuseZ80SpillLoads(MachineFunction &MF, SlotIndexes *Indexes = nullptr);
 FunctionPass *createZ80DanglingRegPass();
 FunctionPass *createZ80IncrementalLoadingPass();

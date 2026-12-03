@@ -28,7 +28,7 @@ using namespace llvm;
 #define DEBUG_TYPE "z80-mclower"
 
 namespace {
-/// Z80MCInstLower - This class is used to lower a MachineInstr into an MCInst.
+/// Lower machine instructions and symbolic operands to MC instructions.
 class Z80MCInstLower {
   MCContext &Ctx;
   Z80AsmPrinter &AsmPrinter;
@@ -50,14 +50,14 @@ public:
 Z80MCInstLower::Z80MCInstLower(const MachineFunction &MF, Z80AsmPrinter &AP)
     : Ctx(MF.getContext()), AsmPrinter(AP) {}
 
-/// GetGlobalAddressSymbol - Lower an MO_GlobalAddress operand to an MCSymbol.
+/// Lower an MO_GlobalAddress operand to an MCSymbol.
 MCSymbol *
 Z80MCInstLower::GetGlobalAddressSymbol(const MachineOperand &MO) const {
   assert(!MO.getTargetFlags() && "Unknown target flag on GV operand");
   return AsmPrinter.getSymbol(MO.getGlobal());
 }
 
-/// GetExternalSymbolSymbol - Lower an MO_ExternalSymbol operand to an MCSymbol.
+/// Lower an MO_ExternalSymbol operand to an MCSymbol.
 MCSymbol *
 Z80MCInstLower::GetExternalSymbolSymbol(const MachineOperand &MO) const {
   assert(!MO.getTargetFlags() && "Unknown target flag on GV operand");
@@ -177,9 +177,9 @@ void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Emit(getSubtarget().is24Bit() ? Z80::JP24CC : Z80::JP16CC,
          {MCOperand::createExpr(MCSymbolRefExpr::create(Done, OutContext)),
           MCOperand::createImm(Z80::COND_PO)});
-    /* Carry distinguishes negative from positive overflow. Subtracting A
-       from itself with carry produces 0xff or 0, which XOR maps to the
-       signed byte limits without loading a separate constant register. */
+    // Carry distinguishes negative from positive overflow. Subtracting A
+    // from itself with carry produces 0xff or 0, which XOR maps to the
+    // signed byte limits without loading a separate constant register.
     Emit(Z80::SBC8ar, {MCOperand::createReg(Z80::A)});
     Emit(Z80::XOR8ai, {MCOperand::createImm(127)});
     OutStreamer->emitLabel(Done);
@@ -460,8 +460,8 @@ void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
                                                           : Z80::LD8yy)
                           : Z80::LD8gg;
       unsigned Exchange = Wide ? Z80::EXX24 : Z80::EXX16;
-      /* A stays visible through EXX. Preserve it when it bridges a transfer
-         between a primary byte and an alternate byte. LD and EXX preserve F. */
+      // A stays visible through EXX. Preserve it when it bridges a transfer
+      // between a primary byte and an alternate byte. LD and EXX preserve F.
       if (Main != Z80::A) {
         Push(Z80::AF);
         if (Save)

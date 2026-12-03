@@ -60,12 +60,12 @@ enum NodeType : unsigned {
   /// Tail call return.
   TC_RETURN,
 
-  /// BRCOND - Z80 conditional branch.  The first operand is the chain, the
+  /// Branch conditionally.  The first operand is the chain, the
   /// second is the block to branch to if the condition is true, the third is
   /// the condition, and the fourth is the flag operand.
   BRCOND,
 
-  /// SELECT - Z80 select - This selects between a true value and a false
+  /// Select between a true value and a false
   /// value (ops #1 and #2) based on the condition in op #0 and flag in op #3.
   SELECT,
 
@@ -78,8 +78,6 @@ enum NodeType : unsigned {
 //===----------------------------------------------------------------------===//
 //  Z80 Implementation of the TargetLowering interface
 class Z80TargetLowering final : public TargetLowering {
-  /// Keep a reference to the Z80Subtarget around so that we can
-  /// make the right decision when generating code for different targets.
   const Z80Subtarget &Subtarget;
 
 public:
@@ -132,7 +130,7 @@ private:
 
   bool isIntDivCheap(EVT VT, AttributeList Attr) const override;
 
-  /// HandleByVal - Target-specific cleanup for ByVal support.
+  /// Round a by-value argument up to the target stack-slot size.
   void HandleByVal(CCState *, unsigned &, Align) const override;
 
   ConstraintType getConstraintType(StringRef Constraint) const override;

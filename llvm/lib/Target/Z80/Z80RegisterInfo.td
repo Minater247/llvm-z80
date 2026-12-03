@@ -87,9 +87,8 @@ let CostPerUse = [1] in {
 }
 
 
-// 24-bit registers
-/* Upper-byte registers model liveness and aliasing. Instructions access these
-   bytes through the full 24-bit register; byte operand classes exclude them. */
+// Upper-byte registers model liveness and aliasing. Instructions access them
+// through the full 24-bit register, so byte operand classes exclude them.
 def BCU : Z80Reg<"bcu">;
 def DEU : Z80Reg<"deu">;
 def HLU : Z80Reg<"hlu">;
@@ -104,8 +103,8 @@ let CostPerUse = [1] in {
   def UIY : EZ80ExtReg<IY, IYU>;
 }
 
-// Storage in the alternate bank. These registers are never directly encoded
-// as encoded operands; bank-aware instructions expand their exchanges.
+// Alternate-bank registers model storage accessed by bank-aware instructions.
+// These instructions expand to include the required exchanges.
 def A_ALT : Z80Reg<"a_alt">;
 def F_ALT : Z80Reg<"f_alt">;
 let SubRegs = [A_ALT, F_ALT], SubRegIndices = [sub_high, sub_low],
@@ -185,7 +184,7 @@ let CopyCost = -1 in
 def Z24 : Z80RC24<(add SPL, PC)>;
 
 // Transfer pseudos name these storage classes. Ordinary instruction classes
-// exclude their members; B16 below offers whole pairs to bank-aware operations.
+// exclude their members. B16 offers whole pairs to bank-aware operations.
 let isAllocatable = 0 in {
   def ALT8 : Z80RC8<(add A_ALT, L_ALT, H_ALT, E_ALT, D_ALT, C_ALT, B_ALT)>;
   def ALT16 : Z80RC16<(add HL_ALT, DE_ALT, BC_ALT)>;

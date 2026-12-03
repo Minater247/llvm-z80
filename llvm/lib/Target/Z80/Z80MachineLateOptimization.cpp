@@ -169,8 +169,8 @@ class Z80MachineLateOptimization : public MachineFunctionPass {
   bool reuse(MCRegister Reg) {
     if (MachineInstr *DeadOrKilledBy = RegVals[Reg].takeDeadOrKilledBy()) {
       if (DeadOrKilledBy->registerDefIsDead(Reg, TRI)) {
-        /* A byte may be reused from a dead pair definition. Clear the dead
-           marker on the defining alias, which can be wider than Reg. */
+        // A byte may be reused from a dead pair definition. Clear the dead
+        // marker on the defining alias, which can be wider than Reg.
         for (auto &MO : DeadOrKilledBy->all_defs())
           if (TRI->regsOverlap(MO.getReg(), Reg))
             MO.setIsDead(false);
@@ -478,9 +478,9 @@ static bool shareAbsoluteStoreAddresses(MachineFunction &MF) {
   if (!Clobbered)
     return false;
 
-  /* A locally cheap extra pair can force spills at every caller. Make this
-     optional address-sharing choice after allocation, when both the existing
-     clobbers and an actually free pair are known. */
+  // A locally cheap extra pair can force spills at every caller. Make this
+  // optional address-sharing choice after allocation, when both the existing
+  // clobbers and an actually free pair are known.
   bool Changed = false;
   for (auto &MBB : MF) {
     unsigned AbsoluteStores = 0;
@@ -539,7 +539,8 @@ static bool shareAbsoluteStoreAddresses(MachineFunction &MF) {
             .addReg(Address, Store == Stores.back() ? RegState::Kill : 0)
             .add(Store->getOperand(1))
             .cloneMemRefs(*Store);
-        // The absolute form carries A implicitly; the register form names it.
+        // The absolute form carries A implicitly, while the register form
+        // names it.
         auto New = std::prev(Store->getIterator());
         New->getOperand(1).setImplicit(false);
         New->setFlags(Store->getFlags());
@@ -591,8 +592,9 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
 
       switch (unsigned Opc = MIB->getOpcode()) {
       case Z80::ADD16ao: {
-        // Replace small +/- immediates with INC/DEC rr steps when flags are dead.
-        // Works for immediate operand or a register known to hold a small constant.
+        // Replace small additions and subtractions with pair increments or
+        // decrements when flags are dead. Accept immediate operands and
+        // registers with known constant values.
         if (!LiveUnits.available(Z80::F)) break; // can't change flags semantics
         MachineOperand &SrcMO = MIB->getOperand(2);
 
@@ -603,13 +605,13 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
             val = SrcMO.getImm();
           } else if (SrcMO.isReg()) {
             MCRegister R = SrcMO.getReg();
-            // Try known-specific small immediates only; avoids needing full value extraction.
+            // Match only the few profitable constants to bound value-tracking
+            // work.
             for (int k = 1; k <= 3; ++k) {
               if (isKnownSpecificImm(R, k)) { val = k; break; }
               if (isKnownSpecificImm(R, -k)) { val = -k; break; }
             }
           }
-          // Already in ADD16ao; no normalization needed here.
           Out = val;
           return val != 0;
         };
@@ -639,8 +641,6 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
                 Prev.getOperand(0).isReg() && Prev.getOperand(1).isReg() &&
                 Prev.getOperand(0).getReg() == Dst &&
                 Prev.getOperand(1).getReg() == Dst) {
-              // Erase and move Look back if possible
-              // Erase Prev and move one step back if possible
               if (Look == B) {
                 Prev.eraseFromParent();
                 ++canceled;
@@ -798,8 +798,8 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
                    dbgs() << "     With: ");
         MIB->setDesc(TII.get(Z80::SBC24aa));
         MIB->getOperand(0).setImplicit();
-        /* Constant loads have only a destination operand. The subtraction
-           introduces a flag definition and consumes the known carry. */
+        // Constant loads have only a destination operand. The subtraction
+        // introduces a flag definition and consumes the known carry.
         MIB.addReg(Z80::F, RegState::ImplicitDefine | RegState::Dead);
         MIB.addReg(DstReg, RegState::Implicit | RegState::Undef);
         MIB.addReg(Z80::F, RegState::Implicit | getKillRegState(reuse(Z80::F)));
@@ -920,7 +920,6 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
       KnownFlags KnownFlags =
           getKnownFlags(*MIB, KnownFlagsVal, KnownFlagsMask);
 
-      // Clobber defs.
       for (MachineOperand &MO : MIB->operands()) {
         if (MO.isReg() && MO.isDef() &&
             !(DstReg.isValid() && MO.isImplicit() &&
@@ -933,12 +932,10 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
               assign(Reg);
       }
 
-      // Apply KnownFlags after clobbering defs.
       if (KnownFlags)
         assign(Z80::F, KnownFlags.getKnownVal(KnownFlagsVal),
                KnownFlags.getKnownMask(KnownFlagsMask));
 
-      // Apply known val after clobbering defs.
       if (DstVal.valid()) {
         clobber<MCSuperRegIterator>(DstReg, false);
         RegVals[DstReg] = DstVal;

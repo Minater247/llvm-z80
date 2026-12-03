@@ -34,9 +34,9 @@ Z80FrameLowering::Z80FrameLowering(const Z80Subtarget &STI)
       STI(STI), TII(*STI.getInstrInfo()), TRI(STI.getRegisterInfo()),
       Is24Bit(STI.is24Bit()), SlotSize(Is24Bit ? 3 : 2) {}
 
-/// Select a dedicated frame pointer for ordinary stack frames. Verified
-/// SP-based argument loads and static-stack functions use their own addressing;
-/// variable objects and frame-address consumers require a frame pointer.
+/// Return whether the function needs a dedicated frame pointer. Variable-sized
+/// objects and frame-address consumers require one. Verified SP-based argument
+/// loads and static-stack functions use their own addressing.
 bool Z80FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   if (MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken())
@@ -67,9 +67,9 @@ void Z80FrameLowering::determineCalleeSaves(MachineFunction &MF,
   if (!MF.getFunction().hasFnAttribute("interrupt") ||
       MF.getFunction().hasFnAttribute(Attribute::Naked))
     return;
-  /* Frame setup and late scratch expansion run after allocation. Preserve
-     their possible clobbers as well as the explicitly allocated registers.
-     The dedicated IX save remains the responsibility of frame lowering. */
+  // Frame setup and late scratch expansion run after allocation. Preserve
+  // their possible clobbers as well as the explicitly allocated registers.
+  // The dedicated IX save remains the responsibility of frame lowering.
   SavedRegs.set(Z80::AF);
   if (hasEmptyFrame(MF, {}))
     MF.getInfo<Z80MachineFunctionInfo>()->setHasEmptyFrame();
@@ -181,7 +181,6 @@ void Z80FrameLowering::BuildStackAdjustment(
   switch (getOptimalStackAdjustmentMethod(MF, Offset, FPOffset, ScratchIsIndex,
                                           UnknownOffset)) {
   case SAM_None:
-    // Nothing to do
     return;
   case SAM_Small:
     for (unsigned PopPushCount = std::abs(Offset) / SlotSize; PopPushCount;
@@ -206,7 +205,6 @@ void Z80FrameLowering::BuildStackAdjustment(
                .setMIFlag(Flag));
     return;
   case SAM_All:
-    // Just store FP to SP
     ResultReg = FrameReg;
     break;
   case SAM_Medium:
@@ -240,9 +238,7 @@ void Z80FrameLowering::BuildStackAdjustment(
             MCCFIInstruction::createAdjustCfaOffset(nullptr, Offset)));
 }
 
-/// emitPrologue - Push callee-saved registers onto the stack, which
-/// automatically adjust the stack pointer. Adjust the stack pointer to allocate
-/// space for local variables.
+/// Save callee-saved registers and allocate space for local variables.
 void Z80FrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
   MachineBasicBlock::iterator MBBI = MBB.begin();
@@ -265,7 +261,6 @@ void Z80FrameLowering::emitPrologue(MachineFunction &MF,
   if (PreserveIndexArgument)
     ScratchReg = Z80::HL;
 
-  // skip callee-saved saves
   while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup))
     ++MBBI;
 
@@ -385,8 +380,8 @@ void Z80FrameLowering::emitPrologue(MachineFunction &MF,
   bool SaveScratch = PreserveIndexArgument && LiveAtEntry(ScratchReg) &&
                      (Method == SAM_Large || Method == SAM_Medium);
   if (SaveScratch) {
-    /* A live input pair can temporarily occupy the first two frame bytes.
-       Restore it before local instructions initialize or spill into them. */
+    // A live input pair can temporarily occupy the first two frame bytes.
+    // Restore it before local instructions initialize or spill into them.
     assert(hasFP(MF) && StackSize <= -2);
     BuildMI(MBB, MBBI, DL, TII.get(Z80::PUSH16r))
         .addReg(ScratchReg)
@@ -424,14 +419,12 @@ void Z80FrameLowering::emitEpilogue(MachineFunction &MF,
   assert((HasFP || *ScratchReg != TRI->getFrameRegister(MF)) &&
          "Cannot allocate csr as scratch register!");
 
-  // skip callee-saved restores
   while (MBBI != MBB.begin())
     if (!(--MBBI)->getFlag(MachineInstr::FrameDestroy)) {
       ++MBBI;
       break;
     }
 
-  // consume stack adjustment
   while (MBBI != MBB.begin()) {
     MachineBasicBlock::iterator PI = std::prev(MBBI);
     unsigned Opc = PI->getOpcode();
@@ -585,9 +578,9 @@ static bool useStackArgumentPops(MachineFunction &MF,
   if (!Live.available(Z80::AF))
     return false;
 
-  /* POP AF holds the return address while the next POP reads the argument.
-     Both pushes restore the original stack bytes before ordinary code resumes;
-     the intervening pair transfers preserve AF's exact bits. */
+  // POP AF holds the return address while the next POP reads the argument.
+  // Both pushes restore the original stack bytes before ordinary code resumes.
+  // The intervening pair transfers preserve every bit of AF.
   auto DL = Load->getDebugLoc();
   Register Dst = Load->getOperand(0).getReg();
   BuildMI(MBB, *Load, DL, TII.get(Z80::POP16AF));
@@ -609,9 +602,9 @@ static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   const auto &TRI = *ST.getRegisterInfo();
   const auto &TII = *ST.getInstrInfo();
-  /* Bank-state and interrupt callee saves use balanced stack operations
-     without an address base. They need no frame pointer when no frame objects
-     remain. */
+  // Bank-state and interrupt callee saves use balanced stack operations
+  // without an address base. They need no frame pointer when no frame objects
+  // remain.
   if ((!F.hasFnAttribute("interrupt") &&
        llvm::any_of(CSI, [](const CalleeSavedInfo &C) {
          return !Z80::ALT16RegClass.contains(C.getReg());
@@ -623,8 +616,8 @@ static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI) {
       F.hasFnAttribute("static_stack_needs_ix") || MF.needsFrameMoves() ||
       MF.getTarget().Options.DisableFramePointerElim(MF))
     return false;
-  /* Bank allocation can remove every spill while leaving dead frame-object
-     entries behind. Only surviving objects require stack storage. */
+  // Bank allocation can remove every spill while leaving dead frame-object
+  // entries behind. Only surviving objects require stack storage.
   for (int I = MFI.getObjectIndexBegin(), E = MFI.getObjectIndexEnd(); I != E;
        ++I)
     if (!MFI.isDeadObjectIndex(I))
@@ -634,9 +627,9 @@ static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI) {
     for (const auto &MI : MBB) {
       if (MI.isDebugInstr())
         continue;
-      /* Inline assembly describes its register dependencies through operands
-         and clobbers. A memory clobber alone needs no frame; explicit stack
-         accesses retain the normal frame representation. */
+      // Inline assembly exposes register dependencies through its operands and
+      // clobbers. Only explicit stack accesses require the normal frame
+      // representation.
       if (MI.isCFIInstruction() ||
           (MI.isInlineAsm() &&
            (MI.readsRegister(ST.getRegisterInfo()->getStackRegister(), &TRI) ||
@@ -658,8 +651,8 @@ bool Z80FrameLowering::assignCalleeSavedSpillSlots(
     std::vector<CalleeSavedInfo> &CSI) const {
   auto &FuncInfo = *MF.getInfo<Z80MachineFunctionInfo>();
   useStackArgumentPops(MF, CSI);
-  /* Decide after allocation so an unexpected spill cannot invalidate the
-     reserved-register set used by the allocator. */
+  // Decide after allocation so an unexpected spill cannot invalidate the
+  // reserved-register set used by the allocator.
   if (hasEmptyFrame(MF, CSI))
     FuncInfo.setHasEmptyFrame();
   if (hasFP(MF))
@@ -688,7 +681,6 @@ bool Z80FrameLowering::spillCalleeSavedRegisters(
 
     // Decide whether we can add a kill flag to the use.
     bool CanKill = !isLiveIn;
-    // Check if any subregister is live-in
     if (CanKill) {
       for (MCRegAliasIterator AReg(Reg, TRI, false); AReg.isValid(); ++AReg) {
         if (MRI.isLiveIn(*AReg)) {
