@@ -25,6 +25,8 @@ static cl::opt<bool> PrepareDispatch(
     cl::desc("Compute shared byte fields in their dispatch handlers"));
 
 namespace {
+/// Place decoded byte fields in the handlers that use them to reduce
+/// register pressure across dispatch.
 class Z80PrepareDispatch : public FunctionPass {
   const Z80TargetMachine &TM;
 
@@ -95,8 +97,8 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
         Chain.push_back(cast<Instruction>(Input));
         Input = Chain.back()->getOperand(0);
       }
-      /* Reusing an input already live into the handlers releases the decoded
-         field without introducing a new live value across the dispatch. */
+      // Reusing an input already live into the handlers releases the decoded
+      // field without introducing a new live value across the dispatch.
       bool InputLive = llvm::any_of(Input->users(), [&](User *U) {
         auto *Use = dyn_cast<Instruction>(U);
         return Use && Use->getParent() != &BB;
@@ -131,9 +133,9 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
       if (!Valid || Destinations.empty() || Clones > 16 ||
           Clones > RemainingClones)
         continue;
-      /* An input consumed in a destination is already live at the dispatch.
-         Sharing it between handlers can release several decoded fields at
-         the point where the jump table also needs address registers. */
+      // An input consumed in a destination is already live at the dispatch.
+      // Sharing it between handlers can release several decoded fields at
+      // the point where the jump table also needs address registers.
       if (llvm::none_of(Destinations, [&](BasicBlock *Root) {
             return llvm::any_of(Input->users(), [&](User *U) {
               auto *Use = dyn_cast<Instruction>(U);
@@ -158,8 +160,8 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
             U->set(V);
       }
       Changed = true;
-      /* Drop the replaced child before examining its input. A dead mask
-         would otherwise pin the shared shift in the original block. */
+      // Drop the replaced child before examining its input. A dead mask
+      // would otherwise pin the shared shift in the original block.
       if (isInstructionTriviallyDead(I))
         I->eraseFromParent();
     }

@@ -1,5 +1,4 @@
-//===- Z80PrepareLoops.cpp - Reduce repeated loop arithmetic
-//----------------===//
+//===- Z80PrepareLoops.cpp - Reduce repeated loop arithmetic ----------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -235,7 +234,7 @@ static bool reuseExitComparisons(Function &F) {
         }
         if (!Valid || !Test)
           continue;
-        /* The comparison may observe overflow that other uses leave unobserved. */
+        // The comparison may observe overflow that other uses leave unobserved.
         for (auto *Add : Adds)
           Add->dropPoisonGeneratingFlags();
         IRBuilder<> B(Cmp);
@@ -294,11 +293,10 @@ static bool narrowShiftRecurrences(Function &F) {
             Width - 8)
       continue;
 
-    /* Both right shifts preserve the initial unsigned bound. Rebuild the
-       recurrence as a unit: independently narrowing its truncation users
-       leaves the cyclic word arithmetic live. Arithmetic right shifts become
-       logical shifts because the original sign bit is known zero, whereas
-       bit seven of the narrowed value may be set. */
+    // Both right shifts preserve the initial unsigned bound. Narrowing the
+    // entire recurrence removes its cyclic word arithmetic. Arithmetic right
+    // shifts become logical shifts because the original sign bit is zero,
+    // whereas bit seven of the narrowed value may be set.
     unsigned EntryIndex = P->getIncomingValue(0) == Initial ? 0 : 1;
     Instruction *EntryTerm = P->getIncomingBlock(EntryIndex)->getTerminator();
     if (Initial == EntryTerm)
@@ -326,10 +324,9 @@ static bool narrowShiftRecurrences(Function &F) {
   return Changed;
 }
 
-/// Base a complete forward byte stream on its first accessed address.
-/// Accept word induction over groups of 4 to 32 bytes loaded in address order.
-/// Rebase all relative uses modulo the word width,
-/// preserving early-exit addresses and the original memory-operation order.
+/// Rebase forward byte streams on their first accessed address. Accept word
+/// induction over groups of 4 to 32 bytes loaded in address order. Preserve
+/// wrapping addresses, early-exit values and memory-operation order.
 static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
   bool Changed = false;
   unsigned Budget = 32;
@@ -450,9 +447,9 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
         Legal &= DT.dominates(Loads[I - 1], Loads[I]);
       if (!Legal || !DT.dominates(Loads.back(), Latch->getTerminator()))
         continue;
-      /* LSR's signed-offset preference can retain the last address through
-         the whole group. Starting at the first byte lets unit increments
-         consume the old cursor instead of reconstructing it on each trip. */
+      // LSR's signed-offset preference can retain the last address through
+      // the whole group. Starting at the first byte lets unit increments
+      // consume the old cursor instead of reconstructing it on each trip.
       IRBuilder<> AtEntry(Entry->getTerminator());
       Value *Initial = Phi.getIncomingValueForBlock(Entry);
       Phi.setIncomingValueForBlock(
@@ -562,9 +559,9 @@ static bool reuseLoopExitOffsets(ArrayRef<PHINode *> Phis, LoopInfo &LI,
     DenseMap<BasicBlock *, Value *> Incoming;
     for (unsigned I = 0; I != Bases.size(); ++I) {
       auto [Base, Delta] = Bases[I];
-      /* An earlier addition may carry stronger overflow promises than the
-         exit expression. Its wrapping result is still suitable; removing
-         those promises prevents introducing poison on this new use. */
+      // An earlier addition may carry stronger overflow promises than the exit
+      // expression. Remove those promises so the new use receives the wrapping
+      // result rather than poison.
       if (Base != Phi->getIncomingValue(I))
         cast<BinaryOperator>(Base)->dropPoisonGeneratingFlags();
       BasicBlock *Pred = Phi->getIncomingBlock(I);
@@ -585,6 +582,7 @@ static bool reuseLoopExitOffsets(ArrayRef<PHINode *> Phis, LoopInfo &LI,
 }
 
 namespace {
+/// Reduce repeated address and counter arithmetic in word-sized loops.
 class Z80PrepareLoops : public FunctionPass {
   const Z80TargetMachine &TM;
 
@@ -614,8 +612,8 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
     Changed |= reuseExitComparisons(F);
     Changed |= reusePageCursorComparisons(F);
   }
-  /* Rotate the original loop before adding extensions for its wider users.
-     Such extensions can otherwise obscure the isolated countdown test. */
+  // Rotate the original loop before adding extensions for its wider users.
+  // Such extensions can otherwise obscure the isolated countdown test.
   auto Finish = [&] {
     return (NarrowShiftRecurrences && narrowShiftRecurrences(F)) || Changed;
   };
@@ -714,9 +712,9 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
           Step->getOperand(0) != Counter || !Amount ||
           !Amount->isMinusOne() || !SE.isKnownNonZero(SE.getSCEV(Initial)))
         continue;
-      /* The first test is known to enter the body. Rotating this two-
-         instruction header removes its repeated jump and exposes the
-         decrement flags, without duplicating body work or memory accesses. */
+      // The first test is known to enter the body. Rotating this two-
+      // instruction header removes its repeated jump and exposes the
+      // decrement flags, without duplicating body work or memory accesses.
       if (formDedicatedExitBlocks(L, &DT, &LI, nullptr, false)) {
         SE.forgetTopmostLoop(L);
         Changed = true;
@@ -744,8 +742,8 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
     APInt Max = SE.getUnsignedRange(Count).getUnsignedMax();
     if (Max.uge(Width) || Start->getAPInt().uge(Width))
       continue;
-    /* Short count ranges need few shifts in total. Keeping their mask live
-       through the loop body can cost more spills than those shifts save. */
+    // Short count ranges need few shifts in total. Keeping their mask live
+    // through the loop body can cost more spills than those shifts save.
     if (Max.getZExtValue() <= Start->getAPInt().getZExtValue() + 2)
       continue;
     APInt Base = cast<ConstantInt>(Shift->getOperand(0))->getValue();

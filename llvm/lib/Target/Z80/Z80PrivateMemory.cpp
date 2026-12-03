@@ -35,6 +35,7 @@ static cl::opt<bool> CachePrivateLeafLoops(
     cl::desc("Keep private byte state in unconditional leaf loops"));
 
 namespace {
+/// Cache private globals across loops and synchronize them at observing calls.
 class Z80PrivateMemory : public ModulePass {
 public:
   static char ID;
@@ -120,9 +121,9 @@ static bool narrowPrivateWordStores(Module &M) {
   return Changed;
 }
 
-/// Keep nonescaping byte globals in SSA within loops. Known direct calls
-/// synchronize only the globals they read or write; unknown calls synchronize
-/// every cached value. Volatile and atomic objects retain their accesses.
+/// Cache nonescaping byte globals across loop iterations. Synchronize cached
+/// values around calls that may read or write them. Unknown calls synchronize
+/// every cached value. Preserve volatile and atomic accesses.
 bool Z80PrivateMemory::runOnModule(Module &M) {
   if (!CachePrivateMemory)
     return false;
@@ -213,9 +214,9 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
         DT = std::make_unique<DominatorTree>(F);
         LI = std::make_unique<LoopInfo>(*DT);
       }
-      /* A nonescaping byte cannot change within a read-only leaf. Late
-         specialization can expose repeated reads after the ordinary scalar
-         optimizations have run; share their value at their common dominator. */
+      // A nonescaping byte cannot change within a read-only leaf. Late
+      // specialization can expose repeated reads after scalar optimization, so
+      // share their value at their common dominator.
       if (Effects.lookup(&F) == Read &&
           llvm::all_of(Calls[&F], [](CallInst *C) {
             return C->doesNotAccessMemory() &&
@@ -240,10 +241,10 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
       }
       BasicBlock *Header = It->second.front()->getParent();
       Loop *HeaderLoop = LI->getLoopFor(Header);
-      /* A leaf cursor loop amortizes its entry load and exit store even
-         when its body contains only one load/store pair. Requiring the
-         header on every returning path avoids charging empty-loop exits
-         for this unconditional cache. */
+      // A leaf cursor loop amortizes its entry load and exit store even
+      // when its body contains only one load/store pair. Requiring the
+      // header on every returning path avoids charging empty-loop exits
+      // for this unconditional cache.
       bool LeafLoop = CachePrivateLeafLoops && Calls[&F].empty() && HeaderLoop &&
                       HeaderLoop->getHeader() == Header &&
                       llvm::all_of(It->second, [&](Instruction *I) {
@@ -274,15 +275,14 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
           unsigned E = CallEffects(C);
           SyncCount += !!E + !!(E & Write);
         }
-      /* An observed global has to be published at every observing call.
-         Retaining infrequently changed configuration would add stores at
-         those calls instead of removing accesses from the loop. */
+      // An observed global has to be published at every observing call.
+      // Retaining infrequently changed configuration would add stores at
+      // those calls instead of removing accesses from the loop.
       if (!LeafLoop && AccessCount <= SyncCount * 2 + 2) {
-        /* A dispatcher can perform many synchronizing calls in one arm and
-           keep state locally in the others. Count their execution frequency
-           before rejecting the cache: adding a helper to one arm must not
-           force every iteration through memory. Build this analysis only
-           for candidates the inexpensive count would otherwise reject. */
+        // A dispatcher may synchronize state in one arm and retain it locally
+        // in the others. Weight synchronizing calls by execution frequency so
+        // cold handlers do not prevent caching in hot paths. Build this
+        // analysis only when the inexpensive count rejects the candidate.
         auto &BFI = Frequencies[&F];
         if (!BFI) {
           auto &BPI = Probabilities[&F];
@@ -310,10 +310,10 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
         if (AccessCost <= SyncCost)
           continue;
       }
-      /* Begin caching where all direct accesses are reachable. Keeping the
-         cache inside this dominated region leaves early exits and unrelated
-         calls outside it untouched. Start outside loops so a backedge keeps
-         the current SSA value instead of reloading unpublished memory. */
+      // Begin caching where all direct accesses are reachable. Keeping the
+      // cache inside this dominated region leaves early exits and unrelated
+      // calls outside it untouched. Start outside loops so a backedge keeps
+      // the current SSA value instead of reloading unpublished memory.
       BasicBlock *Root = It->second.front()->getParent();
       for (Instruction *I : It->second) {
         Root = DT->findNearestCommonDominator(Root, I->getParent());
@@ -332,11 +332,11 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
       bool Written = Effects.lookup(&F) & Write;
       SmallPtrSet<Instruction *, 16> Publish;
       if (Written) {
-        /* A synchronizing call leaves the cache equal to memory. Another
-           observer in the same block needs a store only after a local
-           write. Keeping this distinction also makes unused reloads dead
-           when several observers execute consecutively. Block entries are
-           conservative because a predecessor may have changed the cache. */
+        // A synchronizing call leaves the cache equal to memory. Another
+        // observer in the same block needs a store only after a local
+        // write. Keeping this distinction also makes unused reloads dead
+        // when several observers execute consecutively. Block entries are
+        // conservative because a predecessor may have changed the cache.
         SmallPtrSet<Instruction *, 16> Writes;
         for (Instruction *I : It->second)
           if (isa<StoreInst>(I))

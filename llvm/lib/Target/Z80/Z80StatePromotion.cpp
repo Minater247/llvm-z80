@@ -1,5 +1,4 @@
-//===- Z80StatePromotion.cpp - Promote private state
-//-----------------------===//
+//===- Z80StatePromotion.cpp - Promote private state -----------------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -38,8 +37,8 @@ static cl::opt<bool> CacheBankAddresses(
     "z80-cache-bank-addresses", cl::Hidden, cl::init(true),
     cl::desc("Carry repeated constant byte addresses with private state"));
 
-/* Keep a spare pair for unrelated values. A second invariant address needs
-   regional placement to repay the spills it introduces in larger callers. */
+// Keep a spare pair for unrelated values. A second invariant address needs
+// regional placement to repay the spills it introduces in larger callers.
 static cl::opt<unsigned> BankAddressCount(
     "z80-bank-address-count", cl::Hidden, cl::init(1),
     cl::desc("Maximum invariant addresses carried with private state"));
@@ -51,7 +50,8 @@ static cl::opt<bool> RegionalBankAddresses(
 namespace {
 using Functions = SmallSetVector<Function *, 16>;
 
-/// Return the numeric address of a direct byte access in the default space.
+/// Return the constant 16-bit address of a byte load or store in the default
+/// address space, or nullptr when the access has another form.
 static ConstantInt *absoluteByteAddress(Instruction &I) {
   Value *P = nullptr;
   if (auto *L = dyn_cast<LoadInst>(&I)) {
@@ -159,10 +159,10 @@ static bool specializeAddressRegions(Module &M) {
         Address = A;
         Best = Uses;
       }
-    /* Each indirect byte access saves six T states. Establishing DE' takes
-       18, and preserving it across this region takes another 37. Charge
-       those once per caller invocation before specializing its leaf calls.
-       Calls in mutually exclusive handlers cannot repay a shared setup. */
+    // Each indirect byte access saves six T states. Establishing DE' takes
+    // 18, and preserving it across this region takes another 37. Charge
+    // those once per caller invocation before specializing its leaf calls.
+    // Calls in mutually exclusive handlers cannot repay a shared setup.
     if (!Address || Count * Best * 6 <= 55)
       continue;
     SmallVector<ReturnInst *, 4> Returns;
@@ -239,11 +239,10 @@ static bool specializeAddressRegions(Module &M) {
         C->eraseFromParent();
       }
   }
-  /* Repeated calls to one small leaf can share its address and cursor ranges
-     throughout a region. Bound duplication to eight calls into the already
-     limited 32-instruction leaf, and retain explicit inlining restrictions.
-     The surrounding region still preserves its borrowed bank at the boundary.
-   */
+  // Repeated calls to one small leaf can share its address and cursor ranges
+  // throughout a region. Bound duplication to eight calls into the already
+  // limited 32-instruction leaf, and retain explicit inlining restrictions.
+  // The surrounding region still preserves its borrowed bank at the boundary.
   for (auto [Leaf, Version] : Versions) {
     SmallVector<CallInst *, 8> Calls;
     Function *Caller = nullptr;
@@ -273,17 +272,17 @@ static bool specializeAddressRegions(Module &M) {
 }
 
 /// Pass repeated constant addresses to local leaves in alternate registers.
-/// Direct callers establish each address explicitly; ordinary call liveness
-/// determines whether it can remain resident across intervening operations.
+/// Callers supply the addresses explicitly, allowing register allocation to
+/// retain them across calls when profitable.
 static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
   auto Eligible = [&](const Function &F) {
     const auto &ST = *TM.getSubtargetImpl(F);
     return ST.useAlternateRegs() && ST.is16Bit() && !ST.hasEZ80Ops() &&
            !F.hasOptNone() && !F.hasFnAttribute(Attribute::Naked);
   };
-  /* Expose a small forwarding wrapper's own address uses alongside its
-     leaf's accesses. The next specialization round can then carry both
-     through the wrapper instead of rematerializing them on every call. */
+  // Expose a small forwarding wrapper's own address uses alongside its
+  // leaf's accesses. The next specialization round can then carry both
+  // through the wrapper instead of rematerializing them on every call.
   SmallVector<CallInst *, 8> Wrappers;
   for (Function &F : M) {
     if (!F.hasLocalLinkage() || F.getCallingConv() != CallingConv::Fast ||
@@ -369,10 +368,10 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
         break;
       if (Count >= 2)
         continue;
-      /* A caller already passing this address to another leaf can share its
-         setup. Keep the same bank-argument slot so the helpers agree on the
-         resident pair. Require this opportunity at every call site; isolated
-         single accesses retain their absolute form. */
+      // A caller already passing this address to another leaf can share its
+      // setup. Use the same bank-argument slot so the helpers agree on the
+      // resident pair. Require a shared setup at every call site to justify
+      // replacing isolated absolute accesses.
       if (llvm::all_of(F->users(), [&](User *U) {
             auto *Caller = cast<CallInst>(U)->getFunction();
             auto Found = AvailableAddresses[Addresses.size()].find(Caller);
@@ -411,9 +410,9 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
         Text += ',';
       Text += std::to_string(Addresses[I]->getZExtValue());
     }
-    /* This private contract supplies HL'/DE' and restores them on every
-       return. All callers pass the recorded constants explicitly. Keeping
-       the constants known also permits rematerialization under pressure. */
+    // This private contract supplies HL'/DE' and restores them on every
+    // return. All callers pass the recorded constants explicitly. Keeping
+    // the constants known also permits rematerialization under pressure.
     N->addFnAttr("z80-address-arguments", Text);
     for (Instruction &I : instructions(N))
       if (auto *A = absoluteByteAddress(I)) {
@@ -444,6 +443,8 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
   return Changed;
 }
 
+/// Specialize internal call chains to carry private state and constant
+/// addresses in alternate registers.
 class Z80StatePromotion : public ModulePass {
   const Z80TargetMachine &TM;
 
@@ -477,8 +478,8 @@ public:
 char Z80StatePromotion::ID;
 
 /// Promote private state and repeated leaf addresses across local calls.
-/// Memory barriers synchronize mutable state; address arguments remain
-/// immutable and follow ordinary call liveness.
+/// Synchronize mutable state at memory barriers. Constant address arguments
+/// follow ordinary call liveness.
 bool Z80StatePromotion::runOnModule(Module &M) {
   bool Changed = promoteState(M);
   if (PassConstantAddresses) {
@@ -548,9 +549,9 @@ bool Z80StatePromotion::promoteState(Module &M) {
         break;
       }
       Touched.insert(I->getFunction());
-      /* Keep byte arithmetic out of the state convention until its access
-         costs can be modeled across the whole call chain. Otherwise one
-         unsupported update can spill the carried word in every caller. */
+      // The state convention supports updates that can execute in the
+      // alternate bank. An unsupported byte update would require primary-bank
+      // transfers throughout the call chain.
       if (S && eligible(*I->getFunction()) &&
           I->getFunction()->hasLocalLinkage() &&
           !I->getFunction()->hasFnAttribute("interrupt") &&
@@ -582,11 +583,11 @@ bool Z80StatePromotion::promoteState(Module &M) {
   for (Function *F : SelectedTouched) {
     bool Safe = eligible(*F) && !Unsupported.contains(F) &&
                 F->getReturnType()->isVoidTy();
-    /* Root callers keep their ordinary interface and synchronize memory
-       around opaque calls, including inline assembly barriers. Specialized
-       internal callees retain the stricter bank-state interface. Interrupt
-       entries are roots even with local linkage: their register saves protect
-       foreground state, and their hardware entry signature stays unchanged. */
+    // Root callers keep their ordinary interface and synchronize memory around
+    // opaque calls, including inline assembly barriers. Specialized internal
+    // callees use the bank-state interface. Interrupt entries remain roots
+    // even with local linkage because their hardware entry signature is fixed
+    // and their register saves protect foreground state.
     if (canSpecialize(*F))
       for (Instruction &I : instructions(F))
         if (auto *CB = dyn_cast<CallBase>(&I))
@@ -756,9 +757,9 @@ bool Z80StatePromotion::promoteState(Module &M) {
             Candidates.contains(F)
                 ? static_cast<Value *>(N->getArg(F->arg_size() + 1 + I))
                 : Addresses[I]);
-      /* Leaf bodies can consume the resident addresses directly. In callers,
-         keep literal addresses available to instruction selection; replacing
-         them would tie arbitrary local address uses to the forwarded values. */
+      // Leaf bodies can consume resident addresses directly. In callers,
+      // literal addresses remain available to instruction selection so
+      // unrelated local accesses can use absolute addressing.
       bool Leaf = llvm::none_of(instructions(N), [](const Instruction &I) {
         return isa<CallBase>(I);
       });
@@ -833,10 +834,10 @@ bool Z80StatePromotion::promoteState(Module &M) {
     DominatorTree DT(*F);
     PromoteMemToReg({Slots.lookup(F)}, DT);
   }
-  /* Specialization can leave the memory-based leaf with a single caller.
-     Fold that remaining call into its caller after the banked calls have
-     moved to their new version. This also exposes accesses between inline
-     assembly memory barriers without carrying cached state across them. */
+  // Specialization can leave the memory-based leaf with a single caller.
+  // Fold that remaining call into its caller after the banked calls have
+  // moved to their new version. This also exposes accesses between inline
+  // assembly memory barriers without carrying cached state across them.
   for (Function *F : Versions) {
     if (!F->hasOneUse() || F->hasFnAttribute(Attribute::NoInline))
       continue;

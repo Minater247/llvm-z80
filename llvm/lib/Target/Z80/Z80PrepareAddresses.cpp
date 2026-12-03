@@ -27,6 +27,7 @@ static cl::opt<bool>
                            cl::desc("Share repeated adjacent byte addresses"));
 
 namespace {
+/// Share bases between adjacent byte addresses before instruction selection.
 class Z80PrepareAddresses : public FunctionPass {
   const Z80TargetMachine &TM;
 
@@ -95,9 +96,9 @@ bool Z80PrepareAddresses::runOnFunction(Function &F) {
           Replaced.contains(A.Pointer) || Replaced.contains(B.Pointer) ||
           !DT.dominates(B.Pointer, A.Pointer))
         continue;
-      /* CodeGenPrepare can sink separate casts of the same integer into
-         several blocks. Keep a dominating displacement shared so selection
-         sees the complete address lifetime, including single-use casts. */
+      // CodeGenPrepare can sink separate casts of the same integer into
+      // several blocks. Keep a dominating displacement shared so selection
+      // sees the complete address lifetime, including single-use casts.
       auto &Earlier = Shared[A.Pointer->getOperand(0)];
       Instruction *P = nullptr;
       for (auto *Candidate : Earlier)
