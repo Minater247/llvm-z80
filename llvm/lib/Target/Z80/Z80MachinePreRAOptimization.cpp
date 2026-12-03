@@ -981,10 +981,8 @@ static void identifySingleBankRegion(MachineFunction &MF) {
   MF.getInfo<Z80MachineFunctionInfo>()->setHasSingleBankRegion();
 }
 
-/// Replace a low-byte copy with a word copy when both high bytes agree.
-/// Prove equality along every incoming path, allowing low-byte updates and
-/// copies between the pair. A differing high-byte definition or an exhausted
-/// search budget preserves the original partial assignment.
+/// Widen low-byte copies whose high bytes agree on every incoming path.
+/// Return whether any copies changed.
 static bool completeLowByteCopies(MachineFunction &MF) {
   if (!CompleteLowCopies)
     return false;
@@ -1044,9 +1042,7 @@ static bool completeLowByteCopies(MachineFunction &MF) {
         if (BB.pred_empty())
           return false;
         for (auto *Pred : BB.predecessors()) {
-          /* Revisiting an edge closes a cycle whose scanned instructions
-             preserve equality. Every entry into that cycle must still pass
-             the same proof; a copy on an entry path establishes equality. */
+          /* Cycles preserve equality; each entry must establish it. */
           if (!Seen.insert(Pred).second)
             continue;
           if (Seen.size() > 32 || !Self(Self, *Pred, Pred->instr_end()))
@@ -1057,7 +1053,7 @@ static bool completeLowByteCopies(MachineFunction &MF) {
       if (!Equal(Equal, MBB, MI.getIterator()))
         continue;
       MI.getOperand(0).setSubReg(0);
-      /* The original dead flag describes only the low byte. */
+      /* A dead low byte does not imply a dead high byte. */
       MI.getOperand(0).setIsDead(false);
       MI.getOperand(1).setSubReg(0);
       MRI.clearKillFlags(Src);
@@ -1066,9 +1062,8 @@ static bool completeLowByteCopies(MachineFunction &MF) {
   return Changed;
 }
 
-/// Reuse an advancing pair for old-address reads when entry copies equate them.
-/// Every predecessor must establish the same two word values. Delay the first
-/// update past nearby old-address reads, preserving live flags and call order.
+/// Reuse cursor pairs equated on every incoming edge, delaying updates past
+/// reads of the entry value. Return whether any uses changed.
 static bool reuseIncomingCursorCopies(MachineFunction &MF) {
   if (!ReuseIncomingCopies)
     return false;
@@ -1158,9 +1153,6 @@ static bool reuseIncomingCursorCopies(MachineFunction &MF) {
         if (!Common)
           continue;
         MRI.setRegClass(R, Common);
-        /* Both registers still contain the entry value before the delayed
-           step. Replacing these reads releases the duplicate whole-pair
-           lifetime; later observations of S retain their original value. */
         for (auto It = MBB.instr_begin(); It != End; ++It)
           for (auto &MO : It->operands())
             if (MO.isReg() && MO.isUse() && MO.getReg() == S) {
@@ -1179,12 +1171,8 @@ static bool reuseIncomingCursorCopies(MachineFunction &MF) {
   return Changed;
 }
 
-/// Shorten a copied cursor's lifetime by advancing it after nearby uses of
-/// the original address. Preserve the value across source definitions and
-/// calls, and keep its first consumer after the update. Return whether any
-/// word or low-byte increments or decrements were moved. Low-byte updates
-/// move only when their flag results are dead and crossed instructions leave
-/// no live flag dependency.
+/// Delay copied cursor updates past nearby reads of the source, preserving
+/// register and flag dependencies. Return whether any updates moved.
 static bool delayCopiedPairSteps(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   if (!ST.is16Bit() || ST.hasEZ80Ops())
@@ -1239,9 +1227,6 @@ static bool delayCopiedPairSteps(MachineFunction &MF) {
         }
       }
       if (!Found) {
-        /* A common step may precede a fork whose arms first consume the old
-           address. Placing the flag-preserving step after those reads lets
-           both paths reuse one pair instead of carrying old and new cursors. */
         if (SetsFlags || End == MBB.end() || !End->isTerminator() ||
             MBB.succ_size() != 2 || MBB.hasEHPadSuccessor() ||
             llvm::any_of(make_range(End, MBB.instr_end()), [&](const auto &Term) {

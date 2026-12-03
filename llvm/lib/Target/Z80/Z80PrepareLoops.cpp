@@ -235,8 +235,7 @@ static bool reuseExitComparisons(Function &F) {
         }
         if (!Valid || !Test)
           continue;
-        /* The new observation requires wrapping values even when a selected
-           edge previously left an overflow-poisoned addition unobserved. */
+        /* The comparison may observe overflow that other uses leave unobserved. */
         for (auto *Add : Adds)
           Add->dropPoisonGeneratingFlags();
         IRBuilder<> B(Cmp);
@@ -471,9 +470,6 @@ static bool rebaseForwardCursors(LoopInfo &LI, DominatorTree &DT) {
       }
       Phi.setIncomingValueForBlock(Latch, Addresses.back());
       Step->eraseFromParent();
-      /* Exit tails may observe a partly consumed group. Use the latest
-         dominating cursor for those addresses too, so an early-exit use
-         does not retain the original pair through every loop iteration. */
       auto AddressAt = [&](Instruction *At, int64_t Offset) -> Value * {
         int64_t Index = Offset - FirstOffset;
         unsigned Base = std::min<int64_t>(std::max<int64_t>(Index, 0), Stride);

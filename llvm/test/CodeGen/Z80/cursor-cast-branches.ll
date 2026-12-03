@@ -86,7 +86,6 @@ exit:
   ret i16 %first
 }
 
-; Reuse the adjacent cursor when it replaces the base across an opaque call.
 define i16 @call_boundary(i16 %base, i8 %choice) nounwind {
 ; CHECK-LABEL: name: call_boundary
 ; CHECK: bb.{{[0-9]+}}.tail:

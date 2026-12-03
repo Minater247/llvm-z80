@@ -1877,11 +1877,8 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
   return MCRegister();
 }
 
-/// Free a primary pair for a profitable cursor loop. Return true after
-/// splitting the cursor; failed repairs restore the original placements.
-/// Registers outside the bounded repair group retain their assignments.
-/// A single byte blocker may spill when its estimated cost is less than half
-/// the saving from moving the cursor, including loop-entry and exit copies.
+/// Free a primary pair for a profitable cursor loop, returning true after
+/// splitting the cursor. Failed repairs restore the original placements.
 bool Z80RegisterAllocator::relocateLoopBlockers(
     const LiveInterval &LI, MCRegister Original,
     SmallVectorImpl<Register> &NewRegs) {
@@ -1968,11 +1965,6 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
       }
       if (!Legal || Blockers.empty() || Blockers.size() > 8)
         continue;
-      /* Keep the direct conflicts separate from the relocation chains below.
-         A cheap counter can occupy the last primary pair even when every
-         instruction in a mixing loop benefits from that pair. Reserve the
-         cursor's loop interval before spilling the counter so its reloads
-         cannot reclaim the pair. Failed splits preserve all assignments. */
       SmallVector<Register, 8> DirectBlockers = Blockers;
       auto SpillCheapBlocker = [&] {
         if (DirectBlockers.size() != 1)
@@ -2003,6 +1995,7 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
           Matrix->assign(Other, OldReg);
           return false;
         }
+        /* Splitting reserves the cursor's pair before spill reloads can use it. */
         LiveRangeEdit Edit(&Other, NewRegs, *MF, *LIS, VRM, this, &DeadRemats);
         spiller().spill(Edit);
         ++NumSpills;
@@ -2149,11 +2142,7 @@ void Z80RegisterAllocator::refineIndexLoops() {
     Matrix->unassign(LI);
     Matrix->invalidateVirtRegs();
     SmallVector<Register, 8> NewRegs;
-    /* Repairs can move an already allocated cursor into an index register
-       or the alternate bank.
-       Earlier splitting can also leave a constrained complement containing
-       another loop. Inspect these final placements once; their new ranges
-       enter the terminal split stage, bounding subsequent allocation work. */
+    /* Terminal split stages bound reallocation of these repaired ranges. */
     if (split(LI, NewRegs, false, Original, true) ||
         ((isIndex(Original) || Z80::ALT16RegClass.contains(Original)) &&
          RepairAttempts++ < 4 &&
@@ -2191,9 +2180,6 @@ void Z80RegisterAllocator::coalesceCopies() {
         !VRM->hasPhys(S))
       continue;
     auto &DL = LIS->getInterval(D), &SL = LIS->getInterval(S);
-    /* Whole-register value equality also proves lane equality. Recompute
-       subranges after joining, preserving any partial definitions outside
-       the overlapping copies. */
     const auto *RC =
         TRI->getCommonSubClass(MRI->getRegClass(D), MRI->getRegClass(S));
     if (!RC)
@@ -2285,8 +2271,6 @@ void Z80RegisterAllocator::coalesceCopies() {
     }
     MRI->setRegClass(D, RC);
     MRI->replaceRegWith(S, D);
-    /* Later edges can name the removed sibling. Follow their surviving
-       interval so one successful join does not hide the rest of a chain. */
     JoinedInto[S] = D;
     SmallVector<MachineInstr *, 8> Dead;
     SmallPtrSet<MachineInstr *, 8> SeenDead;
@@ -2516,7 +2500,7 @@ void Z80RegisterAllocator::refine() {
       search(std::move(Region), 16384);
 }
 
-/// Reassign costly pairs with the ranges needed to relocate their blockers.
+/// Reassign costly registers with the ranges needed to relocate their blockers.
 /// Each search retains all outside assignments and accepts only a lower-cost
 /// feasible arrangement. Bounded neighborhoods also cover large interference
 /// components that cannot be searched as a whole.

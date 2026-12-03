@@ -1,8 +1,6 @@
 ; RUN: llc -stop-after=instruction-select -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: %python %S/Inputs/cross-call-cursors.py llc %s %t.dir
 ;
-; Carrying an adjacent address across a call can replace the original base.
-; Keeping both values live would instead increase pressure across the call.
 target triple = "z80"
 declare void @clobber()
 declare fastcc void @indexed(ptr)
@@ -41,7 +39,6 @@ next:
   ret i16 %second
 }
 
-; Replacing the base also keeps pressure constant with an index argument.
 define i16 @indexed_crossing(i16 %base) optsize minsize {
 ; CHECK-LABEL: name: indexed_crossing
 ; CHECK: [[CURSOR:%[0-9]+]]:a16 = ADD16ao

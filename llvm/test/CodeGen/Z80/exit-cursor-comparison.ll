@@ -1,8 +1,6 @@
 ; RUN: llc -O2 -stop-before=irtranslator -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: %python %S/Inputs/exit-cursor-comparison.py llc %s %t.dir
 ;
-; The merged comparison tests the advanced low byte without retaining two
-; original cursors and a choice-dependent comparison constant.
 target triple = "z80"
 define i8 @test_exit(i8 %choice) minsize optsize {
 ; CHECK-LABEL: define i8 @test_exit(

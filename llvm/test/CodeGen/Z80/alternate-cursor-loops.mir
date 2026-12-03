@@ -2,10 +2,7 @@
 # RUN: FileCheck %s < %t.s
 # RUN: %python %S/Inputs/alternate-cursor-loops.py llc %s %t.dir
 #
-# A cursor survives a call in the alternate bank. Its mixing loop also uses
-# primary HL and keeps DE live, leaving the counter in the remaining pair.
-# Releasing the byte counter allows ordinary loads and stores throughout the
-# loop. The call inside the loop keeps the counter out of index registers.
+# HL and DE are live, and the call prevents placing the counter in IX/IY.
 # CHECK-LABEL: mixed_loop:
 # CHECK: [[LOOP:.LBB[0-9]+_[0-9]+]]:
 # CHECK: call loop_clobber

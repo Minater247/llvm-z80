@@ -1,8 +1,6 @@
 ; RUN: llc -stop-after=instruction-select -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: %python %S/Inputs/page-cursor-calls.py llc %s %t.dir
 ;
-; Variable pages remain live across calls. Keep each updated cursor in a pair;
-; constant pages retain independent lanes that can be rematerialized cheaply.
 target triple = "z80"
 declare void @clobber()
 

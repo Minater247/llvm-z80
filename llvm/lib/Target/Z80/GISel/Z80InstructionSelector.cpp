@@ -669,11 +669,8 @@ bool Z80InstructionSelector::selectPairLoad(MachineInstr &I,
   return false;
 }
 
-/// Find an earlier adjacent sum of the same address, including equal-width
-/// pointer casts. Whole-word sums can reuse a single predecessor's cursor;
-/// byte sums remain local. Set Inc to select the wrapping unit update, or
-/// return an empty register when no profitable candidate is found.
-/// Bound the search to 64 instructions and four blocks.
+/// Find a nearby sum of the same address, returning its register and the
+/// direction and count of unit updates. Return an empty register on failure.
 static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
                                bool Byte, MachineRegisterInfo &MRI, bool &Inc,
                                unsigned &Steps, unsigned MaxSteps = 1) {
@@ -791,9 +788,6 @@ static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
     bool AlreadyCrossesCall = AcrossCall && !IndexCallArgument &&
         UsedAfterCall.contains(Candidate.getOperand(0).getReg());
     bool ReplacesCrossingBase = false;
-    /* Replacing the base leaves just one word crossing the call. An index
-       argument can restrict its placement without adding a second live word;
-       retain the adjacent cursor instead of spilling and rebuilding the base. */
     if (ReuseCrossingBases && AcrossCall && LastCall &&
         LastCall->getParent() == I.getParent()) {
       SmallPtrSet<const MachineInstr *, 32> BeforeCall;
@@ -832,9 +826,6 @@ static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
   return Register();
 }
 
-/// Form a unit update from an earlier adjacent integer sum in the same block.
-/// Both sums use wrapping arithmetic, including addresses represented as
-/// integers. Pointer sums use the equivalent selection in selectFrameIndexOrGep.
 bool Z80InstructionSelector::selectConsecutiveAdd(
     MachineInstr &I, MachineRegisterInfo &MRI) const {
   if (STI.hasEZ80Ops() ||
@@ -1845,9 +1836,6 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
         if (IntMI->getOpcode() == TargetOpcode::G_CONSTANT)
           MOs.push_back(MachineOperand::CreateImm(
               IntMI->getOperand(1).getCImm()->getSExtValue() + Off));
-        /* Integer word addresses use the same displacement arithmetic as
-           pointer additions. Expose the base before selecting its add so
-           adjacent word and byte fields can share an index register. */
         else if (STI.is16Bit() && !STI.hasEZ80Ops() &&
                  Ty == LLT::scalar(16) &&
                  IntMI->getOpcode() == TargetOpcode::G_ADD)
@@ -3906,8 +3894,6 @@ bool Z80InstructionSelector::selectFunnelShift(MachineInstr &I,
   return true;
 }
 
-/// Add or subtract one page while preserving the word's low byte.
-/// High-byte arithmetic wraps naturally at the ends of the address space.
 bool Z80InstructionSelector::selectPageStep(
     MachineInstr &I, MachineRegisterInfo &MRI) const {
   Register Dst = I.getOperand(0).getReg();
@@ -3938,9 +3924,6 @@ bool Z80InstructionSelector::selectPageStep(
   return true;
 }
 
-/// Advance a word by one page when a zero-extended condition is true.
-/// Adding or subtracting 256 changes only the high byte, including wrapping
-/// from page 255 to zero. Retain the low byte in the tied pair.
 bool Z80InstructionSelector::selectConditionalPageStep(
     MachineInstr &I, MachineRegisterInfo &MRI) const {
   Register Dst = I.getOperand(0).getReg();
@@ -3978,9 +3961,6 @@ bool Z80InstructionSelector::selectConditionalPageStep(
   return false;
 }
 
-/// Select a conditional word increment or decrement from a zero-extended bit.
-/// The single-use extension becomes a branch condition; both outcomes retain
-/// wrapping word arithmetic and leave other uses of the condition available.
 bool Z80InstructionSelector::selectConditionalStep(
     MachineInstr &I, MachineRegisterInfo &MRI) const {
   Register Dst = I.getOperand(0).getReg();
