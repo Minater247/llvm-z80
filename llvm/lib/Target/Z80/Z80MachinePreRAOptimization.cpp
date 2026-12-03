@@ -114,10 +114,9 @@ static bool shareAbsoluteByteAddresses(MachineFunction &MF) {
 }
 
 /// Retain invariant index arguments through calls in a single-block loop.
-/// Accept a nearby whole-pair copy whose source is invariant in a loop with
-/// one entry edge. Both the argument setup and the call must preserve its
-/// value. Returns true when loop-local copies were introduced; exceptional
-/// exits keep their original lifetimes.
+/// Accept a whole-pair copy near a call when both argument setup and the call
+/// preserve its value. Require one loop entry. Return true when copies were
+/// introduced, leaving exceptional exits unchanged.
 static bool retainPreservedArguments(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   if (!ST.is16Bit() || ST.hasEZ80Ops())
@@ -172,10 +171,10 @@ static bool retainPreservedArguments(MachineFunction &MF) {
               for (auto &Use : llvm::make_early_inc_range(MRI.use_operands(R)))
                 if (Use.getParent()->getParent() == &MBB)
                   Use.setReg(Local);
-              /* A copy after the call ends the fixed argument overlap, so
-                 allocation can retain the value in its argument register.
-                 Keep that reaching value local to the loop: extending it to
-                 other blocks can worsen unrelated splits. */
+              // A copy after the call ends the fixed argument overlap,
+              // allowing allocation to retain the value in its argument
+              // register. Confine that reaching value to the loop to avoid
+              // extending unrelated lifetimes.
               BuildMI(*Entry, Entry->getFirstTerminator(), Call.getDebugLoc(),
                       TII.get(TargetOpcode::COPY), Local).addReg(R);
               BuildMI(MBB, std::next(Call.getIterator()), Call.getDebugLoc(),
@@ -201,9 +200,9 @@ static bool retainPreservedArguments(MachineFunction &MF) {
   return Changed;
 }
 
-/// Expose whole-pair bank choices after copy coalescing and before allocation.
-/// Whole-pair cursors and accumulator accesses can execute in either bank;
-/// other byte operands retain their primary-register constraints.
+/// Expose alternate-bank placements for whole-pair cursors and accumulator
+/// accesses after coalescing. Preserve primary-register constraints on other
+/// byte operands.
 static bool selectBankInstructions(MachineFunction &MF) {
   bool changed = false;
   auto &MRI = MF.getRegInfo();
@@ -230,9 +229,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
           if (Src == (I ? Z80::DE_ALT : Z80::HL_ALT)) {
             MI.setDesc(TII->get(Z80::BANK_KNOWN16));
             MI.addOperand(MF, MachineOperand::CreateImm(Value));
-            /* Return the incoming addresses explicitly. This gives allocation
-               live ranges for preserving them rather than merely promising
-               preservation in a register mask. */
+            // Return the incoming addresses explicitly. This gives allocation
+            // live ranges for preserving them rather than merely promising
+            // preservation in a register mask.
             if (MF.getFunction().hasFnAttribute("z80-address-arguments")) {
               Register Address = MI.getOperand(0).getReg();
               for (auto &Block : MF)
@@ -250,8 +249,8 @@ static bool selectBankInstructions(MachineFunction &MF) {
         }
     }
   }
-  /* Carry the state channel through helpers that leave it unchanged. These
-     physical uses also keep late bank-region scratch out of the channel. */
+  // Carry the state channel through helpers that leave it unchanged. These
+  // physical uses also keep late bank-region scratch out of the channel.
   if (MF.getFunction().hasFnAttribute("z80-preserve-state-bank")) {
     for (MCRegister R : {Z80::HL_ALT, Z80::BC_ALT, Z80::DE_ALT}) {
       if (R != Z80::HL_ALT &&
@@ -319,10 +318,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
       Live.stepBackward(MI);
     }
   }
-  /* Repeated scalar loads can consume the free accumulator and then copy
-     their result, allowing BC/DE addresses instead of requiring HL or an
-     index pair. Word assembly retains its direct byte loads: routing each
-     constituent byte through A adds transfers without freeing the cursor. */
+  // Scalar loads can use a free accumulator and copy the result, allowing
+  // BC/DE addresses. Word assembly keeps direct byte loads because routing
+  // each constituent byte through A adds transfers without freeing the cursor.
   DenseMap<Register, unsigned> LoadCounts;
   SmallDenseSet<Register, 16> Advanced;
   SmallVector<MachineInstr *, 32> Loads;
@@ -358,9 +356,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
       }
     }
   }
-  /* A copied cursor and a fused postincrement still belong to the same
-     access stream. Count nearby whole-pair copies before choosing load forms;
-     otherwise fusion can strand the remaining accesses in HL/index classes. */
+  // A copied cursor and a fused postincrement belong to the same access
+  // stream. Include nearby whole-pair copies when choosing load forms so
+  // fusion preserves the stream's register choices.
   DenseMap<Register, unsigned> StreamLoads;
   for (auto [Pointer, Count] : LoadCounts) {
     SmallDenseSet<Register, 8> Neighbors;
@@ -382,9 +380,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
     if (Steps)
       StreamLoads[Pointer] = Count;
   }
-  /* Existing accumulator accesses contribute within a contiguous stream.
-     Conditional future reads do not justify rerouting an earlier load; a
-     two-block loop can carry its stream across the backedge. */
+  // Include existing accumulator accesses in a contiguous stream, including
+  // across a two-block loop's backedge. Conditional future reads cannot
+  // justify the cost of rerouting an earlier load.
   SmallPtrSet<MachineInstr *, 32> ScalarLoads(Loads.begin(), Loads.end());
   SmallPtrSet<MachineInstr *, 32> MixedLoads;
   SmallPtrSet<MachineBasicBlock *, 16> StreamBlocks;
@@ -578,9 +576,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
                           Opc == Z80::ADD16rr || Opc == Z80::INC16r ||
                           Opc == Z80::DEC16r || Opc == Z80::LD8ap ||
                           Opc == Z80::LD8pa || Opc == Z80::LD8A_POST16;
-      /* Fixed bank arguments already pay for residency. Address-specialized
-         leaves also expose local memory cursors so the allocator can price
-         their placement together with the resident address accesses. */
+      // Fixed bank arguments already pay for residency. Address-specialized
+      // leaves also expose local memory cursors so the allocator can price
+      // their placement together with the resident address accesses.
       bool BankMemory =
           (BankArguments.contains(R) ||
            MF.getFunction().hasFnAttribute("z80-address-arguments")) &&
@@ -598,10 +596,10 @@ static bool selectBankInstructions(MachineFunction &MF) {
         break;
       }
     }
-    /* A final byte observation ends the pair's lifetime. Exporting that byte
-       through A can share the last memory region's bank activation; no later
-       address use needs a transfer back. Interleaved byte/address lifetimes
-       retain their primary constraints until their joint costs are modeled. */
+    // A final byte observation can share the last memory region's bank
+    // activation because no later address use requires a transfer back.
+    // Interleaved byte and address uses require primary-register constraints
+    // because their costs are not modeled together.
     bool TerminalByte = false;
     if (MemoryAddress && ByteDefs.empty() && ByteUses.size() == 1) {
       auto *Read = ByteUses.front()->getParent();
@@ -615,9 +613,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
             return Before.contains(MO.getParent());
           });
     }
-    /* Widen mixed accumulator/ordinary stores together. A cursor serving
-       only ordinary stores has no existing accumulator traffic to amortize
-       its scratch transfers; retain its direct-address placement choices. */
+    // Widen mixed accumulator and ordinary stores together so existing
+    // accumulator traffic can amortize scratch transfers. Cursors serving only
+    // ordinary stores keep their direct-address placement choices.
     if ((GenericStore && !AccumulatorStore) ||
         (NeedsTerminalByte && !TerminalByte) || !Eligible ||
         (!HasBankOperation && !(WholeCopy && !ByteDefs.empty())) ||
@@ -629,9 +627,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
           ByteDefs[0]->getParent()->getParent() !=
               ByteDefs[1]->getParent()->getParent())
         continue;
-      /* Local constructions have little opportunity to recover the extra
-         transfer. Expose the choice for lifetimes extending beyond this
-         block, where calls and loops can otherwise force repeated spills. */
+      // Local constructions have little opportunity to recover the extra
+      // transfer. Expose the choice for lifetimes extending beyond this
+      // block, where calls and loops can otherwise force repeated spills.
       auto *DefBlock = ByteDefs[0]->getParent()->getParent();
       if (llvm::none_of(MRI.use_nodbg_operands(R), [&](const MachineOperand &MO) {
             return !MO.getSubReg() &&
@@ -650,10 +648,10 @@ static bool selectBankInstructions(MachineFunction &MF) {
                    !Dominators->dominates(Last, MO.getParent());
           }))
         continue;
-      /* Byte assembly requires the primary bank, but that constraint ends
-         once both lanes are defined. Separate the construction from the
-         whole-pair lifetime so a long-lived address can reside in either
-         bank. The allocator can coalesce the copy when it stays primary. */
+      // Byte assembly requires the primary bank, but that constraint ends
+      // once both lanes are defined. Separate the construction from the
+      // whole-pair lifetime so a long-lived address can reside in either
+      // bank. The allocator can coalesce the copy when it stays primary.
       Register Built = MRI.createVirtualRegister(MRI.getRegClass(R));
       for (auto *MO : ByteDefs)
         MO->setReg(Built);
@@ -729,10 +727,10 @@ static bool selectBankInstructions(MachineFunction &MF) {
   for (Register R : PrimaryInputs)
     Bankable.erase(R);
 
-  /* Adjacent observations of both lanes share one primary pair. Otherwise
-     an alternate assignment would preserve A and exchange banks separately
-     for each byte. Keep isolated byte observations direct so they do not
-     extend a primary pair's lifetime. */
+  // Adjacent observations of both lanes share one primary pair. Otherwise
+  // an alternate assignment would preserve A and exchange banks separately
+  // for each byte. Keep isolated byte observations direct so they do not
+  // extend a primary pair's lifetime.
   for (auto &MBB : MF)
     for (auto I = MBB.begin(), E = MBB.end(); I != E; ++I) {
       if (!I->isCopy() || !I->getOperand(1).getSubReg())
@@ -802,8 +800,8 @@ static bool selectBankInstructions(MachineFunction &MF) {
         continue;
       case Z80::LD8pg:
         if (Bankable.contains(MI.getOperand(0).getReg())) {
-          /* The accumulator scratch is dead here. Keep the byte store
-             generic until placement chooses whether that scratch is needed. */
+          // The accumulator scratch is dead here. Keep the byte store
+          // generic until placement chooses whether that scratch is needed.
           NewOpc = Z80::BANK_LD8pg;
         }
         break;
@@ -1042,7 +1040,8 @@ static bool completeLowByteCopies(MachineFunction &MF) {
         if (BB.pred_empty())
           return false;
         for (auto *Pred : BB.predecessors()) {
-          /* Cycles preserve equality; each entry must establish it. */
+          // Each entry must establish equality, which the cycle then
+          // preserves.
           if (!Seen.insert(Pred).second)
             continue;
           if (Seen.size() > 32 || !Self(Self, *Pred, Pred->instr_end()))
@@ -1053,7 +1052,7 @@ static bool completeLowByteCopies(MachineFunction &MF) {
       if (!Equal(Equal, MBB, MI.getIterator()))
         continue;
       MI.getOperand(0).setSubReg(0);
-      /* A dead low byte does not imply a dead high byte. */
+      // A dead low byte does not imply a dead high byte.
       MI.getOperand(0).setIsDead(false);
       MI.getOperand(1).setSubReg(0);
       MRI.clearKillFlags(Src);
@@ -1286,10 +1285,10 @@ static bool delayCopiedPairSteps(MachineFunction &MF) {
   return Changed;
 }
 
-/// Confine a few indexed memory operands to local copies when a cursor has
-/// broader uses in other blocks. Widen the original range only when every
-/// remaining operand permits a primary pair. Return whether any indexed
-/// constraints were separated; tied accesses retain their original ranges.
+/// Separate sparse indexed accesses from cursors with broader uses in other
+/// blocks. Widen the remaining range when every operand permits a primary
+/// pair. Return true if constraints were separated. Tied accesses keep their
+/// original ranges.
 static bool isolateIndexedOperands(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   if (!ST.is16Bit() || ST.hasEZ80Ops())
@@ -1333,9 +1332,9 @@ static bool isolateIndexedOperands(MachineFunction &MF) {
                           Z80::I16RegClass.contains(MI.getOperand(0).getReg());
       Blocks.insert(MI.getParent());
     }
-    /* Primary memory accesses can repay the local index transfers. Copies
-       into fixed index arguments consume that saving: treating them as
-       ordinary wide uses can add a transfer on every call in a hot loop. */
+    // Primary memory accesses can repay local index transfers. Fixed index
+    // arguments also require transfers, so include their cost when estimating
+    // the saving for a hot loop.
     if (!Legal || Indexed.empty() || Indexed.size() > 4 || Other < 4 ||
         Blocks.size() < 2 ||
         PrimaryAccesses <= Indexed.size() + FixedIndexCopies)
@@ -1418,9 +1417,9 @@ static bool coalesceCursorUpdates(MachineFunction &MF) {
           if (Next->isCopy() && Next->getOperand(0).getReg() == Pair &&
               Next->getOperand(0).getSubReg() == Sub)
             break;
-          /* Delay a dead-flag update until its copy. An intervening load
-             must still observe the old address, while unrelated dead flag
-             definitions may remain in place. */
+          // Delay a dead-flag update until its copy. An intervening load
+          // must still observe the old address, while unrelated dead flag
+          // definitions may remain in place.
           const auto *TRI = MF.getSubtarget().getRegisterInfo();
           if (!MI.registerDefIsDead(Z80::F, TRI) || Next->isCall() ||
               Next->isInlineAsm() || Next->isTerminator() || Next->isBundled() ||
@@ -1457,10 +1456,9 @@ static bool coalesceCursorUpdates(MachineFunction &MF) {
         for (const auto &MI : MBB)
           Positions[&MI] = Position++;
       }
-      /* The pair equals the byte at entry and after each matched update.
-         Publish it before the next observer when the byte has later uses;
-         this releases its duplicate lifetime within the group without
-         constraining how either lane survives a call. */
+      // The pair equals the byte at entry and after each matched update.
+      // Publish it before the next observer when later uses need the byte,
+      // allowing independent register choices across calls.
       for (auto [MI, Copy] : llvm::zip(Updates, Copies)) {
         MBB.splice(Copy->getIterator(), &MBB, MI->getIterator());
         for (unsigned Op : {0u, 1u}) {
@@ -1590,10 +1588,10 @@ static bool hasFollowingWordUse(const MachineInstr &Def, Register R, unsigned Su
   return false;
 }
 
-/// Allocate independently changing byte lanes between word uses. The selected
-/// stable lane can hold a constant or a value defined once across blocks;
-/// constants are rematerialized at their uses. Word definitions update both
-/// lanes, preserving carries and replacements. Memory operations stay in place.
+/// Separate byte-lane lifetimes between word uses when one lane is constant or
+/// defined once. Reconstruct words at their uses and update both lanes after
+/// word definitions to preserve carries and replacements. Keep memory
+/// operations in place.
 static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
   unsigned VariableSub = StableSub == Z80::sub_high ? Z80::sub_low : Z80::sub_high;
   if (!MF.getSubtarget<Z80Subtarget>().is16Bit())
@@ -1620,9 +1618,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
         }
         const auto &MI = *MO.getParent();
         std::optional<int64_t> V;
-        /* Whole-pair copies preserve a known lane just as partial copies do.
-           Arithmetic definitions still invalidate it because a carry can
-           change the page byte. Require every definition to agree. */
+        // Whole-pair copies preserve a known lane just as partial copies do.
+        // Arithmetic definitions still invalidate it because a carry can
+        // change the page byte. Require every definition to agree.
         if (Sub && !MO.getSubReg()) {
           if (MI.isCopy() && !MI.getOperand(1).isUndef() &&
               !MI.getOperand(1).getSubReg())
@@ -1667,9 +1665,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
         for (const auto &Use : MO.getParent()->uses())
           if (Use.isReg() && Use.getReg() == R && Use.readsReg())
             FreshVariableDefs = false;
-        /* Byte additions use A before copying their result back into the
-           pair. Follow that bounded accumulator chain so a recurrence keeps
-           its stable lane just like an explicit subregister increment. */
+        // Byte additions use A before copying their result back into the
+        // pair. Follow that bounded accumulator chain so a recurrence keeps
+        // its stable lane just like an explicit subregister increment.
         if (MO.getParent()->isCopy() &&
             MO.getParent()->getOperand(1).getReg() == Z80::A) {
           auto It = MO.getParent()->getIterator();
@@ -1761,17 +1759,17 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
                  MO.getSubReg() != StableSub)
         Eligible = false;
     }
-    /* A nearby word use saves little live-register space, while rebuilding
-       a simple loop-carried counter would reload its constant byte on
-       every iteration. Keep those compact pair ranges intact. Separate shared
-       constants used as individual bytes or by several blocks, where they
-       would otherwise extend pair lifetimes and inhibit rematerialization.
-       A nonconstant stable byte pays for separation when several word uses
-       share its lifetime across blocks and independent variable-byte
-       definitions. A recurrence instead benefits from retaining its pair. */
-    /* A fresh byte assembled with a hoisted constant is a temporary word,
-       rather than a loop-carried counter. Reconstructing that constant keeps
-       its pair from spanning calls and other iterations solely for one lane. */
+    // A nearby word use saves little live-register space, while rebuilding
+    // a simple loop-carried counter would reload its constant byte on
+    // every iteration. Keep those compact pair ranges intact. Separate shared
+    // constants used as individual bytes or by several blocks, where they
+    // would otherwise extend pair lifetimes and inhibit rematerialization.
+    // A nonconstant stable byte pays for separation when several word uses
+    // share its lifetime across blocks and independent variable-byte
+    // definitions. A recurrence instead benefits from retaining its pair.
+    // A fresh byte assembled with a hoisted constant is a temporary word,
+    // rather than a loop-carried counter. Reconstructing that constant keeps
+    // its pair from spanning calls and other iterations solely for one lane.
     bool FreshWord = StableDefs == 1 && FreshVariableDefs && CrossBlock &&
                      MF.getFrameInfo().hasCalls();
     bool Profitable =
@@ -1780,9 +1778,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
                !(VariableDefs > 1 && FullUses == 1 && !StableUses))
             : (StableDefs == 1 && VariableDefs > 1 && FullUses > 1 && CrossBlock &&
                FreshVariableDefs);
-    /* Repeated neighboring accesses deliberately share one stable address.
-       Rebuilding it at every branch and call defeats that representation;
-       leave its whole-pair lifetime for allocation to place or spill. */
+    // Repeated neighboring accesses share a stable address. Preserve that pair
+    // lifetime so allocation can choose its placement without reconstructing
+    // it at every branch and call.
     if (VariableDefs == 1 &&
         (AdjacentUses > 1 ||
          (!WholeDefs && FullUses > 1 && !MF.getFrameInfo().hasCalls() &&
@@ -1794,9 +1792,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
   for (auto [R, StableValue, ObservedStable] : Candidates) {
     const auto *RC = MRI.getRegClass(R);
     bool IndexedAddress = StableValue && Z80::I16RegClass.hasSubClassEq(RC);
-    /* Coalescing can tie one shared byte to unrelated variable-byte
-       definitions. Rebuild only the pairs needed by word instructions, so
-       the lanes can occupy or spill individual byte registers. */
+    // Coalescing can tie one shared byte to unrelated variable-byte
+    // definitions. Rebuild only the pairs needed by word instructions, so
+    // the lanes can occupy or spill individual byte registers.
     Register Variable = MRI.createVirtualRegister(&Z80::G8RegClass);
     Register Stable = MRI.createVirtualRegister(&Z80::G8RegClass);
     SmallVector<MachineOperand *, 16> Operands;
@@ -1806,11 +1804,10 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
     SmallPtrSet<MachineInstr *, 4> PairDefs;
     MRI.markUsesInDebugValueAsUndef(R);
     {
-      /* Keep consecutive word accesses and byte updates in a local pair.
-         Indexed addresses can retain their pair across ordinary calls;
-         allocation can preserve the pair instead of repeatedly rebuilding
-         its lanes. Other pairs end at calls to release arithmetic registers.
-         Bound each region and publish its changing byte for later regions. */
+      // Group consecutive word accesses and byte updates into bounded regions.
+      // Indexed addresses can retain their pair across ordinary calls. End
+      // other pair lifetimes at calls to release arithmetic registers, and
+      // publish the changing byte for later regions.
       SmallVector<MachineBasicBlock *, 8> Blocks;
       for (auto *MO : Operands)
         Blocks.push_back(MO->getParent()->getParent());
@@ -1830,9 +1827,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
           unsigned ScanLimit = IndexedAddress ? 256 : 64;
           for (; It != End && Scanned != ScanLimit; ++It, ++Scanned) {
             auto &MI = *It;
-            /* Neighboring accesses can use primary pairs even when another
-               region requires an index register. Recreate their constant
-               lane after calls instead of carrying a whole word through. */
+            // Neighboring accesses can use primary pairs even when another
+            // region requires an index register. Recreate their constant
+            // lane after calls instead of carrying a whole word through.
             bool AcrossCall = IndexedAddress &&
                               (IndexedUse || !AdjacentUse) && MI.isCall() &&
                               !MBB->hasEHPadSuccessor();
@@ -1853,9 +1850,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
                              MO.getSubReg() == VariableSub;
             }
             Boundary |= VariableDef && !VariableUse;
-            /* Arithmetic address temporaries compete for general pairs.
-               Release a general-pair cursor before that computation. An
-               index-only cursor can coexist with the arithmetic temporary. */
+            // Arithmetic address temporaries compete for general pairs.
+            // Release a general-pair cursor before that computation. An
+            // index-only cursor can coexist with the arithmetic temporary.
             if (WholeUses && !Boundary && !IndexedAddress &&
                 MI.modifiesRegister(Z80::F,
                                     MF.getSubtarget().getRegisterInfo()))
@@ -1866,12 +1863,10 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
                            Z80::R16RegClass.hasSubClassEq(
                                MRI.getRegClass(MO.getReg()));
                   });
-            /* Arithmetic consumers benefit from independent byte lifetimes:
-               retaining their zero-extended operand would occupy a pair
-               across the other inputs and results. Group memory accesses,
-               where retaining the address directly replaces reconstruction.
-               Keep copies of indexed addresses in the region as well, so
-               call arguments can reuse the same reconstructed pair. */
+            // Separate byte lifetimes for arithmetic operands to release pairs
+            // while other inputs and results are live. Group memory accesses
+            // and indexed argument copies so they can share the reconstructed
+            // address.
             Boundary |= WholeUse && !MI.mayLoad() && !MI.mayStore() &&
                         !(IndexedAddress && MI.isCopy());
             if (Boundary) {
@@ -1896,19 +1891,19 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
               Loaded |= MI.mayLoad();
               Stored |= MI.mayStore();
             }
-            /* Retain a trailing cursor step with its accesses. Publishing
-               the byte first would require another copy merely to advance
-               it, and a repeated definition of its known lane is harmless. */
+            // Retain a trailing cursor step with its accesses. Publishing
+            // the byte first would require another copy merely to advance
+            // it, and a repeated definition of its known lane is harmless.
             if (WholeUses && VariableDef) {
               Updated = true;
               Last = It;
               UpdatedAtLast = true;
             }
           }
-          /* General-pair cursors pay for their longer lifetime through
-             updates or read/modify/write accesses. Indexed destinations
-             also benefit from sharing a fixed address between stores,
-             without occupying the general pairs used by arithmetic. */
+          // General-pair cursors pay for their longer lifetime through
+          // updates or read/modify/write accesses. Indexed destinations
+          // also benefit from sharing a fixed address between stores,
+          // without occupying the general pairs used by arithmetic.
           if (WholeUses < 2 ||
               (!IndexedAddress && !UpdatedAtLast && !(Loaded && Stored)) ||
               (!StableValue && !Loaded))
@@ -1988,9 +1983,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
         }
       }
     }
-    /* A word operation may change both lanes between partial definitions.
-       Publish its result back to the independent byte ranges, including the
-       high byte when arithmetic carries out of the low byte. */
+    // A word operation may change both lanes between partial definitions.
+    // Publish its result back to the independent byte ranges, including the
+    // high byte when arithmetic carries out of the low byte.
     for (MachineInstr *MI : PairDefs) {
       auto Insert = std::next(MI->getIterator());
       Register Pair = Pairs[MI];
@@ -2001,9 +1996,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
               TII.get(TargetOpcode::COPY), Stable)
           .addReg(Pair, 0, StableSub);
     }
-    /* A range may originally require an index pair for an offset load. Its
-       other word uses, such as call arguments, can use ordinary pairs once
-       separated. Retaining the old class would add unnecessary transfers. */
+    // A range may originally require an index pair for an offset load. Its
+    // other word uses, such as call arguments, can use ordinary pairs once
+    // separated. Retaining the old class would add unnecessary transfers.
     for (const auto &Entry : Pairs)
       MRI.recomputeRegClass(Entry.second);
     MRI.recomputeRegClass(Variable);
@@ -2027,9 +2022,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
       MI->getOperand(1).ChangeToImmediate(*StableValue);
     }
     MRI.recomputeRegClass(Stable);
-    /* Rematerializing the stable byte can make its original definitions and
-       their input copies dead. Remove those chains before they become tiny
-       unspillable intervals competing with live values during allocation. */
+    // Rematerializing the stable byte can make its original definitions and
+    // their input copies dead. Remove those chains before they become tiny
+    // unspillable intervals competing with live values during allocation.
     SmallVector<Register, 8> DeadInputs{Stable};
     while (!DeadInputs.empty()) {
       Register Dead = DeadInputs.pop_back_val();
@@ -2094,8 +2089,8 @@ static SmallVector<CursorRebase, 16> findCursorRebases(MachineFunction &MF,
           StepOpc == Z80::ADD16rr
               ? Constant(Step.getOperand(2).getReg())
               : std::optional<int64_t>(StepOpc == Z80::INC16r ? 1 : -1);
-      /* The adjusted cursor may be far from its original base. Only the
-         difference used by each subsequent access must fit a displacement. */
+      // The adjusted cursor may be far from its original base. Only the
+      // difference used by each subsequent access must fit a displacement.
       if (!Delta || !*Delta || !isInt<16>(*Delta))
         continue;
       auto &CursorLI = LIS.getInterval(Cursor);
@@ -2183,10 +2178,9 @@ static SmallVector<CursorRebase, 16> findCursorRebases(MachineFunction &MF,
                 : 1;
         if (!isInt<8>(NewOffset) || !isInt<8>(NewOffset + Width - 1))
           continue;
-        /* A unique update can also supply a successor that only used
-           the old cursor. Prove dominance before extending its range into
-           that path; other reaching values remain protected by the checks
-           above. This lets sibling handlers share one incremented pointer. */
+        // A unique update can supply a successor that used the old cursor when
+        // it dominates that successor. The reaching-value checks above also
+        // protect paths with other definitions.
         if (!CursorValue) {
           if (!Dominators)
             Dominators.emplace(MF);
@@ -2200,11 +2194,9 @@ static SmallVector<CursorRebase, 16> findCursorRebases(MachineFunction &MF,
   return Result;
 }
 
-/// Delay incoming address-register copies until their first block of use. Simple
-/// polling regions retain the incoming value in its original register when
-/// every path to that block preserves it. Scans are bounded to eight blocks
-/// and 128 instructions per copy; calls and irregular control flow retain
-/// their original copies.
+/// Delay incoming address-register copies until the first block of use when
+/// every path preserves the incoming value. Calls and irregular control flow
+/// keep their original copies.
 static bool sinkIncomingCopies(MachineFunction &MF) {
   auto &MRI = MF.getRegInfo();
   const auto &TRI = *MF.getSubtarget().getRegisterInfo();
@@ -2286,8 +2278,8 @@ static bool sinkIncomingCopies(MachineFunction &MF) {
     }
     if (!Safe)
       continue;
-    /* Pin the incoming register across the polling blocks. Its constrained
-       destination can then occupy the poll's address register after exit. */
+    // Pin the incoming register across the polling blocks. Its constrained
+    // destination can then occupy the poll's address register after exit.
     for (auto *Block : Region) {
       if (!Block->isLiveIn(Src.getReg()))
         Block->addLiveIn(Src.getReg());
@@ -2308,11 +2300,9 @@ static bool sinkIncomingCopies(MachineFunction &MF) {
   return Changed;
 }
 
-/// Retain an accumulator result through a tree of comparisons. Capture its
-/// virtual value on paths that overwrite A or consume it in another register.
-/// Joins retain virtual values; instructions and memory accesses stay in
-/// their original order. PHI elimination supplies independent path definitions.
-/// Each search visits at most eight blocks and 64 instructions.
+/// Retain an accumulator result through a tree of comparisons. Capture a
+/// virtual value before paths overwrite A, use another register, or join.
+/// Preserve instruction and memory-operation order.
 static bool sinkAccumulatorCaptures(MachineFunction &MF) {
   auto &MRI = MF.getRegInfo();
   if (!MF.getProperties().hasNoPHIs() || MRI.isSSA())
@@ -2363,9 +2353,9 @@ static bool sinkAccumulatorCaptures(MachineFunction &MF) {
       }
       if (Stop || MBB->succ_empty())
         continue;
-      /* Every entered block has one predecessor, so A has the same value
-         on all incoming paths. Capture before a join or backedge instead of
-         imposing a physical-register agreement on unrelated paths. */
+      // Every entered block has one predecessor, so A has the same value
+      // on all incoming paths. Capture before a join or backedge instead of
+      // imposing a physical-register agreement on unrelated paths.
       bool Enter = Blocks.size() + MBB->succ_size() <= 8;
       for (auto *Succ : MBB->successors())
         Enter &= Succ->pred_size() == 1 &&
@@ -2404,6 +2394,7 @@ static bool sinkAccumulatorCaptures(MachineFunction &MF) {
 
 /// Give disconnected definitions independent intervals before allocation.
 /// Lane separation can expose components formerly joined by a constant byte.
+/// Prepare cursor and byte-lane lifetimes for allocation after coalescing.
 class Z80PrepareLiveRanges : public MachineFunctionPass {
 public:
   static char ID;
@@ -2463,9 +2454,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
 
   auto &LIS = getAnalysis<LiveIntervalsWrapperPass>().getLIS();
   auto CursorRebases = findCursorRebases(MF, LIS);
-  /* Collect address reuse and construction edits while live intervals still
-     describe the input. Reaching-value checks preserve captured addresses
-     and individual lanes of other pairs. */
+  // Collect address reuse and construction edits while live intervals still
+  // describe the input. Reaching-value checks preserve captured addresses
+  // and individual lanes of other pairs.
   SmallVector<std::tuple<MachineInstr *, MachineInstr *, MachineInstr *,
                          MachineInstr *>, 8>
       PairConstructions;
@@ -2605,9 +2596,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
     const auto &LI = LIS.getInterval(R);
     if (!LI.getVNInfoAt(AtUse) || LI.getVNInfoAt(AtUse) != LI.getVNInfoAt(AtDef))
       continue;
-    /* Rebuild the pair where it is first consumed when every source byte
-     * already remains live there. Comparing reaching values also excludes
-     * loop paths that would execute the moved construction after an update. */
+    // Rebuild the pair at its first use when each source byte is already live
+    // there. Reaching-value checks exclude loop paths that would move
+    // construction past an update.
     for (auto *MI : Parts) {
       if (!MI->isCopy())
         continue;
@@ -2653,9 +2644,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
     if (Eligible)
       PairConstructions.emplace_back(Parts[0], Parts[1], First, FirstUpdate);
   }
-  // Whole-pair updates in a terminating part of a live range need not tie
-  // together byte lanes that vary independently in the preceding loop.
-  // Give each such block its own pair; the incoming copy preserves its value.
+  // A terminating whole-pair update can use its own pair, allowing earlier
+  // byte lanes to vary independently. Its incoming copy preserves the value at
+  // the boundary.
   SmallVector<std::pair<Register, MachineBasicBlock *>, 8> LocalPairs;
   if (MF.getSubtarget<Z80Subtarget>().is16Bit())
     for (unsigned N = 0; N != MRI.getNumVirtRegs(); ++N) {
@@ -2712,10 +2703,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
                                MI->getIterator());
     Register R = FirstPart->getOperand(0).getReg();
     if (Update) {
-      /* Coalescing can join the byte construction with later whole-pair
-       * arithmetic. Separate that suffix so constant lanes of the initial
-       * value can be reconstructed across calls without constraining the
-       * updated word's carries or subsequent uses. */
+      // Separate a byte construction from later whole-pair arithmetic so its
+      // constant lanes can be reconstructed across calls. Keep the arithmetic
+      // suffix together to preserve carries and subsequent whole-word uses.
       Register Updated = MRI.createVirtualRegister(MRI.getRegClass(R));
       SmallVector<MachineOperand *, 16> Suffix;
       for (auto &MO : MRI.reg_nodbg_operands(R))
@@ -2730,10 +2720,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
     Changed = true;
   }
 
-  /* Address folding can select an indexed access even when an incremented
-     cursor is already available. Reuse that reaching value so the original
-     cursor can occupy an ordinary pair. Memory order and access width stay
-     intact; the saved value checks also exclude intervening base updates. */
+  // Reuse an available incremented cursor for indexed accesses so the original
+  // cursor can occupy an ordinary pair. Preserve memory order and access
+  // width, and verify reaching values to exclude intervening base updates.
   SmallSet<Register, 8> AdvancedBases;
   for (auto [MI, R] : AdvancedLoads) {
     if (MI->getOpcode() != Z80::LD8go)
@@ -2794,9 +2783,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
                          return &MI == &Use || &MI == Rebase.Add;
                        }) &&
           MRI.constrainRegClass(Rebase.Cursor, &Z80::I16RegClass)) {
-        /* The field address is consumed immediately by an indexed-capable
-           update. Fold its displacement into that access, retaining the
-           shared cursor and the update's flag and memory contracts. */
+        // The field address is consumed immediately by an indexed-capable
+        // update. Fold its displacement into that access, retaining the
+        // shared cursor and the update's flag and memory contracts.
         auto MIB = BuildMI(*Next->getParent(), &*Next, Next->getDebugLoc(),
                            TII.get(Indexed));
         MIB.addReg(Rebase.Cursor).addImm(Rebase.Offset);
@@ -2849,15 +2838,15 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
     MRI.clearKillFlags(R);
   }
 
-  /* An unobserved next-address calculation can follow the old-address read.
-     Express the read and update together so allocation need not preserve two
-     cursors. Keep the memory access in place and exclude intervening users of
-     the incremented address. */
+  // An unobserved next-address calculation can follow the old-address read.
+  // Express the read and update together so allocation need not preserve two
+  // cursors. Keep the memory access in place and exclude intervening users of
+  // the incremented address.
   for (auto [Load, Step] : PostLoads) {
     if (Load->getOpcode() != Z80::LD8gp)
       continue;
     Register R = Step->getOperand(0).getReg();
-    /* Address reuse above may introduce a use of the advanced value. */
+    // Address reuse above may introduce a use of the advanced value.
     if (llvm::any_of(
             make_range(std::next(Step->getIterator()), Load->getIterator()),
             [&](const MachineInstr &MI) {
@@ -2898,9 +2887,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
         Calls.push_back(Instructions.size());
       Instructions.push_back(&MI);
     }
-    /* Record each register's next access in one reverse walk. Scanning ahead
-       separately for every constant repeats operand checks in large blocks,
-       especially across inline assembly with many register operands. */
+    // Record each register's next access in one reverse walk. Scanning ahead
+    // separately for every constant repeats operand checks in large blocks,
+    // especially across inline assembly with many register operands.
     DenseMap<Register, unsigned> NextAccess;
     unsigned NextBarrier = Instructions.size();
     SmallVector<std::tuple<MachineInstr *, MachineInstr *, bool>, 8> Moves;
@@ -3002,8 +2991,7 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
             // DefMI.
             LLVM_DEBUG(dbgs() << "Replacing: " << *MI);
             LLVM_DEBUG(dbgs() << "     With: " << *FoldMI);
-            // Update the call site info.
-            if (MI->shouldUpdateAdditionalCallInfo())
+                      if (MI->shouldUpdateAdditionalCallInfo())
               MF.moveAdditionalCallInfo(MI, FoldMI);
             MI->eraseFromParent();
             DefMI->eraseFromParent();
@@ -3269,8 +3257,8 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
       Register PtrBase = BaseInfo.PtrReg;
       std::optional<PtrInfo> SecondPtrInfo = SecondInfo.PtrDetail;
 
-      /* A pointer used earlier in this block can be live around a backedge.
-         Preserve that original value as well as later local/successor uses. */
+      // A pointer used earlier in this block can be live around a backedge.
+      // Preserve that original value as well as later local/successor uses.
       bool PtrUsedLater = LIS.hasInterval(PtrBase) &&
                           LIS.isLiveOutOfMBB(LIS.getInterval(PtrBase), &MBB);
       for (auto ScanI = NextI; ScanI != E && !PtrUsedLater; ++ScanI) {
@@ -3293,7 +3281,6 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
           }
         }
 
-      // Set up pointer step and optional restore.
       unsigned IncOpc = BaseInfo.PtrDetail->IncOpc;
       unsigned StepOpc = Delta > 0 ? IncOpc : getDecOpcode(IncOpc);
       unsigned RestoreOpc = Delta > 0 ? getDecOpcode(IncOpc) : IncOpc;
@@ -3327,7 +3314,6 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
 
       BaseStore.getOperand(0).setIsKill(false);
 
-      // Insert INC/DEC before the second store.
       BuildMI(MBB, MachineBasicBlock::iterator(SecondStore),
               SecondStore.getDebugLoc(), TII.get(StepOpc), PtrBase)
           .addReg(PtrBase, RegState::Kill);
@@ -3367,12 +3353,10 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
       }
       NewStore.cloneMemRefs(SecondStore);
 
-      // Remove the original second store (and the COPY if present).
       SecondStore.eraseFromParent();
       if (CopyToA)
         CopyToA->eraseFromParent();
 
-      // Drop the alternate pointer if it is now unused.
       if (SecondInfo.UsesPointer && SecondInfo.PtrReg && SecondInfo.PtrReg != PtrBase &&
           MRI.use_empty(SecondInfo.PtrReg)) {
         if (SecondPtrInfo) {

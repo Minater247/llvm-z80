@@ -1,15 +1,17 @@
-//===- Z80BankRegionAllocator.cpp - Allocate switched regions
-//--------------===//
+//===- Z80BankRegionAllocator.cpp - Allocate switched regions --------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Keep a bank-resident value in its bank across a straight-line arithmetic
-// region. Allocate the region's operands to the active bank and unbanked
-// registers; reconcile live results on exit. Run after scheduling and pseudo
-// expansion, before branch relaxation, so nothing can move across EXX.
+///
+/// \file
+/// Allocate arithmetic regions to alternate registers. Region operands use the
+/// active bank or unbanked registers, and live results return to their assigned
+/// registers on exit. Run after scheduling and pseudo expansion but before
+/// branch relaxation to preserve ordering across EXX.
+///
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/Z80MCTargetDesc.h"
@@ -71,6 +73,8 @@ bool switched(MCRegister R, const TargetRegisterInfo &TRI) {
          TRI.regsOverlap(R, Z80::UHL);
 }
 
+/// Group alternate-bank accesses and arithmetic into shared activations
+/// while preserving the assigned registers at region boundaries.
 class Z80BankRegionAllocator final : public MachineFunctionPass {
 public:
   static char ID;
@@ -104,8 +108,8 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
   // If AF' has no storage users, it can hold A while the other bank executes
   // a region that neither reads nor writes flags. Calls are region boundaries.
   bool FreeAF = !MF.getRegInfo().isPhysRegUsed(Z80::AF_ALT, true);
-  /* Interrupt frames save incoming AF' before any word-load region can use
-     it as scratch. Those saves do not occupy AF' within the handler body. */
+  // Interrupt frames save incoming AF' before any word-load region can use
+  // it as scratch. Those saves do not occupy AF' within the handler body.
   if (!FreeAF && MF.getFunction().hasFnAttribute("interrupt")) {
     FreeAF = true;
     for (const auto &MBB : MF)
@@ -121,9 +125,9 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
   }
   bool Changed = false;
   SmallPtrSet<MachineInstr *, 8> Entries, Exits;
-  // Adjacent operations already allocated to the alternate bank share one
-  // activation. Their operands express residency before this lowering step;
-  // the late decision here only removes redundant exchanges.
+  // Adjacent operations allocated to the alternate bank can share one
+  // activation. Their operands already express residency, so grouping them
+  // only removes redundant exchanges.
   auto BankOpcode = [&](const MachineInstr &MI) -> unsigned {
     unsigned Opc = MI.getOpcode(), Op = Opc == Z80::BANK_LD8ap ? 1 : 0;
     unsigned MainOpc = 0;
@@ -187,9 +191,9 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
     return MainOpc && mainReg(MI.getOperand(Op).getReg()) ? MainOpc : 0;
   };
 
-  /* Import an accumulator value before activating its consumers' bank.
-     Register moves commute with bank operations that leave A and the source
-     untouched; keeping the import outside avoids an exchange round trip. */
+  // Import an accumulator value before activating its consumers' bank. The
+  // move commutes with bank operations that preserve A and its source,
+  // avoiding an additional bank switch.
   for (auto &MBB : MF)
     for (auto It = MBB.begin(); It != MBB.end();) {
       auto &MI = *It++;
@@ -218,9 +222,9 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
       }
     }
 
-  /* A leaf whose body uses only resident pairs and unbanked operands can
-     keep one activation through branches and loop backedges. Verify the
-     physical assignment before applying the allocation-time cost estimate. */
+  // A leaf whose body uses only resident pairs and unbanked operands can
+  // keep one activation through branches and loop backedges. Verify the
+  // physical assignment before applying the allocation-time cost estimate.
   if (!Wide && MF.getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion()) {
     bool Legal = true, HasBank = false;
     for (const auto &MBB : MF)
@@ -300,8 +304,8 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
           return MI.getOpcode() == Load;
         }))
       continue;
-    // Only materialize liveness at potential region exits. No CFG iteration or
-    // interval graph is needed; work is linear plus a bounded scan per entry.
+    // Materialize liveness only at potential region exits to keep the analysis
+    // linear apart from the bounded scan at each entry.
     DenseMap<const MachineInstr *, BitVector> LiveAfter;
     LiveRegUnits Live(TRI);
     Live.addLiveOuts(MBB);
@@ -337,9 +341,9 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
         MCRegister Byte = Read.getOperand(0).getReg();
         bool Bridge = Byte != Z80::A;
         bool PreserveA = Bridge && !Out.available(Z80::A);
-        /* A load may overwrite a lane of its own address. That result is
-           exported through A after EXX; only the remaining address lanes
-           must be dead. A live accumulator can cross through unused AF'. */
+        // A load may overwrite a lane of its own address. Export its result
+        // through A after EXX, requiring only the remaining address lanes to
+        // be dead. A live accumulator can cross through unused AF'.
         Out.removeReg(Byte);
         unsigned Cost = (Bytes ? 2 : 8) + Bridge * (Bytes ? 1 : 4) +
                         PreserveA * (Bytes ? 2 : 8);
@@ -617,11 +621,10 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
                 .addCFIIndex(Idx);
           }
         };
-        /* Transfers bracket the bank activation: save the primary source
-           before entering, or restore the primary destination after leaving.
-           Resident arithmetic can then share the transfer's bank switch.
-           Earlier region formation gets first choice of load/store pairs,
-           so this grouping cannot hide a cheaper resident memory access. */
+        // Save primary sources before bank activation and restore primary
+        // destinations after it so resident arithmetic can share the
+        // transfer's bank switch. Form load/store regions first to preserve
+        // opportunities for resident memory access.
         if (First->getOpcode() == Z80::ALT_SAVE16) {
           BuildMI(MBB, First, DL, TII.get(Z80::PUSH16r))
               .addReg(First->getOperand(1).getReg(),
@@ -738,10 +741,10 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
             });
       if (!Legal)
         continue;
-      /* A single-entry polling loop can keep the active bank around its
-         backedge. Move activation to the incoming edge and restoration to
-         the outgoing edge; both edges have dedicated blocks, so their other
-         successors and predecessors retain their original bank. */
+      // A single-entry polling loop can retain the active bank across its
+      // backedge. Dedicated incoming and outgoing blocks allow activation
+      // before the loop and restoration after it without changing the bank on
+      // other paths.
       if (!UsesA && !After->empty()) {
         auto &Import = After->front();
         unsigned Opc = Import.getOpcode();
@@ -756,9 +759,9 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
               llvm::none_of(
                   make_range(std::next(MBB.begin()), Exit),
                   [&](auto &MI) { return MI.modifiesRegister(Source, &TRI); });
-          /* This pure import is executed on every loop exit, and neither A
-             nor its source changes while waiting. Loading it before entry
-             also lets the following bank operation share the activation. */
+          // This pure import is executed on every loop exit, and neither A
+          // nor its source changes while waiting. Loading it before entry
+          // also lets the following bank operation share the activation.
           if (Stable)
             Before->splice(Before->getFirstTerminator(), After,
                            Import.getIterator());
@@ -772,15 +775,15 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
   if (!Changed)
     return false;
   for (auto &MBB : MF) {
-    // Independently allocated regions can share a bank activation. Unbanked
-    // arithmetic between them commutes with EXX; primary-bank operands and
-    // control-flow/debug/unwind boundaries end the opportunity.
+    // Independently allocated regions can share a bank activation across
+    // unbanked arithmetic. Primary-bank operands, control flow, debug
+    // locations and unwind changes end the region.
     MachineInstr *LastExit = nullptr;
     for (auto It = MBB.begin(); It != MBB.end();) {
       auto &MI = *It++;
-      /* Saturating byte arithmetic expands atomically and touches only its
-         declared operands and AF. An index-memory operand remains accessible
-         while either bank is active, just like an ordinary accumulator op. */
+      // Saturating byte arithmetic expands atomically and touches only its
+      // declared operands and AF. An index-memory operand remains accessible
+      // while either bank is active, just like an ordinary accumulator op.
       bool AtomicArithmetic = MI.getOpcode() == Z80::SADDSAT8ar ||
                               MI.getOpcode() == Z80::SADDSAT8ai ||
                               MI.getOpcode() == Z80::SADDSAT8ap;

@@ -1,17 +1,18 @@
-//===- Z80AlternateRegAllocator.cpp - Allocate bank storage
-//----------------===//
+//===- Z80AlternateRegAllocator.cpp - Allocate bank storage ----------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Allocate spilled values to alternate-bank registers. A bank is a storage
-// resource, not another set of directly addressable instruction operands.
-// Transfers initially restore the primary bank after every access; the late
-// region allocator can retain it across arithmetic. Liveness includes definitions
-// (even dead stores),
-// backedges and call clobbers. Nonoverlapping spill slots can share storage.
+///
+/// \file
+/// Allocate spilled values to alternate-bank storage. Transfers restore the
+/// primary bank after each access. The bank-region allocator can subsequently
+/// combine transfers and arithmetic into a shared activation. Interference
+/// includes dead definitions, backedges and call clobbers. Spill slots with
+/// disjoint lifetimes can share storage.
+///
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/Z80MCTargetDesc.h"
@@ -117,6 +118,8 @@ static int saving(const Access &A, unsigned Width, bool Bytes,
   return int(Old) - int(New);
 }
 
+/// Assign private spill slots to alternate registers using access costs and
+/// physical-register interference.
 class Z80AlternateRegAllocator final : public MachineFunctionPass {
 public:
   static char ID;
@@ -153,8 +156,8 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
   if (!N || N > 256)
     return false;
   auto *Indexes = getAnalysisIfAvailable<SlotIndexesWrapperPass>();
-  /* Choose bank storage from the accesses that survive register forwarding.
-     Promoting a redundant reload first would hide its private-slot identity. */
+  // Choose bank storage from the accesses that survive register forwarding.
+  // Promoting a redundant reload first would hide its private-slot identity.
   bool Reused = reuseZ80SpillLoads(MF, Indexes ? &Indexes->getSI() : nullptr);
   auto &MBFI = getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI();
   const auto &TII = *ST.getInstrInfo();
@@ -189,9 +192,10 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
   for (auto &MBB : MF)
     for (auto &MI : MBB) {
       // An empty compiler memory barrier emits no instructions and has no
-      // register effects. Keep bank storage across it; region scheduling still
-      // treats it as a boundary. Other assembly can access bank contents outside
-      // its declared operands, so it remains a function-wide exclusion.
+      // register effects, so stored values survive it. Region scheduling still
+      // treats it as a boundary. Other inline assembly may access undeclared
+      // bank contents and prevents allocation of spill storage in alternate
+      // registers.
       bool MemoryBarrier =
           MI.getOpcode() == TargetOpcode::INLINEASM &&
           MI.getOperand(0).getSymbolName()[0] == '\0' &&
@@ -394,10 +398,10 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
         ScratchBytes.push_back(R);
   for (const auto &MBB : MF) {
     BitVector Live = Out[MBB.getNumber()];
-    /* Fixed assignments from the main allocator only exclude storage while
-       they are live. Include reads and dead definitions at an access itself:
-       a dead bank write still destroys a spill stored there. Call masks enter
-       the same conflict calculation; unknown calls clobber every bank. */
+    // Fixed assignments from the main allocator exclude storage only while
+    // live. Reads and dead definitions conflict at the access itself because a
+    // dead bank write still destroys a stored value. Call masks contribute the
+    // same conflicts, with unknown calls clobbering every bank.
     LiveRegUnits FixedLive(TRI);
     bool TrackRegisters = HasFixedBanks || !CursorRegions.empty() ||
                           HasCopiedStep || SwapRegisters;
@@ -422,11 +426,10 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
         bool ExportByte = Bridge && R.LoadByte && !FixedLive.available(R.Byte);
         bool PreserveA = Bridge && !FixedLive.available(Z80::A);
         bool ExportPair = !FixedLive.available(R.Pair);
-        /* Price the entire cursor interval: its bank activation replaces both
-           transfers. An independent byte crosses through A, which may need
-           preservation. Budget a stack save when AF' availability is unknown.
-           This keeps equivalent spill traffic from hiding different costs
-           for input and output cursors. */
+        // Price both transfers of a cursor interval together because they
+        // share one bank activation. An independent byte crosses through A and
+        // may require its preservation. Include a stack save when AF'
+        // availability is unknown.
         unsigned Cost = (Bytes ? 2 : 8) +
                         (unsigned(Bridge && !R.LoadByte) + ExportByte) *
                             (Bytes ? 1 : 4) +
@@ -439,10 +442,10 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
       auto AccessIt = AccessIndex.find(&MI);
       if (AccessIt != AccessIndex.end()) {
         auto &A = Accesses[AccessIt->second];
-        /* A dead primary byte can bridge the accumulator banks without a
-           stack save. Reuse a register the function already clobbers so IPRA
-           callers retain their existing preservation guarantees. When no
-           byte is available, a store can copy all of AF if F' is dead. */
+        // A dead primary byte can bridge the accumulator banks without a
+        // stack save. Reuse a register the function already clobbers so IPRA
+        // callers retain their existing preservation guarantees. When no
+        // byte is available, a store can copy all of AF if F' is dead.
         if (Slots[A.Slot].Width == 1 && A.Reg == Z80::A && SwapRegisters) {
           for (MCRegister R : ScratchBytes)
             if (FixedLive.available(R)) {
@@ -460,9 +463,9 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
         }
         if (A.CopiedStep && !FixedLive.available(A.Reg))
           A.CopiedStep = nullptr;
-        /* A consumed spill can exchange ownership with the accumulator.
-           Both flag banks must be dead; a store also discards the old primary
-           accumulator, and a load discards the last copy in AF'. */
+        // A consumed spill can exchange ownership with the accumulator when
+        // both flag banks are dead. A store discards the old primary
+        // accumulator, and a load discards the last copy in AF'.
         if (SwapRegisters && Slots[A.Slot].Width == 1 &&
             FixedLive.available(Z80::F) && FixedLive.available(Z80::F_ALT) &&
             (A.Load ? !Live.test(A.Slot) : FixedLive.available(Z80::A)) &&
@@ -512,7 +515,7 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
         continue;
       const auto &A = Accesses[AccessIt->second];
       Slots[A.Slot].UnavailableBanks |= FixedBanks;
-      // Include dead definitions: a store still overwrites the physical bank.
+      // Dead definitions still overwrite values stored in the physical bank.
       Conflicts[A.Slot] |= Live;
       if (A.Load)
         Live.set(A.Slot);
@@ -525,11 +528,9 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
     for (int J : Conflicts[I].set_bits())
       Conflicts[J].set(I);
   }
-  /* Include ownership exchanges in AF' placement costs before assigning any
-     slot. Otherwise a small ordinary transfer can occupy AF' before a more
-     valuable accumulator lifetime is considered. Charge preserving transfers
-     against the lifetime's total saving: one expensive access can coexist
-     with enough cheap exchanges to make the placement profitable. */
+  // Include ownership exchanges when estimating AF' placement costs. Charge
+  // preserving transfers against the lifetime's total saving so a profitable
+  // sequence of exchanges can pay for an expensive access.
   auto AFSaving = [&](unsigned I) {
     const auto &S = Slots[I];
     return S.Saving + S.SwapSaving - S.CallCost;
@@ -574,9 +575,9 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
     auto &S = Slots[A.Slot];
     if (!S.Assigned)
       continue;
-    /* A copied cursor that dies at its spill can advance in its assigned
-       bank. Preserve the original primary cursor and avoid copying it through
-       a second primary pair solely to save the incremented value. */
+    // A copied cursor that dies at its spill can advance in its assigned
+    // bank. Preserve the original primary cursor and avoid copying it through
+    // a second primary pair solely to save the incremented value.
     if (A.CopiedStep) {
       auto *Step = A.CopiedStep;
       auto *Copy = &*std::prev(Step->getIterator());
@@ -616,9 +617,9 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
     if ((Opc == Z80::ALT_SAVE8 || Opc == Z80::ALT_LOAD8) &&
         S.Assigned == Z80::A_ALT && A.AFScratch)
       Replacement.addReg(A.AFScratch, RegState::ImplicitDefine | RegState::Dead);
-    /* The remaining stack intervals keep their original instruction positions.
-       Coloring ignores the removed frame objects and can still merge the
-       unassigned spills using the intervals recorded during allocation. */
+    // The remaining stack intervals keep their original instruction positions.
+    // Coloring ignores the removed frame objects and can still merge the
+    // unassigned spills using the intervals recorded during allocation.
     if (Indexes)
       Indexes->getSI().replaceMachineInstrInMaps(*A.MI, *Replacement);
     A.MI->eraseFromParent();
@@ -635,9 +636,9 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
       if (Slots[I].Assigned != Z80::A_ALT || Slots[I].AFCalls.empty()) {
         MFI.RemoveStackObject(I);
       } else {
-        /* Save the bank byte through its private frame slot around clobbering
-           calls. Atomic transfers preserve arguments, return values and flags;
-           the stack pointer and the callee's argument layout stay unchanged. */
+        // Save bank bytes through their private frame slots around clobbering
+        // calls. The transfer pseudos preserve arguments, return values and
+        // flags while leaving the callee's stack argument layout unchanged.
         for (const MachineInstr *Call : Slots[I].AFCalls) {
           auto &MBB = *const_cast<MachineBasicBlock *>(Call->getParent());
           auto At = const_cast<MachineInstr *>(Call)->getIterator();

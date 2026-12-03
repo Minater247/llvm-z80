@@ -6,12 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Cost-directed allocation for the Z80's overlapping byte, pair and index
-// registers. Allocate valuable ranges first; search small groups
-// jointly before splitting or spilling. Costs are evaluated on instructions,
-// not reduced to a generic coloring objective. SplitEditor and InlineSpiller
-// provide liveness maintenance, rematerialization and stack-slot handling.
-//
+/// \file
+/// Allocate overlapping Z80 byte, pair, index and alternate registers using
+/// instruction costs. Bounded searches coordinate placements before ranges are
+/// split or spilled. SplitEditor and InlineSpiller maintain liveness and handle
+/// rematerialization and stack slots.
+///
 //===----------------------------------------------------------------------===//
 
 #include "../../CodeGen/RegAllocBase.h"
@@ -83,8 +83,8 @@ bool isIndex(MCRegister Reg) {
          Z80::I24RegClass.contains(Reg);
 }
 
-// Include transfers that have no single instruction. Z80 timings are in
-// T-states; index prefixes add four. LEA is only used on eZ80.
+// Include multi-instruction transfers in placement costs. Z80 timings are in
+// T-states, with index prefixes adding four. LEA is available only on eZ80.
 unsigned copyCost(MCRegister Dst, MCRegister Src, bool KillSrc,
                   const Z80Subtarget &ST, bool OptSize) {
   if (Dst == Src)
@@ -145,24 +145,24 @@ unsigned copyCost(MCRegister Dst, MCRegister Src, bool KillSrc,
            copyCost(TRI.getSubReg(Dst, Z80::sub_high),
                     TRI.getSubReg(Src, Z80::sub_high), false, ST, OptSize);
   }
-  // Special registers (F, SP, I, R, MB) have bespoke lowering. Still prefer
-  // eliminating the copy, without pretending they are general-purpose bytes.
+  // Special-register transfers use a conservative nonzero cost so eliminating
+  // a copy remains preferable.
   return Bytes ? 4 : 16;
 }
 
-// Additional access costs beyond the common index prefix. Pseudo loads and
-// stores can be much more expensive than transfers between registers: loading
-// an index pair from the stack saves HL, exchanges it with the stack, then pops
-// the pair. These costs must influence placement before a spill is selected.
+// Stack-access costs include scratch-register preservation as well as index
+// prefixes. For example, loading an index pair saves HL, exchanges it with the
+// stack and pops the result. Charge the full expansion when comparing
+// placements.
 unsigned extraAccessCost(const MachineInstr &MI, unsigned Operand, MCRegister P,
                          bool Bytes) {
   unsigned Opc = MI.getOpcode();
   if (Operand == 0 && P != Z80::A &&
       (Opc == Z80::SLA8g || Opc == Z80::RLC8g || Opc == Z80::RRC8g ||
        Opc == Z80::RL8g || Opc == Z80::RR8g)) {
-    /* With dead result flags, A uses an unprefixed shift or rotate. Price
-       this before placement so eliminating copies does not hide the saving
-       from several accumulator operations in a row. */
+    // With dead result flags, A uses an unprefixed shift or rotate. Price
+    // this before placement so eliminating copies does not hide the saving
+    // from several accumulator operations in a row.
     const MachineOperand *Flags = MI.findRegisterDefOperand(Z80::F, nullptr);
     if (Flags && Flags->isDead())
       return Bytes ? 1 : 4;
@@ -221,7 +221,7 @@ unsigned extraAccessCost(const MachineInstr &MI, unsigned Operand, MCRegister P,
                   Opc == Z80::BANK_LD16ro;
   bool StorePair = Opc == Z80::LD88or || Opc == Z80::LD88pr ||
                    Opc == Z80::BANK_LD16or;
-  /* Include two transfers through A and a possible live-A save/restore. */
+  // Include two transfers through A and a possible live-A save/restore.
   if (Opc == Z80::LD88pr && Operand == 0 &&
       (Z80::O16RegClass.contains(P) || Z80::O24RegClass.contains(P)))
     return Bytes ? 4 : 29;
@@ -278,6 +278,9 @@ bool interferes(const LiveInterval &A, MCRegister RA, const LiveInterval &B,
   return false;
 }
 
+/// Assign registers by instruction cost, repairing small groups of conflicting
+/// ranges before splitting or spilling. Each split advances a range's stage to
+/// ensure allocation terminates.
 class Z80RegisterAllocator final : public MachineFunctionPass,
                                    public RegAllocBase,
                                    private LiveRangeEdit::Delegate {
@@ -300,9 +303,9 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   std::priority_queue<std::tuple<unsigned, double, Register>> Queue;
   unsigned RemainingStates = 0;
   bool OptSize = false;
-  // Transfers depend on target mode, not on the live interval or function.
-  // Retain the small lazy table across functions with the same mode. Zero is
-  // the uncomputed sentinel; stored costs are biased by one.
+  // Transfer costs depend only on target mode, so the lazy table can be shared
+  // by functions with the same mode. Stored costs are biased by one to reserve
+  // zero for uncomputed entries.
   mutable std::array<uint8_t, 2 * Z80::NUM_TARGET_REGS * Z80::NUM_TARGET_REGS>
       CopyCosts{};
   unsigned CopyCostMode = ~0u;
@@ -310,8 +313,8 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   unsigned transferCost(MCRegister Dst, MCRegister Src, bool KillSrc) const {
     if (Dst == Src)
       return 0;
-    /* A byte exported through A shares the leaf's bank activation. The
-       joint bank-state objective charges exchanges at its actual boundary. */
+    // A byte exported through A shares the leaf's bank activation. The
+    // joint bank-state objective charges exchanges at its actual boundary.
     if (Dst == Z80::A && Src != Z80::A_ALT &&
         Z80::ALT8RegClass.contains(Src) &&
         MF->getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion())
@@ -369,8 +372,8 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
       Register R, const TargetRegisterClass *RC = nullptr) const {
     SmallVector<MCRegister, 12> Result;
     for (MCRegister P : RegClassInfo.getOrder(RC ? RC : MRI->getRegClass(R))) {
-      /* Reserve the coordinated channel for state lifetimes. An unrelated
-         local placement can otherwise force transfers at every nested call. */
+      // Reserve the coordinated channel for state lifetimes. An unrelated
+      // local placement can otherwise force transfers at every nested call.
       if (HasStateBank && !StateValues.contains(R) &&
           (TRI->regsOverlap(P, HasBankAddresses ? Z80::BC_ALT : Z80::HL_ALT) ||
            (HasBankAddresses && TRI->regsOverlap(P, Z80::HL_ALT))))
@@ -440,15 +443,14 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 
-// Give untouched ranges an allocation attempt before deferred splits, then
-// prioritize spill weight. Dividing by the number of whole-interval
-// placements overvalues entry constraints that splitting can remove, evicting
-// more expensive loop-carried values. Legal placements are checked once when
-// dequeuing; ties use virtual-register numbers for deterministic builds.
+// Allocate untouched ranges before deferred splits, prioritizing spill weight.
+// Whole-interval placement counts can overvalue entry constraints that
+// splitting removes. Check legal placements when dequeuing and break ties by
+// virtual-register number for deterministic builds.
 void Z80RegisterAllocator::enqueueImpl(const LiveInterval *LI) {
-  /* Optional loop caches use the space left by ordinary ranges. Allocating
-     them first can replace one repeated reload with another and add the
-     spill needed to preserve the displaced value. */
+  // Optional loop caches use the space left by ordinary ranges. Allocating
+  // them first can replace one repeated reload with another and add the
+  // spill needed to preserve the displaced value.
   unsigned Priority = LoopCaches.contains(LI->reg()) ? 0
                       : Deferred.contains(LI->reg()) ? 1
                                                     : 2;
@@ -456,8 +458,8 @@ void Z80RegisterAllocator::enqueueImpl(const LiveInterval *LI) {
 }
 
 // Price every legal placement in one walk over the interval's instructions.
-// Neighboring copy domains, operand lists and block weights are invariant
-// across candidates; querying them once matters on this small register file.
+// Copy domains, operands and block weights are shared across candidates, so
+// their queries need only run once.
 void Z80RegisterAllocator::accessCosts(
     Register R, SmallVectorImpl<std::pair<double, MCRegister>> &Candidates,
     const MachineLoop *Loop, Register IgnoreCopiesTo) const {
@@ -567,11 +569,10 @@ SmallVector<Register, 8> Z80RegisterAllocator::blockers(const LiveInterval &LI,
   return Result;
 }
 
-// Solve a small allocation region directly. Instruction costs can depend on
-// all their operands; interference and shared callee-save costs are separate
-// constraints. No pairwise cost-matrix solver or greedy allocation is used.
-// Pending, if present, is the new interval being allocated. All other ranges
-// have a feasible assignment, restored if the search fails or hits its limit.
+// Search a bounded group of live ranges for a lower-cost assignment. Costs
+// include instructions, bank transitions and shared callee saves. Pending is
+// the new interval, if any. Other ranges retain feasible assignments when the
+// search fails or exhausts its budget.
 bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
                                   unsigned Budget, Register Pending,
                                   bool PreservePrimaryPairs) {
@@ -591,9 +592,9 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
     MCRegister Original = VRM->hasPhys(R) ? VRM->getPhys(R) : MCRegister();
     Nodes.push_back({R, Original, {}});
   }
-  // Leave incumbent assignments in the matrix while testing a region. Failed
-  // repairs preserve cached queries; only ranges outside this region constrain
-  // the domains. Internal conflicts are checked by the search itself.
+  // Keep incumbent assignments in the matrix to preserve cached queries after
+  // failed repairs. Domain queries exclude only conflicts outside the region
+  // because the search checks internal interference.
   auto Available = [&](Register R, MCRegister P) {
     const auto &LI = LIS->getInterval(R);
     if (Matrix->checkRegMaskInterference(LI, P) ||
@@ -657,7 +658,8 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
     for (const MachineInstr &MI : MRI->reg_nodbg_instructions(R))
       if (!MI.isImplicitDef() && !MI.isKill() && Seen.insert(&MI).second)
         Instructions.push_back(&MI);
-  // Most constrained first greatly reduces the byte/pair permutation tree.
+  // Searching the most constrained ranges first prunes infeasible byte/pair
+  // permutations early.
   llvm::stable_sort(Nodes, [](const Node &A, const Node &B) {
     return A.Domain.size() < B.Domain.size();
   });
@@ -806,10 +808,11 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
     if (!F.Terms.empty())
       Accesses.push_back(std::move(F));
   }
-  /* Resident leaves can share one bank activation across their CFG. Price
-     the whole assignment together: choosing a primary cursor independently
-     would miss exchanges around otherwise resident accesses. A mixed choice
-     closes each block's bank region. Unknown choices retain a lower bound. */
+  // Resident leaves can share one bank activation across their CFG. Evaluate
+  // their assignments together because a primary cursor can introduce
+  // exchanges around other resident accesses. Mixed assignments end the bank
+  // region at each block. Unassigned operands contribute an admissible lower
+  // bound.
   struct BankStep {
     int Node;
     SmallVector<unsigned, 12> Modes;
@@ -887,8 +890,8 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
       if (Bank == 2)
         Total += Bytes ? 1 : 4;
     }
-    /* On an instruction-cost tie, leave primary pairs available to callers.
-       The preference stays below the cost of any encoded instruction. */
+    // On an instruction-cost tie, leave primary pairs available to callers.
+    // The preference stays below the cost of any encoded instruction.
     if (Primary)
       Total += 0.001;
     for (MCRegister CSR : NewCSRs)
@@ -1022,9 +1025,9 @@ bool Z80RegisterAllocator::splitAroundCalls(
   if (!BestReg)
     return false;
 
-  /* Block-local splitting loses values on every edge of a dispatcher even
-     when just one arm calls a clobbering helper. Keep all other portions of
-     the interval together and put transitions immediately around each call. */
+  // Block-local splitting loses values on every edge of a dispatcher even
+  // when just one arm calls a clobbering helper. Keep all other portions of
+  // the interval together and put transitions immediately around each call.
   LiveRangeEdit Edit(&LI, NewRegs, *MF, *LIS, VRM, this, &DeadRemats);
   SE->reset(Edit, SplitEditor::SM_Size);
   unsigned Region = SE->openIntv();
@@ -1091,9 +1094,9 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
         continue;
       auto *Value = LI.getVNInfoAt(LIS->getMBBStartIdx(Loop->getHeader()));
       auto *Def = LIS->getInstructionFromIndex(Value->def);
-      /* Cheaply recreated bytes can release their register between uses.
-         Reserve loop-wide ranges for values that would otherwise reload
-         from a spill, rather than displacing those values with constants. */
+      // Cheaply recreated bytes can release their register between uses.
+      // Reserve loop-wide ranges for values that would otherwise reload
+      // from a spill, rather than displacing those values with constants.
       if (Def && (ST->getInstrInfo()->isTriviallyReMaterializable(*Def) ||
                   (Def->isCopy() && Def->getOperand(1).isUndef())))
         continue;
@@ -1181,9 +1184,9 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
             }
           }
       }
-      /* A legal index placement can still lose to a primary pair in an
-         individual loop. Charge entry and live-exit transfers before taking
-         that option; leave the rest of the interval available for allocation. */
+      // A primary pair can be cheaper than an index register within an
+      // individual loop. Include entry and live-exit transfers when estimating
+      // the saving, leaving the rest of the interval available for allocation.
       if (!Choices.empty() && IndexCandidate) {
         SmallVector<std::pair<double, MCRegister>, 12> Costs;
         Costs.emplace_back(0, IndexCandidate);
@@ -1212,9 +1215,9 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
               ExitWeight * transferCost(IndexCandidate, P, false);
           if (At->first + Transfers != Keep || !OptSize)
             return At->first + Transfers >= Keep;
-          /* At equal size, moving recurring copies to the loop edges can
-             save execution time. Restrict the tie-break to full-register
-             copies so every placement-dependent cost is accounted for. */
+          // At equal size, moving recurring copies to the loop edges can
+          // save execution time. Restrict the tie-break to full-register
+          // copies so every placement-dependent cost is accounted for.
           double Saved = 0;
           for (const auto &MI : MRI->reg_nodbg_instructions(LI.reg())) {
             if (!Loop->contains(MI.getParent()) || MI.isImplicitDef() ||
@@ -1315,12 +1318,12 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
       SA->getUseBlocks().size() == 1 && SA->getUseSlots().size() <= 64 &&
       RegClassInfo.getNumAllocatableRegs(Super) <=
           RegClassInfo.getNumAllocatableRegs(RC)) {
-    /* A local range can cross a brief pressure peak and then have many uses
-       with a free register. Keep that sequence together instead of asking
-       the spiller to reload every updated value independently. Narrow
-       classes use the constraint splitting below, which can move the value
-       to a broader class between accesses instead of occupying a scarce
-       address register throughout the sequence. */
+    // A local range can cross a brief pressure peak and then have many uses
+    // with a free register. Keep that sequence together instead of asking
+    // the spiller to reload every updated value independently. Narrow
+    // classes use the constraint splitting below, which can move the value
+    // to a broader class between accesses instead of occupying a scarce
+    // address register throughout the sequence.
     unsigned BestUses = 2;
     const auto &Uses = SA->getUseSlots();
     for (MCRegister P : domain(LI.reg())) {
@@ -1364,9 +1367,9 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
   SmallDenseSet<unsigned, 4> LoopIntervals;
   unsigned LocalInterval = 0;
   if (!LoopGroups.empty()) {
-    /* Retain the loop's values across its internal edges. Definitions inside
-       the loop belong to this interval as well; exit transitions publish the
-       reaching value to uses of the complement outside the loop. */
+    // Retain the loop's values across its internal edges, including
+    // definitions in the loop. Exit transitions publish the reaching value to
+    // uses outside the loop.
     SmallPtrSet<MachineBasicBlock *, 16> LoopBlocks;
     llvm::stable_sort(LoopGroups, [](const auto *A, const auto *B) {
       return A->getLoopPredecessor()->getNumber() <
@@ -1376,9 +1379,9 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
     SmallPtrSet<MachineBasicBlock *, 8> LeftExits;
     for (auto *Loop : LoopGroups) {
       auto *Entry = Loop->getLoopPredecessor();
-      /* Sibling loops reached from the same block share the incoming value.
-         One interval avoids overlapping entry copies that would otherwise
-         prevent either loop from using their common primary register. */
+      // Sibling loops reached from the same block share the incoming value.
+      // One interval avoids overlapping entry copies that would otherwise
+      // prevent either loop from using their common primary register.
       if (Entry != OpenEntry) {
         LoopIntervals.insert(SE->openIntv());
         SE->enterIntvAtEnd(*Entry);
@@ -1387,9 +1390,9 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
       }
       LoopBlocks.insert(Entry);
       for (auto *MBB : Loop->blocks()) {
-        /* Publish the reaching value on live exits. A dedicated successor
-           keeps this copy outside the repeated path. Shared exits require
-           a copy before the branch, with overlap preserving the backedge. */
+        // Publish the reaching value on live exits. A dedicated successor
+        // keeps this copy outside the repeated path. Shared exits require
+        // a copy before the branch, with overlap preserving the backedge.
         SlotIndex End = LIS->getMBBEndIdx(MBB).getPrevSlot();
         bool ExitInBlock = false;
         if (LI.liveAt(End))
@@ -1416,11 +1419,10 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
           SlotIndex Leave = SE->leaveIntvBefore(SA->getLastSplitPoint(MBB));
           SE->useIntv(LIS->getMBBStartIdx(MBB), Leave);
           SE->overlapIntv(Leave, End);
-          /* Leave the final slot in the complement. This makes SplitEditor
-             recompute the overlapping live-out value; the loop header's
-             PHI extends the loop interval along the backedge as well.
-             An invariant value has no header PHI, so its loop interval must
-             explicitly cover the live-out slot. */
+          // Leave the final slot in the complement so SplitEditor recomputes
+          // the overlapping live-out value. The loop header's PHI extends the
+          // loop interval along the backedge. An invariant value has no header
+          // PHI, so its loop interval must explicitly cover the live-out slot.
           SlotIndex Header = LIS->getMBBStartIdx(Loop->getHeader());
           if (LI.getVNInfoAt(Header)->def != Header)
             SE->useIntv(End, LIS->getMBBEndIdx(MBB));
@@ -1452,9 +1454,9 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
     SlotIndex End = SE->leaveIntvAfter(LocalLast);
     SE->useIntv(Begin, End);
   } else {
-    // Relax instruction-specific classes: e.g. retain a value in an index
-    // register between accesses that require HL. Splitting is bounded by the
-    // stage, so the complement and reloads cannot recursively split forever.
+    // Split accesses with narrow register constraints from the rest of a
+    // range. A value can then occupy an index register between accesses
+    // requiring HL. Split stages bound recursion for complements and reloads.
     const auto *RC = MRI->getRegClass(LI.reg());
     const auto *Super = TRI->getLargestLegalSuperClass(RC, *MF);
     if (!MainBank && RegClassInfo.getNumAllocatableRegs(Super) <=
@@ -1598,8 +1600,8 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
     if (MainBank && Map[I] != 0)
       MRI->constrainRegClass(Edit.get(I), &Z80::R16RegClass);
   }
-  /* Commit the planned regions before their complements compete for those
-     placements. Boundary copies participate in this final interference check. */
+  // Commit the planned regions before their complements compete for those
+  // placements. Boundary copies participate in this final interference check.
   for (unsigned I = 0; I != Edit.size(); ++I) {
     Register R = Edit.get(I);
     if (!LoopIntervals.contains(Map[I]) &&
@@ -1637,9 +1639,9 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
   // Repair searches still evaluate the full instruction objective themselves.
   if (Candidates.size() > 1)
     accessCosts(LI.reg(), Candidates);
-  /* The spiller may shorten a range by folding its copy into a stack access.
-     Keeping its previous placement on a cost tie preserves the register value
-     available to nearby reloads, which stack forwarding can then reuse. */
+  // The spiller may shorten a range by folding its copy into a stack access.
+  // Keeping its previous placement on a cost tie preserves the register value
+  // available to nearby reloads, which stack forwarding can then reuse.
   MCRegister Previous = PreviousAssignments.lookup(LI.reg());
   llvm::stable_sort(Candidates, [Previous](const auto &A, const auto &B) {
     if (A.first != B.first)
@@ -1691,10 +1693,10 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     const auto *Def = MRI->getUniqueVRegDef(LI.reg());
     if (Def && (Def->getOpcode() == Z80::BANK_LD16ri ||
                 Def->getOpcode() == Z80::LD16ri)) {
-      /* A split constant can survive calls in an alternate pair even when
-         consumers need primary pairs. Compare copies and banked additions
-         with recreating the immediate at each use; reserving a bank register
-         is useful only when it actually saves work. */
+      // A split constant can survive calls in an alternate pair even when
+      // consumers require primary pairs. Use that placement only when its
+      // copies and banked additions cost less than recreating the immediate at
+      // each use.
       bool Bytes = OptSize || ST->hasEZ80Ops(), Eligible = true;
       double Keep = frequency(*Def) * (Bytes ? 5 : 18), Remat = 0;
       for (const auto &Use : MRI->use_nodbg_instructions(LI.reg())) {
@@ -1767,9 +1769,9 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
       }
     }
   }
-  /* A cursor can require HL outside a loop whose accesses also admit BC/DE.
-     Price those regions before accepting repeated indexed accesses, whether
-     calls or overlapping virtual ranges prevent a whole-interval placement. */
+  // A cursor can require HL outside a loop whose accesses also admit BC/DE.
+  // Price those regions before accepting repeated indexed accesses, whether
+  // calls or overlapping virtual ranges prevent a whole-interval placement.
   if (IndexLoopRegions && Free && isIndex(Free) &&
       Stage.lookup(LI.reg()) == 0 && LI.isSpillable() &&
       Z80::A16RegClass.hasSubClassEq(MRI->getRegClass(LI.reg())) &&
@@ -1778,11 +1780,10 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     return MCRegister();
   if (Free)
     return Free;
-  /* Let the remaining original ranges expose their constraints before
-     splitting or spilling an occupied range. A blocker may itself need to
-     split, freeing a placement that would otherwise be lost to an early spill.
-     Ranges with no legal whole-interval placement need splitting immediately;
-     waiting cannot remove their fixed-register or call-mask conflicts. */
+  // Let untouched ranges expose their constraints before splitting or spilling
+  // an occupied range. A blocker may itself split and free a placement. Ranges
+  // with no legal whole-interval placement need immediate splitting because
+  // waiting cannot resolve fixed-register or call-mask conflicts.
   if (!Candidates.empty() && LI.isSpillable() && Stage.lookup(LI.reg()) == 0 &&
       Deferred.insert(LI.reg()).second) {
     NewRegs.push_back(LI.reg());
@@ -1820,9 +1821,9 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     for (Register R : Victims)
       if (VRM->hasPhys(R))
         Matrix->unassign(LIS->getInterval(R));
-    /* Reserve the incoming placement while planning replacement regions for
-       its displaced intervals. Otherwise a loop can select the register that
-       this allocation is about to occupy. */
+    // Reserve the incoming placement while planning replacement regions for
+    // its displaced intervals. Otherwise a loop can select the register that
+    // this allocation is about to occupy.
     Matrix->assign(LI, SpillReg);
     for (Register R : Victims) {
       const auto &Other = LIS->getInterval(R);
@@ -1836,10 +1837,10 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     return SpillReg;
   }
   if (!LI.isSpillable()) {
-    /* A reload can occupy the only index register needed by another reload.
-       Move that short range to a different register by displacing spillable
-       occupants there. The ordinary repair search keeps outside assignments
-       fixed, so it cannot discover this move through an occupied register. */
+    // A reload can occupy the only index register needed by another reload.
+    // Move that short range to a different register by displacing spillable
+    // occupants there. The ordinary repair search keeps outside assignments
+    // fixed, so it cannot discover this move through an occupied register.
     for (const auto &[Cost, P] : Candidates) {
       auto Conflicts = blockers(LI, P);
       if (Conflicts.size() != 1)
@@ -1995,15 +1996,15 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
           Matrix->assign(Other, OldReg);
           return false;
         }
-        /* Splitting reserves the cursor's pair before spill reloads can use it. */
+        // Splitting reserves the cursor's pair before spill reloads can use it.
         LiveRangeEdit Edit(&Other, NewRegs, *MF, *LIS, VRM, this, &DeadRemats);
         spiller().spill(Edit);
         ++NumSpills;
         return true;
       };
-      /* A pair may be occupied by a byte whose next placement is itself
-         occupied. Include the shortest available relocation chain before
-         searching; keep the neighborhood and total search bounded. */
+      // Freeing a pair may require relocating a byte whose destination is also
+      // occupied. Include the shortest available relocation chain within the
+      // neighborhood and search budgets.
       SmallVector<MCRegister, 8> Old;
       SmallVector<SmallVector<std::pair<double, MCRegister>, 12>, 8> Options;
       for (unsigned N = 0; N != Blockers.size(); ++N) {
@@ -2142,7 +2143,7 @@ void Z80RegisterAllocator::refineIndexLoops() {
     Matrix->unassign(LI);
     Matrix->invalidateVirtRegs();
     SmallVector<Register, 8> NewRegs;
-    /* Terminal split stages bound reallocation of these repaired ranges. */
+    // Terminal split stages bound reallocation of these repaired ranges.
     if (split(LI, NewRegs, false, Original, true) ||
         ((isIndex(Original) || Z80::ALT16RegClass.contains(Original)) &&
          RepairAttempts++ < 4 &&
@@ -2250,9 +2251,9 @@ void Z80RegisterAllocator::coalesceCopies() {
       continue;
     Matrix->unassign(DL);
     Matrix->unassign(SL);
-    /* Saving a boundary copy must also pay for the accesses whose register
-       class becomes narrower. In particular, an index-only complement must
-       not pull a loop back out of its cheaper primary-pair placement. */
+    // Saving a boundary copy must also pay for the accesses whose register
+    // class becomes narrower. In particular, an index-only complement must
+    // not pull a loop back out of its cheaper primary-pair placement.
     double BestCost = OriginalCost;
     for (unsigned I : {1u, 0u}) {
       MCRegister P = DCosts[I].second;
@@ -2423,8 +2424,9 @@ void Z80RegisterAllocator::reuseSpillValues() {
 }
 
 void Z80RegisterAllocator::refine() {
-  // Discover connected regions through actual live-unit overlaps and shared
-  // instructions. No quadratic graph or register-choice matrices are built.
+  // Discover connected regions from live-unit overlaps and shared
+  // instructions. Querying existing liveness avoids constructing a quadratic
+  // interference graph.
   SmallVector<Register, 64> Regs;
   DenseMap<Register, unsigned> Index;
   SmallVector<unsigned, 64> Parent;
@@ -2439,8 +2441,8 @@ void Z80RegisterAllocator::refine() {
       Regs.push_back(R);
     }
   }
-  /* Bank transitions couple otherwise independent interference components.
-     Search the complete small leaf before splitting it into components. */
+  // Bank transitions couple otherwise independent interference components.
+  // Search the complete small leaf before splitting it into components.
   if (MF->size() <= 4 && Regs.size() <= 8 &&
       MF->getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion()) {
     search(std::move(Regs), 16384);
@@ -2463,10 +2465,10 @@ void Z80RegisterAllocator::refine() {
       Sizes[RB] += Sizes[RA];
     }
   };
-  // Join the cheap instruction edges first. Components only grow: once one
-  // exceeds the exact-search limit, its outgoing overlap queries cannot make
-  // it eligible again. Small components still query every occupied unit, so
-  // their edges into oversized components are retained.
+  // Join instruction edges before querying overlaps. A component that exceeds
+  // the search limit cannot shrink into eligibility, so skip its outgoing
+  // queries. Small components still query all occupied units to retain edges
+  // into oversized components.
   for (const auto &MBB : *MF)
     for (const auto &MI : MBB) {
       if (MI.isKill() || MI.isImplicitDef() || MI.isDebugInstr())
@@ -2567,10 +2569,10 @@ void Z80RegisterAllocator::refinePlacementRegions() {
     if (Region.size() > 7)
       continue;
     Region.push_back(R);
-    /* Relocating a byte can require moving a second byte before its pair is
-       free. Include those indirect blockers as well as the direct ones.
-       Prefer short relocation chains so the existing search budget can
-       examine the resulting combinations. */
+    // Relocating a byte can require moving a second byte before its pair is
+    // free. Include those indirect blockers as well as the direct ones.
+    // Prefer short relocation chains so the existing search budget can
+    // examine the resulting combinations.
     bool Valid = true;
     for (unsigned N = 0; N != Region.size(); ++N) {
       Register Other = Region[N];
@@ -2638,9 +2640,9 @@ void Z80RegisterAllocator::refineSpillAccesses() {
           Costs.emplace_back(0.0, P);
       if (Costs.size() == 1)
         continue;
-      /* Spilling another range can replace this range's defining copy with
-       * a stack reload. Its old index affinity then understates the scratch
-       * saves needed by the new instruction, even though liveness is valid. */
+      // Spilling another range can replace this range's defining copy with a
+      // stack reload. Recompute its placement cost to include scratch saves
+      // introduced by the reload.
       accessCosts(R, Costs);
       double Best = Costs.front().first;
       MCRegister Chosen = Old;
@@ -2722,9 +2724,9 @@ void Z80RegisterAllocator::refineSpillTransfers() {
           Reload += extraAccessCost(Load, 0, P, OptSize);
           if (isIndex(P))
             Reload += OptSize ? 1 : 4;
-          /* A surviving old placement already forwards through a copy. Only
-           * charge the stack reload when an intervening definition destroys
-           * that value. */
+          // An unchanged placement can already forward the value through a
+          // copy. Charge a stack reload only when an intervening definition
+          // destroys that value.
           if (llvm::none_of(make_range(std::next(Scan), Load.getIterator()),
                             [&](const MachineInstr &Between) {
                               return Defines(Between, Old);

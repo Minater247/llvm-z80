@@ -1,5 +1,4 @@
-//===-- Z80LateCopyPropagation.cpp - Reuse physical byte values
-//------------===//
+//===-- Z80LateCopyPropagation.cpp - Reuse physical byte values ------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -29,6 +28,8 @@ STATISTIC(NumAddressReuses,
 STATISTIC(NumUnusedMoves, "Unused physical Z80 byte moves removed");
 
 namespace {
+/// Track byte identities after pseudo expansion to eliminate redundant
+/// copies and reuse equivalent address registers within each block.
 class Z80LateCopyPropagation final : public MachineFunctionPass {
 public:
   static char ID;
@@ -142,10 +143,10 @@ bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
           continue;
         }
         // An indexed byte access can use an identical primary pair directly.
-        // BC and DE address only accumulator loads/stores; HL addresses every
-        // general byte register. Keep the memory operation and its ordering in
-        // place. The byte identities prove only 16-bit addresses, so ADL mode
-        // retains its original address register.
+        // BC and DE address only accumulator accesses, while HL addresses
+        // every general byte register. Preserve memory-operation order. The
+        // byte identities prove only 16-bit addresses, so ADL mode retains its
+        // original address register.
         if (ST.is16Bit()) {
           bool Load =
               Opc == Z80::LD8ap || Opc == Z80::LD8gp || Opc == Z80::LD8go;
@@ -194,11 +195,10 @@ bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
         }
       }
       if (AddressChanged) {
-        // A reused address can leave the index-byte copies unused. Start with
-        // every byte live at the block exit, preserving successor and ABI
-        // state. Only explicit definitions kill liveness here: implicit
-        // full-pair defs on expanded byte copies describe liveness rather than
-        // hardware writes.
+        // A reused address can leave index-byte copies unused. Treat every
+        // byte as live at block exit to preserve successor and ABI state. Only
+        // explicit definitions kill liveness because implicit full-pair
+        // definitions on expanded copies do not write additional bytes.
         unsigned Live = (1u << Values.size()) - 1;
         for (auto I = MBB.end(); I != MBB.begin();) {
           auto &MI = *--I;
