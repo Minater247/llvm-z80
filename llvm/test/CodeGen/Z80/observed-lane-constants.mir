@@ -1,0 +1,46 @@
+# RUN: llc -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: %python %S/Inputs/observed-lane-constants.py llc %s %t.dir
+--- |
+  target triple = "z80"
+  define i8 @lane_result(i8 %run) { ret i8 0 }
+...
+---
+name: lane_result
+tracksRegLiveness: true
+selected: true
+# CHECK-LABEL: name: lane_result
+# CHECK: [[HIGH:%[0-9]+]]:r8 = LD8ri 0
+# CHECK: bb.3:
+# CHECK: [[HIGH]]:r8 = LD8ri 1
+# CHECK: bb.4:
+# CHECK: $a = COPY [[HIGH]]
+body: |
+  bb.0:
+    successors: %bb.1, %bb.4
+    liveins: $e
+    %1:g8 = COPY $e
+    undef %0.sub_high:r16 = LD8ri 0
+    BIT8gb %1, 0, implicit-def $f
+    JQCC %bb.4, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2
+    %0.sub_low:r16 = COPY %0.sub_high
+    %2:r8 = LD8ri 3
+    JQ %bb.2
+  bb.2:
+    successors: %bb.2, %bb.3
+    LD16mr 16384, %0
+    %0.sub_low:r16 = INC8r %0.sub_low, implicit-def dead $f
+    %2:r8 = DEC8r %2, implicit-def $f
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.3
+  bb.3:
+    successors: %bb.4
+    LD16mr 16386, %0
+    undef %0.sub_high:r16 = LD8ri 1
+    JQ %bb.4
+  bb.4:
+    $a = COPY %0.sub_high
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...

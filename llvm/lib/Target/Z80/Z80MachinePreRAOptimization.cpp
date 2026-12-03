@@ -1476,6 +1476,43 @@ static bool trimOverwrittenCopyLanes(MachineFunction &MF) {
   return Changed;
 }
 
+/// Return whether a whole-word use may observe this lane definition.
+/// Exhausting the bounded search conservatively counts as an observation.
+static bool hasFollowingWordUse(const MachineInstr &Def, Register R, unsigned Sub) {
+  SmallVector<std::pair<const MachineBasicBlock *,
+                        MachineBasicBlock::const_instr_iterator>, 8> Work;
+  SmallPtrSet<const MachineBasicBlock *, 16> Seen;
+  Work.emplace_back(Def.getParent(), std::next(Def.getIterator()));
+  unsigned Budget = 256;
+  while (!Work.empty()) {
+    auto [MBB, It] = Work.pop_back_val();
+    bool Overwritten = false;
+    for (; It != MBB->instr_end(); ++It) {
+      if (!Budget--)
+        return true;
+      for (const auto &MO : It->operands()) {
+        if (!MO.isReg() || MO.getReg() != R)
+          continue;
+        if (MO.isUse() && !MO.getSubReg() && !MO.isUndef())
+          return true;
+        Overwritten |= MO.isDef() &&
+                       (!MO.getSubReg() || MO.getSubReg() == Sub);
+      }
+      if (Overwritten)
+        break;
+    }
+    if (Overwritten)
+      continue;
+    for (auto *Succ : MBB->successors())
+      if (Seen.insert(Succ).second) {
+        if (Seen.size() > 16)
+          return true;
+        Work.emplace_back(Succ, Succ->instr_begin());
+      }
+  }
+  return false;
+}
+
 /// Allocate independently changing byte lanes between word uses. The selected
 /// stable lane can hold a constant or a value defined once across blocks;
 /// constants are rematerialized at their uses. Word definitions update both
@@ -1533,7 +1570,7 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
     Constants[Key] = Value;
     return Value;
   };
-  SmallVector<std::pair<Register, std::optional<int64_t>>, 16> Candidates;
+  SmallVector<std::tuple<Register, std::optional<int64_t>, bool>, 16> Candidates;
   for (unsigned I = 0; I != MRI.getNumVirtRegs(); ++I) {
     Register R = Register::index2VirtReg(I);
     if (MRI.reg_nodbg_empty(R) ||
@@ -1581,6 +1618,29 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
         Eligible = false;
       else
         ++WholeDefs;
+    }
+    bool ObservedStable = false;
+    if (!StableValue && StableDefs > 1 && !WholeDefs) {
+      for (const auto &MO : MRI.def_operands(R)) {
+        if (MO.getSubReg() != StableSub ||
+            !hasFollowingWordUse(*MO.getParent(), R, StableSub))
+          continue;
+        const auto &Def = *MO.getParent();
+        std::optional<int64_t> Value;
+        if (Def.getOpcode() == Z80::LD8r0)
+          Value = 0;
+        else if (Def.getOpcode() == Z80::LD8ri && Def.getOperand(1).isImm())
+          Value = Def.getOperand(1).getImm() & 255;
+        else if (Def.isCopy() && !Def.getOperand(1).isUndef())
+          Value = Constant(Constant, Def.getOperand(1).getReg(),
+                           Def.getOperand(1).getSubReg(), 0);
+        if (!Value || (StableValue && *StableValue != *Value)) {
+          StableValue.reset();
+          break;
+        }
+        StableValue = Value;
+      }
+      ObservedStable = StableValue.has_value();
     }
     if (!Eligible || !VariableDefs ||
         (!StableValue && (StableDefs != 1 || VariableDefs < 2)))
@@ -1652,9 +1712,9 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
           Z80::I16RegClass.hasSubClassEq(MRI.getRegClass(R)))))
       Profitable = false;
     if (Eligible && VariableDefs && FullUses && Profitable)
-      Candidates.emplace_back(R, StableValue);
+      Candidates.emplace_back(R, StableValue, ObservedStable);
   }
-  for (auto [R, StableValue] : Candidates) {
+  for (auto [R, StableValue, ObservedStable] : Candidates) {
     const auto *RC = MRI.getRegClass(R);
     bool IndexedAddress = StableValue && Z80::I16RegClass.hasSubClassEq(RC);
     /* Coalescing can tie one shared byte to unrelated variable-byte
@@ -1708,7 +1768,8 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
                 continue;
               Boundary |= MO.isDef() && !MO.getSubReg();
               Boundary |=
-                  !StableValue && MO.isDef() && MO.getSubReg() == StableSub;
+                  (!StableValue || ObservedStable) && MO.isDef() &&
+                  MO.getSubReg() == StableSub;
               WholeUse |= MO.isUse() && !MO.getSubReg();
               VariableDef |= MO.isDef() && MO.getSubReg() == VariableSub;
               VariableUse |= MO.isUse() && !MO.isUndef() &&
@@ -1871,7 +1932,7 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
     MRI.recomputeRegClass(Variable);
     SmallVector<MachineInstr *, 16> ConstantCopies;
     for (auto &MI : MRI.use_nodbg_instructions(Stable)) {
-      if (!StableValue || !MI.isCopy())
+      if (!StableValue || ObservedStable || !MI.isCopy())
         continue;
       const auto &Dst = MI.getOperand(0);
       Register D = Dst.getReg();
