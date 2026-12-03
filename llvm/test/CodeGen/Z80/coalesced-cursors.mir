@@ -1,0 +1,25 @@
+# RUN: llc -start-before=z80-regalloc -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: %python %S/Inputs/coalesced-cursors.py llc %s %t.dir
+# CHECK-LABEL: equal_cursors:
+# CHECK: ld a, (de)
+# CHECK-NEXT: ld (de), a
+# CHECK-NEXT: inc de
+# CHECK-NEXT: ld a, (de)
+--- |
+  target triple = "z80"
+  define i8 @equal_cursors(i16 %p) { ret i8 0 }
+...
+---
+name: equal_cursors
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de
+    %0:r16 = COPY $de
+    %1:r16 = COPY %0
+    $a = LD8ap %0 :: (load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %1:r16 = INC16r %1
+    $a = LD8ap %1 :: (load (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...

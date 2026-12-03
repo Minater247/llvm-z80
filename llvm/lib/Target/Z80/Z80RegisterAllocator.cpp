@@ -396,7 +396,7 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
                    Register IgnoreCopiesTo = Register()) const;
   SmallVector<Register, 8> blockers(const LiveInterval &LI, MCRegister P);
   bool search(SmallVector<Register, 8> Regs, unsigned Budget,
-              Register Pending = Register());
+              Register Pending = Register(), bool PreservePrimaryPairs = false);
   bool split(const LiveInterval &LI, SmallVectorImpl<Register> &NewRegs,
              bool MainBank = false, MCRegister IndexCandidate = MCRegister(),
              bool Refining = false);
@@ -410,7 +410,7 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   void refineSpillAccesses();
   void refineSpillTransfers();
   void reuseSpillValues();
-  void coalesceSplits();
+  void coalesceCopies();
   MCRegister selectOrSplit(const LiveInterval &LI,
                            SmallVectorImpl<Register> &NewRegs) override;
 
@@ -573,7 +573,8 @@ SmallVector<Register, 8> Z80RegisterAllocator::blockers(const LiveInterval &LI,
 // Pending, if present, is the new interval being allocated. All other ranges
 // have a feasible assignment, restored if the search fails or hits its limit.
 bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
-                                  unsigned Budget, Register Pending) {
+                                  unsigned Budget, Register Pending,
+                                  bool PreservePrimaryPairs) {
   if (!RemainingStates || Regs.empty() || Regs.size() > 8)
     return false;
   Budget = std::min(Budget, RemainingStates);
@@ -612,7 +613,9 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
     if (N.Original)
       N.Domain.push_back(N.Original);
     for (MCRegister P : domain(N.R))
-      if (P != N.Original && Available(N.R, P))
+      if (P != N.Original && Available(N.R, P) &&
+          (!PreservePrimaryPairs || !Z80::G16RegClass.contains(N.Original) ||
+           Z80::G16RegClass.contains(P)))
         N.Domain.push_back(P);
   }
   // Propagate forced placements before building the instruction objective.
@@ -2097,7 +2100,7 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
 void Z80RegisterAllocator::refineIndexLoops() {
   if (!IndexLoopRegions || SA->Loops.empty())
     return;
-  SmallVector<Register, 16> Candidates;
+  SmallVector<std::pair<double, Register>, 16> Candidates;
   for (unsigned I = 0; I != MRI->getNumVirtRegs(); ++I) {
     Register R = Register::index2VirtReg(I);
     if (VRM->hasPhys(R) &&
@@ -2119,12 +2122,26 @@ void Z80RegisterAllocator::refineIndexLoops() {
                                .getReg();
           return Other.isPhysical() && Z80::G16RegClass.contains(Other) &&
                  Other != VRM->getPhys(R);
-        }))
-      Candidates.push_back(R);
+        })) {
+      double Cost = 0;
+      MCRegister P = VRM->getPhys(R);
+      for (const auto &MI : MRI->reg_nodbg_instructions(R)) {
+        if (!MI.mayLoadOrStore() || !SA->Loops.getLoopFor(MI.getParent()))
+          continue;
+        for (unsigned Op = 0; Op != MI.getNumExplicitOperands(); ++Op)
+          if (MI.getOperand(Op).isReg() && MI.getOperand(Op).getReg() == R)
+            Cost += frequency(MI) *
+                    extraAccessCost(MI, Op, P, OptSize || ST->hasEZ80Ops());
+      }
+      Candidates.emplace_back(Cost, R);
+    }
   }
+  llvm::stable_sort(Candidates, [](const auto &A, const auto &B) {
+    return A.first > B.first;
+  });
   bool Changed = false;
   unsigned RepairAttempts = 0;
-  for (Register R : Candidates) {
+  for (auto [Cost, R] : Candidates) {
     if (!VRM->hasPhys(R) || !LIS->hasInterval(R) || LIS->getInterval(R).empty())
       continue;
     auto &LI = LIS->getInterval(R);
@@ -2152,10 +2169,8 @@ void Z80RegisterAllocator::refineIndexLoops() {
   }
 }
 
-// SplitEditor can leave overlapping copies of the same value at a loop edge.
-// Reunite full-register siblings when every overlapping value is connected by
-// an identity copy. Ordinary interference checks alone cannot coalesce these.
-void Z80RegisterAllocator::coalesceSplits() {
+/// Merge full-register copies whose overlapping values are equal.
+void Z80RegisterAllocator::coalesceCopies() {
   SmallVector<std::pair<Register, Register>, 16> Copies;
   for (const auto &MBB : *MF)
     for (const auto &MI : MBB)
@@ -2173,7 +2188,7 @@ void Z80RegisterAllocator::coalesceSplits() {
     D = Representative(D);
     S = Representative(S);
     if (!D.isVirtual() || !S.isVirtual() || D == S || !VRM->hasPhys(D) ||
-        !VRM->hasPhys(S) || VRM->getOriginal(D) != VRM->getOriginal(S))
+        !VRM->hasPhys(S))
       continue;
     auto &DL = LIS->getInterval(D), &SL = LIS->getInterval(S);
     /* Whole-register value equality also proves lane equality. Recompute
@@ -2288,10 +2303,20 @@ void Z80RegisterAllocator::coalesceSplits() {
     LIS->removeInterval(S);
     MRI->clearKillFlags(D);
     auto &Joined = LIS->createAndComputeVirtRegInterval(D);
+    SmallVector<LiveInterval *, 4> Components;
+    LIS->splitSeparateComponents(Joined, Components);
+    VRM->grow();
     Matrix->invalidateVirtRegs();
     Matrix->assign(Joined, Chosen);
-    getAnalysis<LiveDebugVariablesWrapperLegacy>().getLDV().splitRegister(
-        S, {D}, *LIS);
+    SmallVector<Register, 4> JoinedRegs{D};
+    for (auto *Component : Components) {
+      Matrix->assign(*Component, Chosen);
+      JoinedRegs.push_back(Component->reg());
+    }
+    auto &LDV = getAnalysis<LiveDebugVariablesWrapperLegacy>().getLDV();
+    LDV.splitRegister(S, JoinedRegs, *LIS);
+    if (!Components.empty())
+      LDV.splitRegister(D, JoinedRegs, *LIS);
   }
 }
 
@@ -2519,7 +2544,7 @@ void Z80RegisterAllocator::refinePlacementRegions() {
              Z80::G16RegClass.contains(VRM->getPhys(Other)) &&
              VRM->getPhys(Other) != Current;
     });
-    if (!Z80::I16RegClass.contains(Current) &&
+    if (!isIndex(Current) &&
         !Z80::ALT16RegClass.contains(Current) && !PairCopy)
       continue;
     const auto &LI = LIS->getInterval(R);
@@ -2537,7 +2562,8 @@ void Z80RegisterAllocator::refinePlacementRegions() {
       continue;
     double Original = At->first;
     for (auto [Cost, P] : Costs)
-      if (Cost + 1e-6 < Original && Z80::G16RegClass.contains(P))
+      if (Cost + 1e-6 < Original &&
+          (Z80::G16RegClass.contains(P) || Z80::G8RegClass.contains(P)))
         Proposals.push_back({R, P, Original - Cost});
   }
   llvm::stable_sort(Proposals, [](const Proposal &A, const Proposal &B) {
@@ -2599,7 +2625,8 @@ void Z80RegisterAllocator::refinePlacementRegions() {
     }
     if (Valid) {
       ++Attempts;
-      search(std::move(Region), 512);
+      search(std::move(Region), 512, Register(),
+             Z80::I8RegClass.contains(VRM->getPhys(R)));
     }
   }
 }
@@ -2830,7 +2857,8 @@ bool Z80RegisterAllocator::runOnMachineFunction(MachineFunction &Func) {
   allocatePhysRegs();
   refineIndexLoops();
   postOptimization();
-  coalesceSplits();
+  refineSpillAccesses();
+  coalesceCopies();
   if (RemainingStates)
     refine();
   if (RemainingStates)
