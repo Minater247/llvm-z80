@@ -54,7 +54,7 @@ body: |
         path = work / (triple + '.mir')
         path.write_text(mir)
         asm = subprocess.check_output([args.llc, '-mattr=+alternate-regs,+undoc',
-                                       '-start-after=prologepilog', str(path), '-o', '-'], text=True)
+                                       '-start-after=prolog-epilog', str(path), '-o', '-'], text=True)
         bodies = re.findall(r'^f\d+:.*?^\s*\.size', asm, re.M | re.S)
         assert len(bodies) == len(cases)
         for (save, width, reg, alt, clobber_flags, scratch), body in zip(cases, bodies):

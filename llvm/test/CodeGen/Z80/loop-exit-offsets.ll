@@ -1,4 +1,4 @@
-; RUN: llc -O2 -disable-lsr -verify-machineinstrs -stop-before=irtranslator %s -o - | FileCheck %s
+; RUN: llc -O2 -disable-lsr -verify-machineinstrs -stop-before=ir-translator %s -o - | FileCheck %s
 ; RUN: %python %S/Inputs/loop-exit-offsets.py llc %s
 ; CHECK: cursor.end
 ; CHECK: cursor.exit = phi i16

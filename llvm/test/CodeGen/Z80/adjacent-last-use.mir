@@ -1,4 +1,4 @@
-# RUN: llc -mtriple=z80 -run-pass=postrapseudos -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mtriple=z80 -run-pass=post-ra-pseudos -verify-machineinstrs %s -o - | FileCheck %s
 --- |
   target triple = "z80"
   define void @temporary() { ret void }

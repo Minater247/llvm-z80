@@ -77,7 +77,7 @@ public:
   }
 
 private:
-  bool setCPU(const std::string &Name) override;
+  bool setCPU(StringRef Name) override;
   bool
   initFeatureMap(llvm::StringMap<bool> &Features, DiagnosticsEngine &Diags,
                  StringRef CPU,
@@ -110,7 +110,7 @@ public:
   }
 
 private:
-  bool setCPU(const std::string &Name) override;
+  bool setCPU(StringRef Name) override;
   void getTargetDefines(const LangOptions &Opts,
                         MacroBuilder &Builder) const override;
   llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override;

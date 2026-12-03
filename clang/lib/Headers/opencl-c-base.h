@@ -20,6 +20,13 @@
 #define __opencl_subgroup_builtins 1
 #endif
 
+#if defined(cl_khr_depth_images) || defined(__OPENCL_CPP_VERSION__) ||         \
+    (__OPENCL_C_VERSION__ >= CL_VERSION_2_0)
+// Internal feature macro to provide depth image builtins.
+#define __opencl_depth_image_builtins 1
+#endif // defined(cl_khr_depth_images) || defined(__OPENCL_CPP_VERSION__) ||
+       // (__OPENCL_C_VERSION__ >= CL_VERSION_2_0)
+
 // built-in scalar data types:
 
 /**
@@ -178,7 +185,16 @@ typedef double double16 __attribute__((ext_vector_type(16)));
 #define NAN as_float(INT_MAX)
 
 #define FP_ILOGB0    INT_MIN
+
+/**
+ * The OpenCL C spec allows the implementation to choose the value of the
+ * FP_ILOGBNAN macro between INT_MIN and INT_MAX.
+ */
+#ifdef __OPENCL_FP_ILOGBNAN_MIN
+#define FP_ILOGBNAN  INT_MIN
+#else
 #define FP_ILOGBNAN  INT_MAX
+#endif
 
 #define FLT_DIG 6
 #define FLT_MANT_DIG 24
@@ -615,6 +631,28 @@ CLINKAGE int printf(__constant const char *st, ...)
 
 #undef CLINKAGE
 #endif
+
+#if defined(cl_khr_cooperative_matrix)
+typedef enum coop_matrix_operands_t {
+  CLK_COOPERATIVE_MATRIX_OPERAND_NONE = 0,
+  CLK_COOPERATIVE_MATRIX_OPERAND_MATRIX_A_SIGNED = 0x1,
+  CLK_COOPERATIVE_MATRIX_OPERAND_MATRIX_B_SIGNED = 0x2,
+  CLK_COOPERATIVE_MATRIX_OPERAND_MATRIX_C_SIGNED = 0x4,
+  CLK_COOPERATIVE_MATRIX_OPERAND_MATRIX_RESULT_SIGNED = 0x8,
+  CLK_COOPERATIVE_MATRIX_OPERAND_SATURATING_ACCUMULATION = 0x10
+} coop_matrix_operands_t;
+
+typedef enum coop_matrix_use_t {
+  CLK_COOPERATIVE_MATRIX_A = 0,
+  CLK_COOPERATIVE_MATRIX_B = 1,
+  CLK_COOPERATIVE_MATRIX_ACCUMULATOR = 2
+} coop_matrix_use_t;
+
+typedef enum coop_matrix_layout_t {
+  CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR = 0,
+  CLK_COOPERATIVE_MATRIX_LAYOUT_COLUMN_MAJOR = 1
+} coop_matrix_layout_t;
+#endif // defined(cl_khr_cooperative_matrix)
 
 #ifdef cl_intel_device_side_avc_motion_estimation
 

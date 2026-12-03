@@ -127,7 +127,7 @@ bool Z80IncrementalLoadingPass::runOnMachineFunction(MachineFunction &MF)
           MIB.buildInstr(Z80::ADD16ao)
               .addDef(HL)
               .addUse(HL)
-              .addUse(r2, isR2Kill ? RegState::Kill : 0);
+              .addUse(r2, isR2Kill ? RegState::Kill : RegState::NoFlags);
           MIB.buildInstr(Z80::EX16DE);
           MII = EX0->getIterator();
           MI0.eraseFromParent();

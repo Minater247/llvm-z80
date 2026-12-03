@@ -62,7 +62,7 @@ struct Z80OutgoingValueHandler : public CallLowering::OutgoingValueHandler {
   }
 
   void assignValueToReg(Register ValVReg, Register PhysReg,
-                        const CCValAssign &VA) override {
+                        const CCValAssign &VA, ISD::ArgFlagsTy Flags) override {
     MIB.addReg(PhysReg, RegState::Implicit);
     MIRBuilder.buildCopy(PhysReg, ValVReg);
   }
@@ -85,7 +85,7 @@ struct Z80OutgoingValueHandler : public CallLowering::OutgoingValueHandler {
               .getReg(0);
       CCValAssign VA = CCValAssign::getReg(~0, VT, Is24Bit ? Z80::UIY : Z80::IY,
                                            VT, CCValAssign::Full);
-      assignValueToReg(FlagsReg, VA.getLocReg(), VA);
+      assignValueToReg(FlagsReg, VA.getLocReg(), VA, {});
     }
     if (MRI.use_empty(SPRegCopy))
       MRI.getVRegDef(SPRegCopy)->eraseFromParent();
@@ -125,11 +125,11 @@ struct CallArgHandler : public Z80OutgoingValueHandler {
         StackPushes(MIRBuilder.getInsertPt()), RegCopies(StackPushes) {}
 
   void assignValueToReg(Register ValVReg, Register PhysReg,
-                        const CCValAssign &VA) override {
+                        const CCValAssign &VA, ISD::ArgFlagsTy Flags) override {
     auto SaveInsertPt = std::prev(MIRBuilder.getInsertPt());
     --StackPushes;
     MIRBuilder.setInsertPt(MIRBuilder.getMBB(), RegCopies);
-    Z80OutgoingValueHandler::assignValueToReg(ValVReg, PhysReg, VA);
+    Z80OutgoingValueHandler::assignValueToReg(ValVReg, PhysReg, VA, Flags);
     ++StackPushes;
     MIRBuilder.setInsertPt(MIRBuilder.getMBB(), std::next(SaveInsertPt));
   }
@@ -226,7 +226,7 @@ struct Z80IncomingValueHandler : public CallLowering::IncomingValueHandler {
   }
 
   void assignValueToReg(Register ValVReg, Register PhysReg,
-                        const CCValAssign &VA) override {
+                        const CCValAssign &VA, ISD::ArgFlagsTy Flags) override {
     markPhysRegUsed(PhysReg);
     MIRBuilder.buildCopy(ValVReg, PhysReg);
   }
@@ -829,7 +829,7 @@ bool Z80CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
   bool Is24Bit = STI.is24Bit();
   auto MIB = MIRBuilder.buildInstrNoInsert(
       StringSwitch<unsigned>(F.getFnAttribute("interrupt").getValueAsString())
-          .Cases("Generic", "Nested", Z80::EI_RETI)
+          .Cases({"Generic", "Nested"}, Z80::EI_RETI)
           .Case("NMI", Is24Bit ? Z80::RETN24 : Z80::RETN16)
           .Default(Is24Bit ? Z80::RET24 : Z80::RET16));
 

@@ -1,6 +1,6 @@
 # RUN: llc -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
-# RUN: llc -run-pass=z80-machine-prera-opt,z80-prepare-live-ranges,z80-regalloc,virtregrewriter -verify-machineinstrs %s -o /dev/null
-# RUN: llc -run-pass=z80-machine-prera-opt,z80-prepare-live-ranges,greedy,virtregrewriter -verify-machineinstrs %s -o /dev/null
+# RUN: llc -run-pass=z80-machine-prera-opt,z80-prepare-live-ranges,z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o /dev/null
+# RUN: llc -run-pass=z80-machine-prera-opt,z80-prepare-live-ranges,greedy,virt-reg-rewriter -verify-machineinstrs %s -o /dev/null
 # RUN: llc -start-before=z80-machine-prera-opt -verify-machineinstrs %s -o %t.s
 # RUN: %python %S/Inputs/cursor-values.py %t.s cursor_tail
 # RUN: %python %S/Inputs/cursor-values.py %t.s live_out_pair

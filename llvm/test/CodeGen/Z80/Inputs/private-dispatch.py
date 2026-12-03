@@ -22,7 +22,7 @@ for allocator in ('z80', 'greedy'):
                      '-z80-cache-private-memory='+str(cached).lower(),
                      '-verify-machineinstrs', source]
             prepared = directory / f'{allocator}-{bank}-{cached}.mir'
-            subprocess.run([*flags, '-stop-before=irtranslator', '-o', str(prepared)], check=True)
+            subprocess.run([*flags, '-stop-before=ir-translator', '-o', str(prepared)], check=True)
             text = prepared.read_text()
             assert ('private.slot' in text) == cached
             if cached:

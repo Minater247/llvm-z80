@@ -34,7 +34,7 @@ using namespace MIPatternMatch;
 
 Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
                                    const Z80TargetMachine &TM)
-    : Subtarget(STI), TM(TM) {
+    : Subtarget(STI) {
   using namespace LegalityPredicates;
   using namespace LegalizeMutations;
 
@@ -277,9 +277,6 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
       .maxScalarIf(IsSpecificType(1, p[0]), 0, sMax)
       .maxScalarIf(IsSpecificType(1, p[1]), 0, sOther)
       .maxScalar(0, s8);
-  for (unsigned MemOp : {G_LOAD, G_STORE})
-    getLegacyLegalizerInfo().setLegalizeScalarToDifferentSizeStrategy(
-      MemOp, 0, LegacyLegalizerInfo::widenToLargerTypesAndNarrowToLargest);
 
   getActionDefinitionsBuilder(
       {G_FRAME_INDEX, G_GLOBAL_VALUE, G_BRINDIRECT, G_JUMP_TABLE})
@@ -294,6 +291,8 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
 
   getActionDefinitionsBuilder(G_FCMP)
       .customForCartesianProduct({s1}, {s32, s64});
+
+  getActionDefinitionsBuilder(G_BR).alwaysLegal();
 
   getActionDefinitionsBuilder(G_BRCOND)
       .legalFor({s1});
@@ -316,7 +315,7 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
 
   getActionDefinitionsBuilder(G_SADDSAT).legalFor({s8}).lower();
 
-  getActionDefinitionsBuilder({G_CTTZ, G_CTTZ_ZERO_UNDEF, G_CTLZ_ZERO_UNDEF})
+  getActionDefinitionsBuilder({G_CTTZ, G_CTTZ_ZERO_POISON, G_CTLZ_ZERO_POISON})
       .lowerForCartesianProduct({s8}, LegalLibcallScalars)
       .clampScalar(0, s8, s8);
 
@@ -337,7 +336,6 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
       .libcallFor(LegalLibcallScalars)
       .clampScalar(0, s8, s64);
 
-  getLegacyLegalizerInfo().computeTables();
   verify(*STI.getInstrInfo());
 }
 
@@ -561,8 +559,8 @@ Z80LegalizerInfo::legalizeAddSub(LegalizerHelper &Helper, MachineInstr &MI,
     CallLowering::ArgInfo ResultInfo({DstReg}, Ty, 0);
     SmallVector<CallLowering::ArgInfo, 1> ArgInfos;
     ArgInfos.emplace_back(ArrayRef<Register>{LHSReg}, Ty, 0);
-    auto Result = createLibcall(Helper.MIRBuilder, Libcall, ResultInfo,
-                  ArgInfos, LocObserver, &MI);
+    auto Result =
+        Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
     MI.eraseFromParent();
     return Result;
   }
@@ -645,8 +643,8 @@ Z80LegalizerInfo::legalizeBitwise(LegalizerHelper &Helper, MachineInstr &MI,
     CallLowering::ArgInfo ResultInfo({DstReg}, Ty, 0);
     SmallVector<CallLowering::ArgInfo, 1> ArgInfos;
     ArgInfos.emplace_back(ArrayRef<Register>{LHSReg}, Ty, 0);
-    auto Result = createLibcall(Helper.MIRBuilder, Libcall, ResultInfo,
-                  ArgInfos, LocObserver, &MI);
+    auto Result =
+        Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
     MI.eraseFromParent();
     return Result;
   }
@@ -667,8 +665,8 @@ Z80LegalizerInfo::legalizeBitwise(LegalizerHelper &Helper, MachineInstr &MI,
                 0);
     ArgInfos.emplace_back(ArrayRef<Register>{MI.getOperand(2).getReg()}, Ty,
                 1);
-    auto Result = createLibcall(Helper.MIRBuilder, Libcall, ResultInfo,
-                  ArgInfos, LocObserver, &MI);
+    auto Result =
+        Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
     MI.eraseFromParent();
     return Result;
   }
@@ -985,8 +983,8 @@ Z80LegalizerInfo::legalizeCompare(LegalizerHelper &Helper,
     ArgInfos.emplace_back(ArrayRef<Register>{LHSReg}, Ty, 0);
     if (!ZeroRHS)
       ArgInfos.emplace_back(ArrayRef<Register>{RHSReg}, Ty, 1);
-    auto Result = createLibcall(MIRBuilder, Libcall, FlagsArg, ArgInfos,
-                                LocObserver, &MI);
+    auto Result =
+        Helper.createLibcall(Libcall, FlagsArg, ArgInfos, LocObserver, &MI);
     if (Result != LegalizerHelper::Legalized)
       return Result;
     MIRBuilder.buildCopy(Register(Z80::F), FlagsReg);
@@ -1105,7 +1103,7 @@ Z80LegalizerInfo::legalizeFixedDivide(LegalizerHelper &Helper,
                 MIRBuilder.buildConstant(OpTy, Shift - Signed),
                 MIRBuilder.buildAdd(
                     OpTy,
-                    MIRBuilder.buildInstr(G_CTLZ_ZERO_UNDEF, {OpTy}, {PosReg}),
+                    MIRBuilder.buildInstr(G_CTLZ_ZERO_POISON, {OpTy}, {PosReg}),
                     MIRBuilder.buildConstant(OpTy, -Signed)))
             .getReg(0);
     Register ShiftReg = MIRBuilder.buildConstant(OpTy, Shift).getReg(0);
@@ -1242,8 +1240,8 @@ Z80LegalizerInfo::legalizeCtlz(LegalizerHelper &Helper, MachineInstr &MI,
   SmallVector<CallLowering::ArgInfo, 1> ArgInfos;
   ArgInfos.emplace_back(ArrayRef<Register>{SrcReg},
                         IntegerType::get(Ctx, SrcSize), 0);
-  auto Result = createLibcall(MIRBuilder, Libcall, ResultInfo, ArgInfos,
-                              LocObserver, &MI);
+  auto Result =
+      Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
   MI.eraseFromParent();
   return Result;
 }
@@ -1310,7 +1308,7 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
               (StoreMMO->getFlags() & ~MachineMemOperand::MOStore) |
                   MachineMemOperand::MOLoad,
               StoreMMO->getMemoryType(), StoreMMO->getAlign(),
-              StoreMMO->getAAInfo(), StoreMMO->getRanges(),
+              MMOMetadata(StoreMMO->getAAInfo(), StoreMMO->getRanges()),
               StoreMMO->getSyncScopeID(), StoreMMO->getSuccessOrdering(),
               StoreMMO->getFailureOrdering());
           auto One = MIRBuilder.buildConstant(LenTy, 1);
@@ -1530,7 +1528,7 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
     return LegalizerHelper::Legalized;
   }
   MOI->setReg(LenReg);
-  auto Result = createMemLibcall(MIRBuilder, MRI, MI, LocObserver);
+  auto Result = Helper.createMemLibcall(MRI, MI, LocObserver);
   MI.eraseFromParent();
   return Result;
 }

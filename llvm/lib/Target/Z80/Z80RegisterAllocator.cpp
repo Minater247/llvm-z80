@@ -371,7 +371,7 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   SmallVector<MCRegister, 12> domain(
       Register R, const TargetRegisterClass *RC = nullptr) const {
     SmallVector<MCRegister, 12> Result;
-    for (MCRegister P : RegClassInfo.getOrder(RC ? RC : MRI->getRegClass(R))) {
+    for (MCRegister P : RegClassInfo->getOrder(RC ? RC : MRI->getRegClass(R))) {
       // Reserve the coordinated channel for state lifetimes. An unrelated
       // local placement can otherwise force transfers at every nested call.
       if (HasStateBank && !StateValues.contains(R) &&
@@ -1316,8 +1316,8 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
   const auto *Super = TRI->getLargestLegalSuperClass(RC, *MF);
   if (!MainBank && LoopGroups.empty() && !AcrossCall &&
       SA->getUseBlocks().size() == 1 && SA->getUseSlots().size() <= 64 &&
-      RegClassInfo.getNumAllocatableRegs(Super) <=
-          RegClassInfo.getNumAllocatableRegs(RC)) {
+      RegClassInfo->getNumAllocatableRegs(Super) <=
+          RegClassInfo->getNumAllocatableRegs(RC)) {
     // A local range can cross a brief pressure peak and then have many uses
     // with a free register. Keep that sequence together instead of asking
     // the spiller to reload every updated value independently. Narrow
@@ -1459,8 +1459,8 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
     // requiring HL. Split stages bound recursion for complements and reloads.
     const auto *RC = MRI->getRegClass(LI.reg());
     const auto *Super = TRI->getLargestLegalSuperClass(RC, *MF);
-    if (!MainBank && RegClassInfo.getNumAllocatableRegs(Super) <=
-                         RegClassInfo.getNumAllocatableRegs(RC))
+    if (!MainBank && RegClassInfo->getNumAllocatableRegs(Super) <=
+                         RegClassInfo->getNumAllocatableRegs(RC))
       return false;
     S = 1;
     SlotIndex First, Last;
@@ -1527,8 +1527,8 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
       }
 
       if (!MainBank && !PairedWordStore && Constraint &&
-          RegClassInfo.getNumAllocatableRegs(Constraint) ==
-              RegClassInfo.getNumAllocatableRegs(Super))
+          RegClassInfo->getNumAllocatableRegs(Constraint) ==
+              RegClassInfo->getNumAllocatableRegs(Super))
         continue;
       if (MI == Previous) {
         Last = Use;
@@ -1536,7 +1536,7 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
       }
       SmallVector<MCRegister, 8> Choices;
       if (Constraint)
-        for (MCRegister P : RegClassInfo.getOrder(Constraint))
+        for (MCRegister P : RegClassInfo->getOrder(Constraint))
           Choices.push_back(P);
       bool Join = Previous && Previous->getParent() == MI->getParent() &&
                   GroupUses < 4 && GroupSpan < 4;
@@ -1576,7 +1576,7 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
         GroupSpan = GroupUses = 0;
         Choices.clear();
         if (Constraint)
-          for (MCRegister P : RegClassInfo.getOrder(Constraint))
+          for (MCRegister P : RegClassInfo->getOrder(Constraint))
             Choices.push_back(P);
       }
       Last = Use;
@@ -2774,6 +2774,7 @@ void Z80RegisterAllocator::getAnalysisUsage(AnalysisUsage &AU) const {
   AU.addPreserved<MachineLoopInfoWrapperPass>();
   AU.addRequired<VirtRegMapWrapperLegacy>();
   AU.addPreserved<VirtRegMapWrapperLegacy>();
+  AU.addRequired<MachineRegisterClassInfoWrapperPass>();
   AU.addRequired<LiveRegMatrixWrapperLegacy>();
   AU.addPreserved<LiveRegMatrixWrapperLegacy>();
   MachineFunctionPass::getAnalysisUsage(AU);
@@ -2797,9 +2798,11 @@ bool Z80RegisterAllocator::runOnMachineFunction(MachineFunction &Func) {
   MBFI = &getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI();
   auto &MDT = getAnalysis<MachineDominatorTreeWrapperPass>().getDomTree();
   auto &Loops = getAnalysis<MachineLoopInfoWrapperPass>().getLI();
-  RegAllocBase::init(getAnalysis<VirtRegMapWrapperLegacy>().getVRM(),
-                     getAnalysis<LiveIntervalsWrapperPass>().getLIS(),
-                     getAnalysis<LiveRegMatrixWrapperLegacy>().getLRM());
+  RegAllocBase::init(
+      getAnalysis<VirtRegMapWrapperLegacy>().getVRM(),
+      getAnalysis<LiveIntervalsWrapperPass>().getLIS(),
+      getAnalysis<LiveRegMatrixWrapperLegacy>().getLRM(),
+      getAnalysis<MachineRegisterClassInfoWrapperPass>().getRCI());
   StateValues.clear();
   HasStateBank = MF->getFunction().hasFnAttribute("z80-state-bank");
   HasBankAddresses = MF->getFunction().hasFnAttribute("z80-bank-addresses");
@@ -2868,6 +2871,7 @@ INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(MachineDominatorTreeWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(MachineLoopInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(VirtRegMapWrapperLegacy)
+INITIALIZE_PASS_DEPENDENCY(MachineRegisterClassInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(LiveRegMatrixWrapperLegacy)
 INITIALIZE_PASS_DEPENDENCY(ProfileSummaryInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(MachineBlockFrequencyInfoWrapperPass)

@@ -20,7 +20,7 @@ checks = 0
 for target in ('z80', 'z180'):
     for bank in (False, True):
         asm = subprocess.check_output([
-            a.llc, '-start-before=prologepilog', '-mcpu=' + target,
+            a.llc, '-start-before=prolog-epilog', '-mcpu=' + target,
             '-mattr=' + ('+' if bank else '-') + 'alternate-regs',
             '-verify-machineinstrs', a.mir, '-o', '-'], text=True)
         (a.work / (target + str(bank) + '.s')).write_text(asm)

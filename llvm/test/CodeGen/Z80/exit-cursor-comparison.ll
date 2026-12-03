@@ -1,4 +1,4 @@
-; RUN: llc -O2 -stop-before=irtranslator -verify-machineinstrs %s -o - | FileCheck %s
+; RUN: llc -O2 -stop-before=ir-translator -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: %python %S/Inputs/exit-cursor-comparison.py llc %s %t.dir
 ;
 target triple = "z80"

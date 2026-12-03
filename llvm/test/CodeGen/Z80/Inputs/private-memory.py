@@ -34,7 +34,7 @@ for allocator in ('z80', 'greedy'):
                      '-z80-cache-private-memory='+str(variant != 'disabled').lower(),
                      '-verify-machineinstrs', str(ir)]
             prepared = ir.with_suffix('.mir')
-            subprocess.run([*flags, '-stop-before=irtranslator', '-o', str(prepared)], check=True)
+            subprocess.run([*flags, '-stop-before=ir-translator', '-o', str(prepared)], check=True)
             assert ('private.slot' in prepared.read_text()) == (variant == 'cached')
             if variant == 'barrier':
                 # Fences are checked before instruction selection; this target

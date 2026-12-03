@@ -67,8 +67,9 @@ public:
       unsigned Opcode, Type *Ty, TargetTransformInfo::TargetCostKind Kind,
       TargetTransformInfo::OperandValueInfo Op1 = {},
       TargetTransformInfo::OperandValueInfo Op2 = {},
-      ArrayRef<const Value *> Args = {},
-      const Instruction *Context = nullptr) const override {
+      ArrayRef<const Value *> Args = {}, const Instruction *Context = nullptr,
+      const TargetLibraryInfo *TLibInfo = nullptr,
+      ArrayRef<const Value *> Scalars = {}) const override {
     if (!ST->hasZ180Ops() && !ST->hasEZ80Ops() &&
         Opcode == Instruction::Add &&
         Ty->isIntegerTy() && Ty->getIntegerBitWidth() > 8 &&
@@ -79,7 +80,8 @@ public:
       // 15. Wider additions cost at least as much as their legalized pieces,
       // including widths that use runtime helpers.
       return 3 + 4 * ((Ty->getIntegerBitWidth() + 15) / 16 - 1);
-    return BaseT::getArithmeticInstrCost(Opcode, Ty, Kind, Op1, Op2, Args, Context);
+    return BaseT::getArithmeticInstrCost(Opcode, Ty, Kind, Op1, Op2, Args,
+                                         Context, TLibInfo, Scalars);
   }
 };
 } // namespace
@@ -113,26 +115,6 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeZ80Target() {
   initializeZ80StackStreamPass(PR);
 }
 
-static std::string computeDataLayout(const Triple &TT) {
-  bool IsEZ80 = TT.getArch() == Triple::ez80;
-  bool Is16Bit = TT.isArch16Bit() || TT.getEnvironment() == Triple::CODE16;
-  // Z80 is little endian and uses ELF-style mangling.
-  std::string Ret = "e-m:e";
-  // Memory Address Width
-  Ret += Is16Bit ? "-p:16:8" : "-p:24:8";
-  // Other Address Width
-  if (IsEZ80)
-    Ret += Is16Bit ? "-p1:24:8" : "-p1:16:8";
-  // Port Address Width
-  Ret += "-p2:8:8-p3:16:8";
-  if (IsEZ80)
-    Ret += "-p4:24:8";
-  Ret += "-i16:8-i24:8-i32:8-i48:8-i64:8-i96:8-f32:8-f64:8-a:8-n8:16";
-  if (!Is16Bit)
-    Ret += ":24";
-  Ret += "-S8";
-  return Ret;
-}
 
 MachineFunctionInfo *Z80TargetMachine::createMachineFunctionInfo(
     BumpPtrAllocator &Allocator, const Function &F,
@@ -153,10 +135,9 @@ Z80TargetMachine::Z80TargetMachine(const Target &T, const Triple &TT,
                                    std::optional<Reloc::Model> RM,
                                    std::optional<CodeModel::Model> CM,
                                    CodeGenOptLevel OL, bool JIT)
-    : CodeGenTargetMachineImpl(T, computeDataLayout(TT), TT, CPU, FS, Options,
+    : CodeGenTargetMachineImpl(T, TT, CPU, FS, Options,
                                getEffectiveRelocModel(RM),
-                               getEffectiveCodeModel(CM, CodeModel::Small),
-                               OL),
+                               getEffectiveCodeModel(CM, CodeModel::Small), OL),
       TLOF(std::make_unique<Z80ELFTargetObjectFile>()) {
   initAsmInfo();
 
@@ -186,10 +167,6 @@ Z80TargetMachine::getSubtargetImpl(const Function &F) const {
 
   auto &I = SubtargetMap[Key];
   if (!I) {
-    // This needs to be done before we create a new subtarget since any
-    // creation will depend on the TM and the code generation flags on the
-    // function that reside in TargetOptions.
-    resetTargetOptions(F);
     I = std::make_unique<Z80Subtarget>(TargetTriple, CPU, TuneCPU, FS, *this);
   }
   return I.get();
@@ -221,7 +198,7 @@ public:
   void addMachineSSAOptimization() override;
   void addFastRegAlloc() override;
   FunctionPass *createTargetRegisterAllocator(bool Optimized) override;
-  bool addRegAssignAndRewriteOptimized() override;
+  void addRegAssignAndRewriteOptimized() override;
   void addMachineLateOptimization() override;
   void addPreEmitPass2() override;
   void addPostRewrite() override;
@@ -251,7 +228,7 @@ void Z80PassConfig::addCodeGenPrepare() {
 }
 
 bool Z80PassConfig::addIRTranslator() {
-  addPass(new IRTranslator(getOptLevel()));
+  addPass(new IRTranslatorLegacy(getOptLevel()));
   return false;
 }
 
@@ -261,7 +238,7 @@ void Z80PassConfig::addPreLegalizeMachineIR() {
 }
 
 bool Z80PassConfig::addLegalizeMachineIR() {
-  addPass(new Legalizer);
+  addPass(new LegalizerLegacy);
   return false;
 }
 
@@ -276,12 +253,12 @@ void Z80PassConfig::addPreRegBankSelect() {
 }
 
 bool Z80PassConfig::addRegBankSelect() {
-  addPass(new RegBankSelect);
+  addPass(new RegBankSelectLegacy);
   return false;
 }
 
 bool Z80PassConfig::addGlobalInstructionSelect() {
-  addPass(new InstructionSelect);
+  addPass(new InstructionSelectLegacy);
   addPass(createZ80SelfOrAndOptPass());
   addPass(createZ80UnrollLd());
   return false;
@@ -305,15 +282,13 @@ void Z80PassConfig::addFastRegAlloc() {
     TargetPassConfig::addFastRegAlloc();
 }
 
-bool Z80PassConfig::addRegAssignAndRewriteOptimized() {
+void Z80PassConfig::addRegAssignAndRewriteOptimized() {
   addPass(createZ80MachinePreRAOptimizationPass());
   addPass(createZ80PrepareLiveRangesPass());
-  bool Rewritten = TargetPassConfig::addRegAssignAndRewriteOptimized();
+  TargetPassConfig::addRegAssignAndRewriteOptimized();
   // Assign spill lifetimes to banks before stack coloring combines unrelated
   // objects, potentially of different widths, into the same memory slot.
-  if (Rewritten)
-    addPass(createZ80AlternateRegAllocator());
-  return Rewritten;
+  addPass(createZ80AlternateRegAllocator());
 }
 
 FunctionPass *Z80PassConfig::createTargetRegisterAllocator(bool Optimized) {

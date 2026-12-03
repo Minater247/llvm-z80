@@ -1,4 +1,4 @@
-# RUN: llc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 #
 # A brief fixed-register conflict precedes a sequence of pointer updates.
 # Split the range at that conflict and retain the updated pointer throughout

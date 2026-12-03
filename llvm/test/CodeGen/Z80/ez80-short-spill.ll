@@ -1,9 +1,9 @@
-; RUN: llc -verify-machineinstrs -stop-after=virtregrewriter %s -o - | FileCheck %s
-; RUN: llc -regalloc=greedy -verify-machineinstrs -stop-after=virtregrewriter %s -o - | FileCheck %s
+; RUN: llc -verify-machineinstrs -stop-after=virt-reg-rewriter %s -o - | FileCheck %s
+; RUN: llc -regalloc=greedy -verify-machineinstrs -stop-after=virt-reg-rewriter %s -o - | FileCheck %s
 ; RUN: llc -verify-machineinstrs %s -o /dev/null
 ; RUN: llc -regalloc=greedy -verify-machineinstrs %s -o /dev/null
-; RUN: llc -mtriple=z80 -verify-machineinstrs -stop-after=virtregrewriter %s -o - | FileCheck %s
-; RUN: llc -mtriple=z80 -regalloc=greedy -verify-machineinstrs -stop-after=virtregrewriter %s -o - | FileCheck %s
+; RUN: llc -mtriple=z80 -verify-machineinstrs -stop-after=virt-reg-rewriter %s -o - | FileCheck %s
+; RUN: llc -mtriple=z80 -regalloc=greedy -verify-machineinstrs -stop-after=virt-reg-rewriter %s -o - | FileCheck %s
 
 target triple = "ez80"
 

@@ -103,7 +103,7 @@ for allocator in ('z80', 'greedy'):
             if bank and variant in ('root-barrier', 'root-clobber'):
                 prepared = subprocess.check_output(
                     [llc, '-z80-promote-private-state', '-mattr=+alternate-regs',
-                     '-stop-before=irtranslator', str(ir), '-o', '-'], text=True)
+                     '-stop-before=ir-translator', str(ir), '-o', '-'], text=True)
                 root = prepared.split('define void @run()', 1)[1]
                 calls = list(re.finditer(r'call fastcc inreg i16 @group', root))
                 between = root[calls[0].end():calls[1].start()]

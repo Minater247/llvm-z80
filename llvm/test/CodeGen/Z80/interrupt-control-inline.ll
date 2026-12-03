@@ -6,7 +6,7 @@ target triple = "z80"
 ; CHECK-LABEL: name: disable
 ; CHECK: LD8
 ; CHECK: DI
-; CHECK-NEXT: INLINEASM &"", 25
+; CHECK-NEXT: INLINEASM &"", sideeffect mayload maystore attdialect
 ; CHECK: LD8
 define i8 @disable(ptr %p, ptr %q) {
  %a = load volatile i8, ptr %p
@@ -17,7 +17,7 @@ define i8 @disable(ptr %p, ptr %q) {
 }
 ; CHECK-LABEL: name: enable
 ; CHECK: EI
-; CHECK-NEXT: INLINEASM &"", 25
+; CHECK-NEXT: INLINEASM &"", sideeffect mayload maystore attdialect
 define void @enable() {
  call void asm sideeffect "ei", "~{memory}"()
  ret void

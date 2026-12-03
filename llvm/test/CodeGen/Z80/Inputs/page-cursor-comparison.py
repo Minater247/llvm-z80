@@ -30,7 +30,7 @@ for name, predicate, mask, step, limit, transformed in variants:
     path = directory/(name+'.ll')
     path.write_text(text)
     prepared = subprocess.check_output([
-        llc, '-O2', '-stop-before=irtranslator', str(path), '-o', '-'], text=True)
+        llc, '-O2', '-stop-before=ir-translator', str(path), '-o', '-'], text=True)
     assert ('%cursor.test = ' in prepared) == transformed, (name, prepared)
     for allocator in ('z80', 'greedy'):
         for bank in ('-alternate-regs', '+alternate-regs'):
@@ -74,5 +74,5 @@ for name, text in [('late', late), ('other_base', other_base), ('not_live', not_
     path = directory/(name+'.ll')
     path.write_text(text)
     prepared = subprocess.check_output([
-        llc, '-O2', '-stop-before=irtranslator', str(path), '-o', '-'], text=True)
+        llc, '-O2', '-stop-before=ir-translator', str(path), '-o', '-'], text=True)
     assert '%cursor.test = ' not in prepared, (name, prepared)

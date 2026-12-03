@@ -196,7 +196,7 @@ Z80PostLegalizerCombinerImpl::Z80PostLegalizerCombinerImpl(
     GISelValueTracking &VT, GISelCSEInfo *CSEInfo,
     const Z80PostLegalizerCombinerImplRuleConfig &RuleConfig,
     const Z80Subtarget &STI, MachineDominatorTree *MDT, const LegalizerInfo *LI)
-    : Combiner(MF, CInfo, TPC, &VT, CSEInfo),
+    : Combiner(MF, CInfo, &VT, CSEInfo),
       Helper(Observer, B, /*IsPreLegalize*/ false, &VT, MDT, LI),
       RuleConfig(RuleConfig), STI(STI), ValueTracking(VT),
 #define GET_GICOMBINER_CONSTRUCTOR_INITS

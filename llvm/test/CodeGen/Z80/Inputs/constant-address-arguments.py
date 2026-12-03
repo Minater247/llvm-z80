@@ -50,7 +50,7 @@ for allocator in ('z80', 'greedy'):
             out = ir.with_suffix('.s')
             subprocess.run([llc, *flags, str(ir), '-o', str(out)], check=True)
             prepared = subprocess.check_output(
-                [llc, *flags, '-stop-before=irtranslator', str(ir), '-o', '-'], text=True)
+                [llc, *flags, '-stop-before=ir-translator', str(ir), '-o', '-'], text=True)
             assert ('"z80-address-arguments"' in prepared) == (bank and enabled)
             assembly = out.read_text()
             if bank and enabled and allocator == 'z80':
@@ -93,7 +93,7 @@ for variant in ('escaped', 'optnone'):
     ir.write_text(text)
     prepared = subprocess.check_output(
         [llc, '-mattr=+alternate-regs', '-verify-machineinstrs',
-         '-stop-before=irtranslator', str(ir), '-o', '-'], text=True)
+         '-stop-before=ir-translator', str(ir), '-o', '-'], text=True)
     assert '"z80-address-arguments"' not in prepared, variant
 
 # One caller without a reusable address keeps the single-access helper ordinary.
@@ -107,5 +107,5 @@ ir = directory / 'isolated.ll'
 ir.write_text(text)
 prepared = subprocess.check_output(
     [llc, '-mattr=+alternate-regs', '-verify-machineinstrs',
-     '-stop-before=irtranslator', str(ir), '-o', '-'], text=True)
+     '-stop-before=ir-translator', str(ir), '-o', '-'], text=True)
 assert 'define internal fastcc void @fast_device()' in prepared

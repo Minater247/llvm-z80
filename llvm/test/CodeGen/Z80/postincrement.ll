@@ -1,7 +1,7 @@
 ; RUN: llc -stop-after=z80-register-opt -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: llc -mattr=+alternate-regs -stop-after=z80-register-opt -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=BANK
 ; RUN: %python %S/Inputs/postincrement.py --emit %t.mir
-; RUN: llc -mattr=+alternate-regs -start-before=postrapseudos -verify-machineinstrs %t.mir -o %t.s
+; RUN: llc -mattr=+alternate-regs -start-before=post-ra-pseudos -verify-machineinstrs %t.mir -o %t.s
 ; RUN: %python %S/Inputs/postincrement.py %t.s
 ;
 ; Preserve a destructive unit update with the byte read through its old value.

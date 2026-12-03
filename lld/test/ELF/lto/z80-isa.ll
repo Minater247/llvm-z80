@@ -17,7 +17,7 @@ define i8 @base() "target-cpu"="z80" {
   ret i8 1
 }
 ;--- extended.ll
-target datalayout = "e-m:e-p:16:8-p2:8:8-p3:16:8-i16:8-i24:8-i32:8-i48:8-i64:8-i96:8-f32:8-f64:8-a:8-n8:16-S8"
+target datalayout = "e-m:e-p:16:8-p1:24:8-p2:8:8-p3:16:8-p4:24:8-i16:8-i24:8-i32:8-i48:8-i64:8-i96:8-f32:8-f64:8-a:8-n8:16-S8"
 target triple = "ez80-unknown-none-code16"
 define i8 @extended() "target-cpu"="ez80" {
   ret i8 2

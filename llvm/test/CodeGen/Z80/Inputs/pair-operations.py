@@ -57,7 +57,7 @@ body: |
     source.write_text(mir)
     assembly = subprocess.check_output([
         args.llc, '-mattr=+alternate-regs,+undoc', '-verify-machineinstrs',
-        '-start-before=postrapseudos', str(source), '-o', '-'], text=True)
+        '-start-before=post-ra-pseudos', str(source), '-o', '-'], text=True)
     (args.work / 'pairs.s').write_text(assembly)
     program = execution.Program(assembly)
     rng = random.Random(8291)

@@ -1,6 +1,6 @@
-# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=Z80
-# RUN: llc -mattr=+undoc -run-pass=greedy,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=GREEDY
-# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virtregrewriter -z80-regalloc-search-budget=0 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=Z80
+# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=Z80
+# RUN: llc -mattr=+undoc -run-pass=greedy,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=GREEDY
+# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virt-reg-rewriter -z80-regalloc-search-budget=0 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=Z80
 #
 # A is live throughout. Greedy chooses L, which needs EX DE,HL on both sides
 # of the index-half copy. Choosing E saves two bytes and eight Z80 T-states.
@@ -23,7 +23,7 @@ body: |
   bb.0:
     liveins: $a
     %0:i8 = LD8ri 42
-    %1:g8 = COPY killed %0
+    %1:g8 = COPY %0
     %1:g8 = INC8r %1, implicit-def dead $f
     KILL %1, $a
     RET16 implicit-def $sps, implicit $sps

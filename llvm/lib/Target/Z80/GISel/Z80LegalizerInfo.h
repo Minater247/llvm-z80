@@ -27,7 +27,6 @@ class Z80TargetMachine;
 class Z80LegalizerInfo : public LegalizerInfo {
 private:
   const Z80Subtarget &Subtarget;
-  const Z80TargetMachine &TM;
 
 public:
   Z80LegalizerInfo(const Z80Subtarget &STI, const Z80TargetMachine &TM);

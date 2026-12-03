@@ -1,4 +1,4 @@
-; RUN: llc -stop-before=irtranslator %s -o - | FileCheck %s --check-prefix=IR
+; RUN: llc -stop-before=ir-translator %s -o - | FileCheck %s --check-prefix=IR
 ; RUN: %python %S/Inputs/private-word-stores.py llc %s %t.dir
 ;
 ; A private word's unchanged byte need not be written back. Observers and

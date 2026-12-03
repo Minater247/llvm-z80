@@ -35,8 +35,8 @@ namespace llvm {
 class MachineInstr;
 class MachineOperand;
 class MipsSubtarget;
-class TargetRegisterClass;
-class TargetRegisterInfo;
+class MCRegisterClass;
+using TargetRegisterClass = MCRegisterClass;
 
 class MipsInstrInfo : public MipsGenInstrInfo {
   virtual void anchor();
@@ -136,6 +136,9 @@ public:
         TargetInstrInfo::getRegisterInfo());
   }
 
+  const TargetRegisterClass *
+  getInlineAsmMemoryOperandRegClass(InlineAsm::ConstraintCode C) const override;
+
   virtual unsigned getOppositeBranchOpc(unsigned Opc) const = 0;
 
   virtual bool isBranchWithImm(unsigned Opc) const {
@@ -155,7 +158,7 @@ public:
   void loadRegFromStackSlot(
       MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
       Register DestReg, int FrameIndex, const TargetRegisterClass *RC,
-      Register VReg,
+      Register VReg, unsigned SubReg = 0,
       MachineInstr::MIFlag Flags = MachineInstr::NoFlags) const override {
     loadRegFromStack(MBB, MBBI, DestReg, FrameIndex, RC, 0, Flags);
   }

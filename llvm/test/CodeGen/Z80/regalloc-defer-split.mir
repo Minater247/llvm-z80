@@ -1,4 +1,4 @@
-# RUN: llc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 #
 # IX stays live while two block addresses compete for IY. Defer splitting the
 # blocked address until other original ranges have an allocation attempt.

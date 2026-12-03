@@ -38,7 +38,7 @@ public:
 };
 
 class Z80TargetAsmStreamer final : public Z80TargetStreamer {
-  const MCAsmInfo *MAI;
+  const MCAsmInfo &MAI;
   formatted_raw_ostream &OS;
 
 public:

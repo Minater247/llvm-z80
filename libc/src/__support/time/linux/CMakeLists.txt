@@ -6,12 +6,24 @@ add_object_library(
     clock_gettime.cpp
   DEPENDS
     libc.include.sys_syscall
-    libc.hdr.types.struct_timespec
     libc.hdr.types.clockid_t
+    libc.hdr.types.struct_timespec
+    libc.src.__support.OSUtil.linux.syscall_wrappers.clock_gettime
+    libc.src.__support.OSUtil.linux.vdso
     libc.src.__support.common
     libc.src.__support.error_or
-    libc.src.__support.OSUtil.osutil
-    libc.src.__support.OSUtil.linux.vdso
+    libc.src.__support.macros.config
+)
+
+add_header_library(
+  cpu_clock
+  HDRS
+    cpu_clock.h
+  DEPENDS
+    libc.hdr.types.clockid_t
+    libc.hdr.types.pid_t
+    libc.src.__support.macros.attributes
+    libc.src.__support.macros.config
 )
 
 add_object_library(
@@ -21,39 +33,10 @@ add_object_library(
   SRCS
     clock_settime.cpp
   DEPENDS
-    libc.include.sys_syscall
-    libc.hdr.types.struct_timespec
     libc.hdr.types.clockid_t
+    libc.hdr.types.struct_timespec
+    libc.src.__support.OSUtil.linux.syscall_wrappers.clock_settime
     libc.src.__support.common
     libc.src.__support.error_or
-    libc.src.__support.OSUtil.osutil
-)
-
-add_header_library(
-  clock_conversion
-  HDRS
-    clock_conversion.h
-  DEPENDS
-    .clock_gettime
-    libc.src.__support.time.units
-)
-
-add_header_library(
-  abs_timeout
-  HDRS
-    abs_timeout.h
-  DEPENDS
-    libc.hdr.types.struct_timespec
-    libc.src.__support.time.units
-    libc.src.__support.CPP.expected
-)
-
-add_header_library(
-  monotonicity
-  HDRS
-    monotonicity.h
-  DEPENDS
-    .clock_conversion
-    .abs_timeout
-    libc.hdr.time_macros
+    libc.src.__support.macros.config
 )

@@ -1,4 +1,4 @@
-# RUN: llc -run-pass=postrapseudos -verify-machineinstrs %s -o %t.mir
+# RUN: llc -run-pass=post-ra-pseudos -verify-machineinstrs %s -o %t.mir
 # RUN: FileCheck %s < %t.mir
 # RUN: llc -run-pass=none -verify-machineinstrs %t.mir -o /dev/null
 --- |

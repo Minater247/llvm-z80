@@ -209,13 +209,13 @@ protected:
       ArrayRef<const AbstractSparseLattice *> argumentLattices,
       ArrayRef<AbstractSparseLattice *> resultLattices) = 0;
 
-  /// Given an operation with region control-flow, the lattices of the operands,
-  /// and a region successor, compute the lattice values for block arguments
-  /// that are not accounted for by the branching control flow (ex. the bounds
-  /// of loops).
+  /// Compute lattice values for successor values not supplied by control-flow
+  /// forwarding at `point`. Lattice reads must register dependencies on
+  /// `point`.
   virtual void visitNonControlFlowArgumentsImpl(
-      Operation *op, const RegionSuccessor &successor,
-      ArrayRef<AbstractSparseLattice *> argLattices, unsigned firstIndex) = 0;
+      ProgramPoint *point, Operation *op, const RegionSuccessor &successor,
+      ValueRange nonSuccessorInputs,
+      ArrayRef<AbstractSparseLattice *> nonSuccessorInputLattices) = 0;
 
   /// Get the lattice element of a value.
   virtual AbstractSparseLattice *getLatticeElement(Value value) = 0;
@@ -303,6 +303,9 @@ class SparseForwardDataFlowAnalysis
       "analysis state class expected to subclass AbstractSparseLattice");
 
 public:
+  /// Read a value's lattice and register a dependency on the current visit.
+  using GetLatticeFn = function_ref<const StateT *(Value)>;
+
   explicit SparseForwardDataFlowAnalysis(DataFlowSolver &solver)
       : AbstractSparseForwardDataFlowAnalysis(solver) {}
 
@@ -321,18 +324,28 @@ public:
   }
 
   /// Given an operation with possible region control-flow, the lattices of the
-  /// operands, and a region successor, compute the lattice values for block
-  /// arguments that are not accounted for by the branching control flow (ex.
-  /// the bounds of loops). By default, this method marks all such lattice
-  /// elements as having reached a pessimistic fixpoint. `firstIndex` is the
-  /// index of the first element of `argLattices` that is set by control-flow.
-  virtual void visitNonControlFlowArguments(Operation *op,
-                                            const RegionSuccessor &successor,
-                                            ArrayRef<StateT *> argLattices,
-                                            unsigned firstIndex) {
-    setAllToEntryStates(argLattices.take_front(firstIndex));
-    setAllToEntryStates(argLattices.drop_front(
-        firstIndex + successor.getSuccessorInputs().size()));
+  /// operands, and a region successor, compute the lattice values for
+  /// non-successor-inputs (ex. loop induction variables) of a given region
+  /// successor. Use `getLattice` to read lattices, including those of captured
+  /// values. Changes to the lattices read through this callback revisit this
+  /// hook. The callback is valid only for the duration of this call.
+  ///
+  /// For example, for an `scf.for` body, the region successor is the loop body
+  /// and the non-successor input is the induction variable. Its lattice is in
+  /// `nonSuccessorInputLattices` and must be computed or updated by this hook.
+  /// Use `getLattice` to read the lattices of the lower bound, upper bound, and
+  /// step when they are needed to infer the induction variable's lattice.
+  ///
+  /// By default, this method marks all lattice elements as having reached a
+  /// pessimistic fixpoint.
+  virtual void
+  visitNonControlFlowArguments(Operation *op, const RegionSuccessor &successor,
+                               ValueRange nonSuccessorInputs,
+                               ArrayRef<StateT *> nonSuccessorInputLattices,
+                               GetLatticeFn getLattice) {
+    assert(nonSuccessorInputs.size() == nonSuccessorInputLattices.size() &&
+           "size mismatch");
+    setAllToEntryStates(nonSuccessorInputLattices);
   }
 
 protected:
@@ -382,15 +395,16 @@ private:
          resultLattices.size()});
   }
   void visitNonControlFlowArgumentsImpl(
-      Operation *op, const RegionSuccessor &successor,
-      ArrayRef<AbstractSparseLattice *> argLattices,
-      unsigned firstIndex) override {
+      ProgramPoint *point, Operation *op, const RegionSuccessor &successor,
+      ValueRange nonSuccessorInputs,
+      ArrayRef<AbstractSparseLattice *> nonSuccessorInputLattices) override {
     visitNonControlFlowArguments(
-        op, successor,
-        {reinterpret_cast<StateT *const *>(argLattices.begin()),
-         argLattices.size()},
-        firstIndex);
+        op, successor, nonSuccessorInputs,
+        {reinterpret_cast<StateT *const *>(nonSuccessorInputLattices.begin()),
+         nonSuccessorInputLattices.size()},
+        [&](Value value) { return getLatticeElementFor(point, value); });
   }
+
   void setToEntryState(AbstractSparseLattice *lattice) override {
     return setToEntryState(reinterpret_cast<StateT *>(lattice));
   }
@@ -430,6 +444,12 @@ protected:
 
   // Visit operands on branch instructions that are not forwarded.
   virtual void visitBranchOperand(OpOperand &operand) = 0;
+
+  // Visit the non-forwarded arguments of a region, such as the
+  // induction variables of a loop.
+  virtual void
+  visitNonControlFlowArguments(RegionSuccessor &successor,
+                               ArrayRef<BlockArgument> arguments) = 0;
 
   // Visit operands on call instructions that are not forwarded.
   virtual void visitCallOperand(OpOperand &operand) = 0;

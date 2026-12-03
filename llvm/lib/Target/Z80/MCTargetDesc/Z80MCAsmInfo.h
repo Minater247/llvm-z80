@@ -20,14 +20,8 @@ namespace llvm {
 class Triple;
 
 class Z80MCAsmInfoELF : public MCAsmInfoELF {
-  void anchor() override;
-
 public:
-  explicit Z80MCAsmInfoELF(const Triple &Triple);
-
-  bool isAcceptableChar(char C) const override;
-
-  bool shouldOmitSectionDirective(StringRef SectionName) const override;
+  Z80MCAsmInfoELF(const Triple &TT, const MCTargetOptions &Options);
 };
 } // End llvm namespace
 

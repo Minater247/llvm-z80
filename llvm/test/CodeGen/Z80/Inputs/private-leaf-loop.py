@@ -29,7 +29,7 @@ for allocator in ('z80', 'greedy'):
                      '-z80-cache-private-leaf-loops='+str(variant != 'disabled').lower(),
                      '-verify-machineinstrs', str(ir)]
             prepared = ir.with_suffix('.mir')
-            subprocess.run([*flags, '-stop-before=irtranslator', '-o', str(prepared)], check=True)
+            subprocess.run([*flags, '-stop-before=ir-translator', '-o', str(prepared)], check=True)
             assert ('private.slot' in prepared.read_text()) == (variant == 'cached')
             assembly = subprocess.check_output([*flags, '-o', '-'], text=True)
             program = x.Program(re.sub(r'\bcursor\b', '8192', assembly))

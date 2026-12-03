@@ -19,6 +19,7 @@
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -202,14 +203,14 @@ class Z80AsmParser : public MCTargetAsmParser {
   bool matchAndEmitInstruction(SMLoc Loc, unsigned &Opcode,
                                OperandVector &Operands, MCStreamer &Out,
                                uint64_t &ErrorInfo, bool InlineAsm) override;
-  unsigned validateTargetOperandClass(MCParsedAsmOperand &Op,
+  unsigned validateTargetOperandClass(const MCParsedAsmOperand &Op,
                                       unsigned Kind) override;
 #define GET_ASSEMBLER_HEADER
 #include "Z80GenAsmMatcher.inc"
 public:
   Z80AsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
-               const MCInstrInfo &MII, const MCTargetOptions &Options)
-      : MCTargetAsmParser(Options, STI, MII) {
+               const MCInstrInfo &MII)
+      : MCTargetAsmParser(STI, MII) {
     MCAsmParserExtension::Initialize(Parser);
     setAvailableFeatures(ComputeAvailableFeatures(STI.getFeatureBits()));
   }
@@ -479,6 +480,25 @@ bool Z80AsmParser::matchAndEmitInstruction(SMLoc Loc, unsigned &Opcode,
   unsigned Result = MatchInstructionImpl(Operands, Inst, ErrorInfo, Missing,
                                          InlineAsm, Operand24 ? 1 : 0);
   if (Result == Match_Success) {
+    // Register spellings are shared by the 16-bit and 24-bit classes. Resolve
+    // the width after matching so candidate checks leave parsed operands
+    // intact.
+    const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
+    const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
+    for (unsigned I = 0; I != Inst.getNumOperands(); ++I) {
+      MCOperand &Op = Inst.getOperand(I);
+      const MCOperandInfo &Info = Desc.operands()[I];
+      if (!Op.isReg() || Info.RegClass < 0 || Info.isLookupRegClassByHwMode())
+        continue;
+      const MCRegisterClass &RC = MRI.getRegClass(Info.RegClass);
+      if (!RC.contains(Op.getReg())) {
+        MCRegister Reg = longRegister(Op.getReg());
+        if (!RC.contains(Reg))
+          Reg = shortRegister(Op.getReg());
+        assert(RC.contains(Reg) && "Matched register has no valid width");
+        Op.setReg(Reg);
+      }
+    }
     if (!STI->hasFeature(Z80::FeatureIdxHalf))
       for (const MCOperand &Op : Inst)
         if (Op.isReg() && (Op.getReg() == Z80::IXH || Op.getReg() == Z80::IXL ||
@@ -508,9 +528,12 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeZ80AsmParser() {
 #define GET_MATCHER_IMPLEMENTATION
 #include "Z80GenAsmMatcher.inc"
 
-unsigned Z80AsmParser::validateTargetOperandClass(MCParsedAsmOperand &AsmOp,
-                                                  unsigned Kind) {
-  auto &Op = static_cast<Z80Operand &>(AsmOp);
+unsigned
+Z80AsmParser::validateTargetOperandClass(const MCParsedAsmOperand &AsmOp,
+                                         unsigned Kind) {
+  const auto &Parsed = static_cast<const Z80Operand &>(AsmOp);
+  Z80Operand Op(Parsed.K, Parsed.Start, Parsed.End);
+  Op.Reg = Parsed.Reg;
   if (!Op.isReg())
     return Match_InvalidOperand;
   MCRegister Original = Op.Reg;
@@ -520,6 +543,5 @@ unsigned Z80AsmParser::validateTargetOperandClass(MCParsedAsmOperand &AsmOp,
   if (validateOperandClass(Op, static_cast<MatchClassKind>(Kind), *STI) ==
       Match_Success)
     return Match_Success;
-  Op.Reg = Original;
   return Match_InvalidOperand;
 }

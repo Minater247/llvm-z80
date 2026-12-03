@@ -1,4 +1,4 @@
-# RUN: llc -run-pass=prologepilog -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=prolog-epilog -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: %python %S/Inputs/stack-argument-pops.py --llc llc --work %t
 --- |
   target triple = "z80"

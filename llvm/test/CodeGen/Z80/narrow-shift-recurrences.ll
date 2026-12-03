@@ -1,4 +1,4 @@
-; RUN: llc -stop-before=irtranslator -verify-machineinstrs %s -o - | FileCheck %s
+; RUN: llc -stop-before=ir-translator -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: %python %S/Inputs/narrow-shift-recurrences.py llc %s %t.dir
 ; RUN: llc -mcpu=z180 -verify-machineinstrs %s -o /dev/null
 ; RUN: llc -mtriple=ez80 -verify-machineinstrs %s -o /dev/null

@@ -25,7 +25,7 @@ for allocator in ('z80', 'greedy'):
                          '-z80-prepare-loop-masks='+str(enabled).lower(),
                          '-verify-machineinstrs', str(ir)]
                 prepared = ir.with_suffix(f'.{enabled}.mir')
-                subprocess.run([*flags, '-stop-before=irtranslator', '-o', str(prepared)], check=True)
+                subprocess.run([*flags, '-stop-before=ir-translator', '-o', str(prepared)], check=True)
                 assert ('%loop.mask = phi' in prepared.read_text()) == enabled
                 assembly = subprocess.check_output([*flags, '-o', '-'], text=True)
                 program = x.Program(assembly)
@@ -50,13 +50,13 @@ unbounded = directory / 'unbounded.ll'
 unbounded.write_text(Path(source).read_text().replace(
     '%limit = and i8 %count, 7', '%limit = add i8 %count, 0').replace(
     '%next = add nuw i8 %i, 1', '%next = add i8 %i, 1'))
-text = subprocess.check_output([llc, '-stop-before=irtranslator',
+text = subprocess.check_output([llc, '-stop-before=ir-translator',
                                 str(unbounded), '-o', '-'], text=True)
 assert '%loop.mask = phi' not in text
 short = directory / 'short.ll'
 short.write_text(Path(source).read_text().replace(
     '%limit = and i8 %count, 7', '%limit = and i8 %count, 1'))
-text = subprocess.check_output([llc, '-stop-before=irtranslator',
+text = subprocess.check_output([llc, '-stop-before=ir-translator',
                                 str(short), '-o', '-'], text=True)
 assert '%loop.mask = phi' not in text
 print(f'Checked {checks} bounded-mask executions')

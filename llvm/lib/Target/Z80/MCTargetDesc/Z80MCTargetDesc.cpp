@@ -88,7 +88,7 @@ static MCAsmInfo *createZ80MCAsmInfo(const MCRegisterInfo &MRI,
                                      const MCTargetOptions &Options) {
   bool Is16Bit =
       TheTriple.isArch16Bit() || TheTriple.getEnvironment() == Triple::CODE16;
-  MCAsmInfo *X = new Z80MCAsmInfoELF(TheTriple);
+  MCAsmInfo *X = new Z80MCAsmInfoELF(TheTriple, Options);
 
   int SlotSize = Is16Bit ? 2 : 3;
   MCRegister StackReg = Is16Bit ? Z80::SPS : Z80::SPL;

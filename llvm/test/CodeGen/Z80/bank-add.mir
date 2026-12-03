@@ -1,5 +1,5 @@
-# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
-# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virtregrewriter,postrapseudos,z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=REGION
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virt-reg-rewriter,post-ra-pseudos,z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=REGION
 --- |
   target triple = "z80"
   define void @resident_add() { ret void }
@@ -13,7 +13,7 @@ tracksRegLiveness: true
 # CHECK-LABEL: name: resident_add
 # CHECK: stack: []
 # CHECK: $hl_alt = BANK_ADD16 {{(killed )?}}$hl_alt, {{(killed )?}}$bc_alt
-# CHECK: $de = COPY {{(killed )?}}$hl_alt
+# CHECK: $de = {{(lr-split )?}}COPY {{(killed )?}}$hl_alt
 # REGION-LABEL: name: resident_add
 # REGION: EXX16
 # REGION-NEXT: $hl = ADD16ao $hl, $bc
@@ -36,10 +36,10 @@ tracksRegLiveness: true
 # transfer into BC is cheaper than preserving a scratch for mixed-bank ADD.
 # CHECK-LABEL: name: mixed_bank_split
 # CHECK: stack: []
-# CHECK: $[[ALT:de_alt|bc_alt]] = COPY $bc
+# CHECK: $[[ALT:de_alt|bc_alt]] = {{(lr-split )?}}COPY $bc
 # CHECK: $bc = LD16ri 42
 # CHECK-NEXT: KILL $bc
-# CHECK-NEXT: $bc = COPY {{(killed )?}}$[[ALT]]
+# CHECK-NEXT: $bc = {{(lr-split )?}}COPY {{(killed )?}}$[[ALT]]
 # CHECK-NEXT: $hl = BANK_ADD16 $hl, {{(killed )?}}$bc
 # REGION-LABEL: name: mixed_bank_split
 # REGION: $bc = ALT_LOAD16

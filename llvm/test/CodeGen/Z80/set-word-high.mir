@@ -1,4 +1,4 @@
-# RUN: llc -mattr=+alternate-regs -start-before=postrapseudos -verify-machineinstrs %s -o %t.s
+# RUN: llc -mattr=+alternate-regs -start-before=post-ra-pseudos -verify-machineinstrs %s -o %t.s
 # RUN: %python %S/Inputs/set-word-high.py %t.s
 --- |
   target triple = "z80"

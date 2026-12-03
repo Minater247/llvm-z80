@@ -272,7 +272,7 @@ ArrayRef<TargetInfo::AddlRegName> Z80TargetInfoBase::getGCCAddlRegNames() const 
   return llvm::ArrayRef(AddlRegNames);
 }
 
-bool Z80TargetInfo::setCPU(const std::string &Name) {
+bool Z80TargetInfo::setCPU(StringRef Name) {
   return llvm::StringSwitch<bool>(Name)
     .Case("generic", true)
     .Case("z80",     true)
@@ -314,7 +314,7 @@ ArrayRef<const char *> Z80TargetInfo::getGCCRegNames() const {
   return llvm::ArrayRef(Z80GCCRegNames);
 }
 
-bool EZ80TargetInfo::setCPU(const std::string &Name) {
+bool EZ80TargetInfo::setCPU(StringRef Name) {
   return llvm::StringSwitch<bool>(Name)
     .Case("generic", true)
     .Case("ez80",    true)

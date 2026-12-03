@@ -1,6 +1,6 @@
 ; Optimized translation preserves edge weights for allocation and layout.
-; RUN: llc -O2 -stop-after=irtranslator %s -o - | FileCheck %s
-; RUN: llc -O0 -stop-after=irtranslator %s -o - | FileCheck %s --check-prefix=O0
+; RUN: llc -O2 -stop-after=ir-translator %s -o - | FileCheck %s
+; RUN: llc -O0 -stop-after=ir-translator %s -o - | FileCheck %s --check-prefix=O0
 target triple = "z80"
 
 define i8 @weighted(i8 %x) {

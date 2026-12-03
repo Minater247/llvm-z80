@@ -1,4 +1,4 @@
-# RUN: llc -start-before=prologepilog -mattr=+alternate-regs -verify-machineinstrs %s -o %t.s
+# RUN: llc -start-before=prolog-epilog -mattr=+alternate-regs -verify-machineinstrs %s -o %t.s
 # RUN: FileCheck %s < %t.s
 # RUN: %python %S/Inputs/interrupt-bank-preservation.py %t.s
 --- |

@@ -1,4 +1,4 @@
-; RUN: llc -stop-before=irtranslator -verify-machineinstrs %s -o - | FileCheck %s
+; RUN: llc -stop-before=ir-translator -verify-machineinstrs %s -o - | FileCheck %s
 
 target triple = "z80"
 
@@ -73,9 +73,9 @@ no:
 ; CHECK-DAG: ![[AND_FIRST]] = !{!"branch_weights", i32 110, i32 90}
 ; CHECK-DAG: ![[AND_SECOND]] = !{!"branch_weights", i32 20, i32 90}
 ; CHECK-DAG: ![[LARGE_OR_FIRST]] = !{!"branch_weights", i32 1073741823, i32 -1073741825}
-; CHECK-DAG: ![[LARGE_OR_SECOND]] = !{!"branch_weights", i32 1431655765, i32 -1431655766}
+; CHECK-DAG: ![[LARGE_OR_SECOND]] = !{!"branch_weights", i32 2147483647, i32 -1}
 ; CHECK-DAG: ![[LARGE_AND_FIRST]] = !{!"branch_weights", i32 -1073741825, i32 1073741823}
-; CHECK-DAG: ![[LARGE_AND_SECOND]] = !{!"branch_weights", i32 -1431655766, i32 1431655765}
+; CHECK-DAG: ![[LARGE_AND_SECOND]] = !{!"branch_weights", i32 -1, i32 2147483647}
 
 !0 = !{!"branch_weights", i32 10, i32 90}
 !1 = !{!"branch_weights", i32 -1, i32 -1}

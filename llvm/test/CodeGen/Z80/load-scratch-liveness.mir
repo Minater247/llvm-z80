@@ -1,4 +1,4 @@
-# RUN: llc -mattr=+alternate-regs -run-pass=postrapseudos,z80-bank-regions -verify-machineinstrs %s -o %t.mir
+# RUN: llc -mattr=+alternate-regs -run-pass=post-ra-pseudos,z80-bank-regions -verify-machineinstrs %s -o %t.mir
 # RUN: FileCheck %s < %t.mir
 # RUN: llc -mattr=+alternate-regs -start-after=z80-branch-select %t.mir -o %t.s
 # RUN: %python %S/Inputs/load-scratch-liveness.py %t.s

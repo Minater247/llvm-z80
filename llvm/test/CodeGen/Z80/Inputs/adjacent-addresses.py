@@ -53,7 +53,7 @@ for allocator in ('z80', 'greedy'):
             flags = [llc, '-regalloc='+allocator,
                      '-mattr='+('+' if bank else '-')+'alternate-regs',
                      '-verify-machineinstrs', str(ir)]
-            prepared = subprocess.check_output([*flags, '-stop-before=irtranslator', '-o', '-'], text=True)
+            prepared = subprocess.check_output([*flags, '-stop-before=ir-translator', '-o', '-'], text=True)
             if kind in ('or', 'reverse'):
                 assert 'adjacent.address = getelementptr' in prepared
             elif kind == 'overlap':

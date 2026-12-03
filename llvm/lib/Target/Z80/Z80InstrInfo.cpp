@@ -1112,9 +1112,10 @@ void Z80InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
                                         MachineBasicBlock::iterator MI,
                                         Register DstReg, int FI,
                                         const TargetRegisterClass *TRC,
-                                        Register VReg,
+                                        Register VReg, unsigned SubReg,
                                         MachineInstr::MIFlag Flags) const {
   const TargetRegisterInfo *TRI = &getRegisterInfo();
+  assert(!SubReg && "Partial reloads are not supported");
   (void)VReg;
   (void)Flags;
   const DebugLoc &DL = MBB.findDebugLoc(MI);
@@ -1140,8 +1141,8 @@ void Z80InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
     applySPAdjust(
         *BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::PUSH24r : Z80::PUSH16r))
              .addReg(TempReg, RegState::Undef));
-    loadRegFromStackSlot(MBB, MI, Z80::L, FI, &Z80::R8RegClass,
-               Register(), MachineInstr::NoFlags);
+    loadRegFromStackSlot(MBB, MI, Z80::L, FI, &Z80::R8RegClass, Register(), 0,
+                         MachineInstr::NoFlags);
     BuildMI(MBB, MI, DL, get(TargetOpcode::COPY), Z80::H)
         .addReg(Z80::A, RegState::Undef); // Preserve A
     BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::EX24sa : Z80::EX16sa), TempReg)
@@ -1435,10 +1436,11 @@ Register Z80InstrInfo::isStoreToStackSlot(const MachineInstr &MI,
   return Register();
 }
 
-bool Z80InstrInfo::isIgnorableUse(const MachineOperand &MO) const {
+bool Z80InstrInfo::isIgnorableUse(const MachineInstr &MI,
+                                  unsigned OpIdx) const {
   // Rematerialization uses the proven constant, independently of the bank's
   // current contents. The original instruction still reads its incoming pair.
-  return MO.getParent()->getOpcode() == Z80::BANK_KNOWN16;
+  return MI.getOpcode() == Z80::BANK_KNOWN16;
 }
 
 bool Z80InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
@@ -1458,7 +1460,8 @@ bool Z80InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
 
 void Z80InstrInfo::reMaterialize(MachineBasicBlock &MBB,
                                  MachineBasicBlock::iterator I, Register DstReg,
-                                 unsigned SubIdx, const MachineInstr &Orig) const {
+                                 unsigned SubIdx, const MachineInstr &Orig,
+                                 LaneBitmask UsedLanes) const {
   const TargetRegisterInfo &TRI = getRegisterInfo();
   if (Orig.getOpcode() == Z80::BANK_KNOWN16) {
     assert(!SubIdx && "known addresses are rematerialized as whole pairs");
@@ -1469,7 +1472,8 @@ void Z80InstrInfo::reMaterialize(MachineBasicBlock &MBB,
   if (!Orig.modifiesRegister(Z80::F, &TRI) ||
       MBB.computeRegisterLiveness(&TRI, Z80::F, I) ==
       MachineBasicBlock::LQR_Dead)
-    return TargetInstrInfo::reMaterialize(MBB, I, DstReg, SubIdx, Orig);
+    return TargetInstrInfo::reMaterialize(MBB, I, DstReg, SubIdx, Orig,
+                                          UsedLanes);
   // The instruction clobbers F. Re-materialize as LDri to avoid side effects.
   unsigned Opc;
   int Value;
@@ -2066,10 +2070,10 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
                                                    : OrigReg;
       applySPAdjust(
           *BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::PUSH24r : Z80::PUSH16r))
-               .addReg(SavedReg, SavedReg == ScratchReg &&
-                                        !isLive(ScratchReg, MI)
-                                    ? RegState::Undef
-                                    : 0));
+               .addReg(SavedReg,
+                       SavedReg == ScratchReg && !isLive(ScratchReg, MI)
+                           ? RegState::Undef
+                           : RegState::NoFlags));
       if (UseLEA)
         BuildMI(MBB, MI, DL, get(Z80::LEA24ro), ScratchReg)
             .addReg(OrigSuperReg).addImm(0);
@@ -2083,7 +2087,7 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
             BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::EX24sa : Z80::EX16sa),
                     ScratchReg)
                 .addReg(ScratchReg, Is24Bit && isLive(ScratchReg, MI)
-                                        ? 0
+                                        ? RegState::NoFlags
                                         : RegState::Undef);
         if (!Is24Bit)
           // A later partially defined pair spill can look like a use of the
@@ -2131,16 +2135,16 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       assert(isInt<8>(OffsetMO.getImm()) && "LD88 can't have maximum offset.");
     }
     MIB.addReg(TRI.getSubReg(Reg, Z80::sub_low),
-               UndefLow ? RegState::Undef : 0);
-  if (SavedScratchOnStack) {
-    // Swap back the saved value and drop the temporary stack entry.
-    BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::EX24sa : Z80::EX16sa),
-        ScratchReg)
-      .addReg(ScratchReg, RegState::Undef);
-    applySPAdjust(*BuildMI(MBB, Next, DL,
-               get(Is24Bit ? Z80::INC24s : Z80::INC16s)));
-    applySPAdjust(*BuildMI(MBB, Next, DL,
-               get(Is24Bit ? Z80::INC24s : Z80::INC16s)));
+               UndefLow ? RegState::Undef : RegState::NoFlags);
+    if (SavedScratchOnStack) {
+      // Swap back the saved value and drop the temporary stack entry.
+      BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::EX24sa : Z80::EX16sa),
+              ScratchReg)
+          .addReg(ScratchReg, RegState::Undef);
+      applySPAdjust(
+          *BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::INC24s : Z80::INC16s)));
+      applySPAdjust(
+          *BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::INC24s : Z80::INC16s)));
     } else if (SaveScratch)
       applySPAdjust(*BuildMI(
           MBB, Next, DL, get(Is24Bit ? Z80::POP24r : Z80::POP16r), ScratchReg));
@@ -2550,7 +2554,9 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
 MachineInstr *Z80InstrInfo::optimizeLoadInstr(MachineInstr &MI,
                                               const MachineRegisterInfo *MRI,
                                               Register &FoldAsLoadDefReg,
-                                              MachineInstr *&DefMI) const {
+                                              MachineInstr *&DefMI,
+                                              MachineInstr *&CopyMI) const {
+  CopyMI = nullptr;
   // Check whether we can move DefMI here.
   DefMI = MRI->getUniqueVRegDef(FoldAsLoadDefReg);
   bool SawStore = false;
@@ -2648,7 +2654,8 @@ MachineInstr *Z80InstrInfo::optimizeLoadInstr(MachineInstr &MI,
     return nullptr;
 
   // Check whether we can fold the def into SrcOperandId.
-  if (MachineInstr *FoldMI = foldMemoryOperand(MI, SrcOperandIds, *DefMI)) {
+  if (MachineInstr *FoldMI =
+          foldMemoryOperand(MI, SrcOperandIds, *DefMI, CopyMI)) {
     // Coalescing may update a cursor between its load and ALU consumer. A word
     // increment preserves flags and can follow the folded read when its
     // updated address has no intervening users. This removes the byte
@@ -2798,10 +2805,11 @@ MachineInstr *Z80InstrInfo::foldMemoryOperandImpl(
 
 MachineInstr *
 Z80InstrInfo::foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
-                                    ArrayRef<unsigned> Ops,
-                                    MachineBasicBlock::iterator InsertPt,
-                                    int FrameIndex, LiveIntervals *LIS,
+                                    ArrayRef<unsigned> Ops, int FrameIndex,
+                                    MachineInstr *&CopyMI, LiveIntervals *LIS,
                                     VirtRegMap *VRM) const {
+  CopyMI = nullptr;
+  auto InsertPt = MI.getIterator();
   for (auto Op : Ops)
     if (MI.getOperand(Op).getSubReg())
       return nullptr;
@@ -2820,16 +2828,17 @@ Z80InstrInfo::foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
 MachineInstr *
 Z80InstrInfo::foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
                                     ArrayRef<unsigned> Ops,
-                                    MachineBasicBlock::iterator InsertPt,
-                                    MachineInstr &LoadMI,
-                                    LiveIntervals *LIS) const {
+                                    MachineInstr &LoadMI, MachineInstr *&CopyMI,
+                                    LiveIntervals *LIS, VirtRegMap *VRM) const {
+  CopyMI = nullptr;
+  auto InsertPt = MI.getIterator();
   for (auto Op : Ops)
     if (MI.getOperand(Op).getSubReg())
       return nullptr;
 
   int FrameIndex;
   if (isLoadFromStackSlot(LoadMI, FrameIndex))
-    return foldMemoryOperandImpl(MF, MI, Ops, InsertPt, FrameIndex, LIS);
+    return foldMemoryOperandImpl(MF, MI, Ops, FrameIndex, CopyMI, LIS, VRM);
 
   if (Ops.size() != 1)
     return nullptr;

@@ -1,4 +1,4 @@
-# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 # The index-pair load expands to PUSH HL; two loads; EX (SP),HL; POP IY.
 # Keeping the destination in HL avoids the scratch save and exchange.
 # CHECK-LABEL: name: pair_load
@@ -33,7 +33,7 @@ body: |
     liveins: $ixl, $a
     %0:r8 = COPY $ixl
     %0:r8 = INC8r %0, implicit-def dead $f
-    $iyl = COPY killed %0
+    $iyl = COPY %0
     KILL $iyl, $a
     RET16 implicit-def $sps, implicit $sps
 ...

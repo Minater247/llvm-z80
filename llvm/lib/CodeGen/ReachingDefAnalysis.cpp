@@ -10,7 +10,6 @@
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
-#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -48,9 +47,7 @@ INITIALIZE_PASS(ReachingDefInfoWrapperPass, DEBUG_TYPE,
 char ReachingDefInfoWrapperPass::ID = 0;
 
 ReachingDefInfoWrapperPass::ReachingDefInfoWrapperPass()
-    : MachineFunctionPass(ID) {
-  initializeReachingDefInfoWrapperPassPass(*PassRegistry::getPassRegistry());
-}
+    : MachineFunctionPass(ID) {}
 
 ReachingDefInfo::ReachingDefInfo() = default;
 ReachingDefInfo::ReachingDefInfo(ReachingDefInfo &&) = default;
@@ -117,26 +114,23 @@ void ReachingDefInfo::enterBasicBlock(MachineBasicBlock *MBB) {
   unsigned MBBNumber = MBB->getNumber();
   assert(MBBNumber < MBBReachingDefs.numBlockIDs() &&
          "Unexpected basic block number.");
+  assert(LiveRegs.empty() && "LiveRegs should be empty on BB entry");
   MBBReachingDefs.startBasicBlock(MBBNumber, NumRegUnits);
 
   // Reset instruction counter in each basic block.
   CurInstr = 0;
 
-  // Set up LiveRegs to represent registers entering MBB.
-  // Default values are 'nothing happened a long time ago'.
-  if (LiveRegs.empty())
-    LiveRegs.assign(NumRegUnits, ReachingDefDefaultVal);
-
   // This is the entry block.
-  if (MBB->pred_empty()) {
+  if (MBB == &MBB->getParent()->front()) {
+    LiveRegs.assign(NumRegUnits, ReachingDefDefaultVal);
     for (const auto &LI : MBB->liveins()) {
       for (MCRegUnit Unit : TRI->regunits(LI.PhysReg)) {
         // Treat function live-ins as if they were defined just before the first
         // instruction.  Usually, function arguments are set up immediately
         // before the call.
-        if (LiveRegs[static_cast<unsigned>(Unit)] != -1) {
-          LiveRegs[static_cast<unsigned>(Unit)] = -1;
-          MBBReachingDefs.append(MBBNumber, Unit, -1);
+        if (LiveRegs[static_cast<unsigned>(Unit)] != FunctionLiveInMarker) {
+          LiveRegs[static_cast<unsigned>(Unit)] = FunctionLiveInMarker;
+          MBBReachingDefs.append(MBBNumber, Unit, FunctionLiveInMarker);
         }
       }
     }
@@ -145,6 +139,7 @@ void ReachingDefInfo::enterBasicBlock(MachineBasicBlock *MBB) {
   }
 
   // Try to coalesce live-out registers from predecessors.
+  bool Initialized = false;
   for (MachineBasicBlock *pred : MBB->predecessors()) {
     assert(unsigned(pred->getNumber()) < MBBOutRegsInfos.size() &&
            "Should have pre-allocated MBBInfos for all MBBs");
@@ -154,10 +149,20 @@ void ReachingDefInfo::enterBasicBlock(MachineBasicBlock *MBB) {
     if (Incoming.empty())
       continue;
 
+    // Directly copy over the reg infos for the first predecessor.
+    if (!Initialized) {
+      LiveRegs = Incoming;
+      Initialized = true;
+      continue;
+    }
+
     // Find the most recent reaching definition from a predecessor.
     for (unsigned Unit = 0; Unit != NumRegUnits; ++Unit)
       LiveRegs[Unit] = std::max(LiveRegs[Unit], Incoming[Unit]);
   }
+
+  if (!Initialized)
+    LiveRegs.assign(NumRegUnits, ReachingDefDefaultVal);
 
   // Insert the most recent reaching definition we found.
   for (unsigned Unit = 0; Unit != NumRegUnits; ++Unit)
@@ -293,11 +298,21 @@ void ReachingDefInfo::run(MachineFunction &mf) {
 }
 
 void ReachingDefInfo::print(raw_ostream &OS) {
-  OS << "RDA results for " << MF->getName() << "\n";
+  // Create a map from instruction to numerical ids.
+  // Since a reaching def can come after instruction,
+  // this map needs to be populated first.
   int Num = 0;
   DenseMap<MachineInstr *, int> InstToNumMap;
+  for (MachineBasicBlock &MBB : *MF) {
+    for (MachineInstr &MI : MBB) {
+      InstToNumMap[&MI] = Num;
+      ++Num;
+    }
+  }
+
   SmallPtrSet<MachineInstr *, 2> Defs;
   for (MachineBasicBlock &MBB : *MF) {
+    OS << printMBBReference(MBB) << ":\n";
     for (MachineInstr &MI : MBB) {
       for (MachineOperand &MO : MI.operands()) {
         Register Reg;
@@ -324,16 +339,23 @@ void ReachingDefInfo::print(raw_ostream &OS) {
           OS << Num << " ";
         OS << "}\n";
       }
-      OS << Num << ": " << MI << "\n";
-      InstToNumMap[&MI] = Num;
-      ++Num;
+      OS << InstToNumMap[&MI] << ": " << MI << "\n";
     }
   }
 }
 
-bool ReachingDefInfoWrapperPass::runOnMachineFunction(MachineFunction &mf) {
-  RDI.run(mf);
+bool ReachingDefInfoWrapperPass::runOnMachineFunction(MachineFunction &MF) {
+  RDI.releaseMemory();
+  PendingMF = &MF;
   return false;
+}
+
+ReachingDefInfo &ReachingDefInfoWrapperPass::getRDI() {
+  if (PendingMF) {
+    RDI.run(*PendingMF);
+    PendingMF = nullptr;
+  }
+  return RDI;
 }
 
 void ReachingDefInfo::releaseMemory() {
@@ -343,6 +365,7 @@ void ReachingDefInfo::releaseMemory() {
   MBBFrameObjsReachingDefs.clear();
   InstIds.clear();
   LiveRegs.clear();
+  TraversedMBBOrder.clear();
 }
 
 void ReachingDefInfo::reset() {
@@ -353,8 +376,6 @@ void ReachingDefInfo::reset() {
 
 void ReachingDefInfo::init() {
   NumRegUnits = TRI->getNumRegUnits();
-  NumStackObjects = MF->getFrameInfo().getNumObjects();
-  ObjectIndexBegin = MF->getFrameInfo().getObjectIndexBegin();
   MBBReachingDefs.init(MF->getNumBlockIDs());
   // Initialize the MBBOutRegsInfos
   MBBOutRegsInfos.resize(MF->getNumBlockIDs());
@@ -383,7 +404,7 @@ void ReachingDefInfo::traverse() {
 }
 
 int ReachingDefInfo::getReachingDef(MachineInstr *MI, Register Reg) const {
-  assert(InstIds.count(MI) && "Unexpected machine instuction.");
+  assert(InstIds.count(MI) && "Unexpected machine instruction.");
   int InstId = InstIds.lookup(MI);
   int DefRes = ReachingDefDefaultVal;
   unsigned MBBNumber = MI->getParent()->getNumber();
@@ -456,7 +477,7 @@ MachineInstr *ReachingDefInfo::getInstFromId(MachineBasicBlock *MBB,
 }
 
 int ReachingDefInfo::getClearance(MachineInstr *MI, Register Reg) const {
-  assert(InstIds.count(MI) && "Unexpected machine instuction.");
+  assert(InstIds.count(MI) && "Unexpected machine instruction.");
   return InstIds.lookup(MI) - getReachingDef(MI, Reg);
 }
 
@@ -663,18 +684,18 @@ MachineInstr *ReachingDefInfo::getLocalLiveOutMIDef(MachineBasicBlock *MBB,
   if (Last == MBB->end())
     return nullptr;
 
+  // Check if Last is the definition
   if (Reg.isStack()) {
     int FrameIndex = Reg.stackSlotIndex();
     if (isFIDef(*Last, FrameIndex, TII))
       return &*Last;
+  } else {
+    for (auto &MO : Last->operands())
+      if (isValidRegDefOf(MO, Reg, TRI))
+        return &*Last;
   }
 
   int Def = getReachingDef(&*Last, Reg);
-
-  for (auto &MO : Last->operands())
-    if (isValidRegDefOf(MO, Reg, TRI))
-      return &*Last;
-
   return Def < 0 ? nullptr : getInstFromId(MBB, Def);
 }
 

@@ -11,6 +11,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
+#include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
@@ -286,8 +287,10 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
         auto &BFI = Frequencies[&F];
         if (!BFI) {
           auto &BPI = Probabilities[&F];
-          BPI = std::make_unique<BranchProbabilityInfo>(F, *LI);
-          BFI = std::make_unique<BlockFrequencyInfo>(F, *BPI, *LI);
+          CycleInfo CI;
+          CI.compute(F);
+          BPI = std::make_unique<BranchProbabilityInfo>(F, CI);
+          BFI = std::make_unique<BlockFrequencyInfo>(F, *BPI, CI);
         }
         auto Frequency = [&](BasicBlock *BB) -> double {
           return BFI->getBlockFreq(BB).getFrequency();

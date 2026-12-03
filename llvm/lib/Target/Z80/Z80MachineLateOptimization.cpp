@@ -536,7 +536,8 @@ static bool shareAbsoluteStoreAddresses(MachineFunction &MF) {
       I = std::next(Stores.back()->getIterator());
       for (MachineInstr *Store : Stores) {
         BuildMI(MBB, Store, Store->getDebugLoc(), TII.get(Z80::LD8pa))
-            .addReg(Address, Store == Stores.back() ? RegState::Kill : 0)
+            .addReg(Address,
+                    Store == Stores.back() ? RegState::Kill : RegState::NoFlags)
             .add(Store->getOperand(1))
             .cloneMemRefs(*Store);
         // The absolute form carries A implicitly, while the register form

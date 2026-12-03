@@ -1,4 +1,4 @@
-# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 #
 # Subregister copy preferences must resolve to the chosen pair's actual byte.
 # CHECK-LABEL: name: subreg_copy

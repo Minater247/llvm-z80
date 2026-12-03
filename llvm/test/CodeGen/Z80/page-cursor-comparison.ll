@@ -1,4 +1,4 @@
-; RUN: llc -O2 -stop-before=irtranslator %s -o - | FileCheck %s
+; RUN: llc -O2 -stop-before=ir-translator %s -o - | FileCheck %s
 ; RUN: %python %S/Inputs/page-cursor-comparison.py llc %s %t.dir
 
 target triple = "z80"

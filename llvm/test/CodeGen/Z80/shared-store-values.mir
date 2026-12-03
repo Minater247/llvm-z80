@@ -1,6 +1,6 @@
 # RUN: llc -run-pass=z80-repeated-store-opt -verify-machineinstrs %s -o - | FileCheck %s
-# RUN: llc -run-pass=z80-repeated-store-opt,z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=RA
-# RUN: llc -run-pass=z80-repeated-store-opt,greedy,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=RA
+# RUN: llc -run-pass=z80-repeated-store-opt,z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=RA
+# RUN: llc -run-pass=z80-repeated-store-opt,greedy,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=RA
 --- |
   target triple = "z80"
   declare void @opaque()

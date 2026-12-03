@@ -1,4 +1,4 @@
-# RUN: llc -run-pass=regallocbasic,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=regallocbasic,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 #
 # Exercise immediate folding when a rematerialized byte has no free register.
 # Both constant definitions and both store addressing modes preserve MMOs.

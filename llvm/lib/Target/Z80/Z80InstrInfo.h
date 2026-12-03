@@ -124,28 +124,30 @@ public:
 								 		MachineInstr::NoFlags) const override;
 	Register isStoreToStackSlot(const MachineInstr &MI,
 										int &FrameIndex) const override;
-	void loadRegFromStackSlot(MachineBasicBlock &MBB,
-									MachineBasicBlock::iterator MI, Register DstReg,
-									int FrameIndex, const TargetRegisterClass *RC,
-									Register VReg,
-									MachineInstr::MIFlag Flags =
-										MachineInstr::NoFlags) const override;
-	Register isLoadFromStackSlot(const MachineInstr &MI,
-									 	int &FrameIndex) const override;
+        void loadRegFromStackSlot(
+            MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+            Register DstReg, int FrameIndex, const TargetRegisterClass *RC,
+            Register VReg, unsigned SubReg = 0,
+            MachineInstr::MIFlag Flags = MachineInstr::NoFlags) const override;
+        Register isLoadFromStackSlot(const MachineInstr &MI,
+                                     int &FrameIndex) const override;
 
-	void rewriteFrameIndex(MachineInstr &MI, unsigned FIOperandNum,
+        void rewriteFrameIndex(MachineInstr &MI, unsigned FIOperandNum,
 												 Register BaseReg, int64_t Offset,
 												 RegScavenger *RS = nullptr, int SPAdj = 0) const;
 
 	bool isReMaterializableImpl(const MachineInstr &MI) const
 			override;
-        bool isIgnorableUse(const MachineOperand &MO) const override;
-        void reMaterialize(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
-										 Register DstReg, unsigned SubIdx, const MachineInstr &Orig) const override;
+        bool isIgnorableUse(const MachineInstr &MI,
+                            unsigned OpIdx) const override;
+        void reMaterialize(
+            MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+            Register DstReg, unsigned SubIdx, const MachineInstr &Orig,
+            LaneBitmask UsedLanes = LaneBitmask::getAll()) const override;
 
-	bool expandPostRAPseudo(MachineInstr &MI) const override;
+        bool expandPostRAPseudo(MachineInstr &MI) const override;
 
-	/// For a comparison instruction, return the source registers in SrcReg and
+        /// For a comparison instruction, return the source registers in SrcReg and
 	/// SrcReg2 if having two register operands, and the value it compares against
 	/// in CmpValue. Return true if the comparison instruction can be analyzed.
 	bool analyzeCompare(const MachineInstr &MI, Register &SrcReg,
@@ -157,29 +159,29 @@ public:
 														Register SrcReg2, int64_t CmpMask, int64_t CmpValue,
 														const MachineRegisterInfo *MRI) const override;
 
-	MachineInstr *optimizeLoadInstr(MachineInstr &MI,
-																	const MachineRegisterInfo *MRI,
-																	Register &FoldAsLoadDefReg,
-																	MachineInstr *&DefMI) const override;
+        MachineInstr *optimizeLoadInstr(MachineInstr &MI,
+                                        const MachineRegisterInfo *MRI,
+                                        Register &FoldAsLoadDefReg,
+                                        MachineInstr *&DefMI,
+                                        MachineInstr *&CopyMI) const override;
 
-	/// Check whether the target can fold a load that feeds a subreg operand
-	/// (or a subreg operand that feeds a store).
-	bool isSubregFoldable() const override { return true; }
+        /// Check whether the target can fold a load that feeds a subreg operand
+        /// (or a subreg operand that feeds a store).
+        bool isSubregFoldable() const override { return true; }
 
-	MachineInstr *foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
-																			ArrayRef<unsigned> Ops,
-																			MachineBasicBlock::iterator InsertPt,
-																			int FrameIndex,
-																			LiveIntervals *LIS = nullptr,
-																			VirtRegMap *VRM = nullptr) const
-override;
-	MachineInstr *foldMemoryOperandImpl(
-			MachineFunction &MF, MachineInstr &MI, ArrayRef<unsigned> Ops,
-			MachineBasicBlock::iterator InsertPt, MachineInstr &LoadMI,
-			LiveIntervals *LIS = nullptr) const override;
+        MachineInstr *foldMemoryOperandImpl(
+            MachineFunction &MF, MachineInstr &MI, ArrayRef<unsigned> Ops,
+            int FrameIndex, MachineInstr *&CopyMI, LiveIntervals *LIS = nullptr,
+            VirtRegMap *VRM = nullptr) const override;
+        MachineInstr *
+        foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
+                              ArrayRef<unsigned> Ops, MachineInstr &LoadMI,
+                              MachineInstr *&CopyMI,
+                              LiveIntervals *LIS = nullptr,
+                              VirtRegMap *VRM = nullptr) const override;
 
-private:
-	bool isRegisterOperandSubClassEq(const MachineOperand &RegMO,
+      private:
+        bool isRegisterOperandSubClassEq(const MachineOperand &RegMO,
 																	 const TargetRegisterClass &RC) const;
 	void updateOperandRegConstraints(MachineFunction &MF,
 																	 MachineInstr &NewMI) const;

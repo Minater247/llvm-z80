@@ -1,5 +1,5 @@
-; RUN: llc -stop-after=irtranslator -verify-machineinstrs %s -o - | FileCheck %s --implicit-check-not=G_SHL
-; RUN: llc -mtriple=ez80 -stop-after=irtranslator -verify-machineinstrs %s -o - | FileCheck %s --implicit-check-not=G_SHL
+; RUN: llc -stop-after=ir-translator -verify-machineinstrs %s -o - | FileCheck %s --implicit-check-not=G_SHL
+; RUN: llc -mtriple=ez80 -stop-after=ir-translator -verify-machineinstrs %s -o - | FileCheck %s --implicit-check-not=G_SHL
 ; RUN: llc -mcpu=z180 -verify-machineinstrs %s -o /dev/null
 ; RUN: llc -mtriple=ez80 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=EZ80
 ; RUN: llc -jump-table-density=100 -verify-machineinstrs %s -o %t.custom.s

@@ -1,4 +1,4 @@
-; RUN: llc -stop-before=irtranslator %s -o - | FileCheck %s
+; RUN: llc -stop-before=ir-translator %s -o - | FileCheck %s
 ; Private read-only bytes can be shared after target-specific specialization.
 target triple = "z80"
 @private = internal global i8 0

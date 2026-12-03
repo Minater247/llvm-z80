@@ -1,4 +1,4 @@
-# RUN: llc -start-before=z80-regalloc -stop-after=virtregrewriter -regalloc=z80 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -start-before=z80-regalloc -stop-after=virt-reg-rewriter -regalloc=z80 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: llc -start-before=z80-regalloc -regalloc=z80 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=FINAL
 #
 # Bank-capable stack accesses lower to ordinary spills when assigned primary

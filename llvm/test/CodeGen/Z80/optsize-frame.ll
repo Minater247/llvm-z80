@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=z80 -verify-machineinstrs -stop-after=prologepilog %s -o - | FileCheck %s
+; RUN: llc -mtriple=z80 -verify-machineinstrs -stop-after=prolog-epilog %s -o - | FileCheck %s
 ; RUN: llc -mtriple=z80 -regalloc=greedy -verify-machineinstrs %s -o /dev/null
 ;
 ; Size-optimized frame setup must provide the ADD's tied source and an LD SP

@@ -7,9 +7,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "AvoidUnconditionalPreprocessorIfCheck.h"
+#include "../utils/LexerUtils.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/Lex/PPCallbacks.h"
 #include "clang/Lex/Preprocessor.h"
+#include "llvm/ADT/STLExtras.h"
 
 using namespace clang::ast_matchers;
 
@@ -43,26 +45,12 @@ struct AvoidUnconditionalPreprocessorIfPPCallbacks : public PPCallbacks {
     if (Loc.isMacroID())
       return false;
 
-    Token Tok;
-    if (Lexer::getRawToken(Loc, Tok, SM, LangOpts, true)) {
-      std::optional<Token> TokOpt = Lexer::findNextToken(Loc, SM, LangOpts);
-      if (!TokOpt || TokOpt->getLocation().isMacroID())
-        return false;
-      Tok = *TokOpt;
-    }
-
-    while (Tok.getLocation() <= ConditionRange.getEnd()) {
-      if (!isImmutableToken(Tok))
-        return false;
-
-      std::optional<Token> TokOpt =
-          Lexer::findNextToken(Tok.getLocation(), SM, LangOpts);
-      if (!TokOpt || TokOpt->getLocation().isMacroID())
-        return false;
-      Tok = *TokOpt;
-    }
-
-    return true;
+    const std::vector<Token> Tokens = utils::lexer::getRawTokens(
+        CharSourceRange::getTokenRange(ConditionRange), SM, LangOpts);
+    if (Tokens.empty())
+      return false;
+    return llvm::all_of(
+        Tokens, [this](const Token &Tok) { return isImmutableToken(Tok); });
   }
 
   bool isImmutableToken(const Token &Tok) {

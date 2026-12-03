@@ -13,6 +13,8 @@
 
 #include "clang/Lex/Lexer.h"
 
+#include "Plugins/ObjectFile/PDB/ObjectFilePDB.h"
+#include "Plugins/ObjectFile/PECOFF/ObjectFilePECOFF.h"
 #include "Plugins/TypeSystem/Clang/TypeSystemClang.h"
 #include "lldb/Core/Debugger.h"
 #include "lldb/Core/Mangled.h"
@@ -123,7 +125,7 @@ public:
 
   PluginProperties() {
     m_collection_sp = std::make_shared<OptionValueProperties>(GetSettingName());
-    m_collection_sp->Initialize(g_symbolfilepdb_properties);
+    m_collection_sp->Initialize(g_symbolfilepdb_properties_def);
   }
 
   bool UseNativeReader() const {
@@ -221,6 +223,8 @@ llvm::StringRef SymbolFilePDB::GetPluginDescriptionStatic() {
 
 lldb_private::SymbolFile *
 SymbolFilePDB::CreateInstance(ObjectFileSP objfile_sp) {
+  if (!llvm::isa_and_nonnull<ObjectFilePECOFF, ObjectFilePDB>(objfile_sp.get()))
+    return nullptr;
   if (UseNativePDB())
     return nullptr;
 
@@ -239,7 +243,8 @@ uint32_t SymbolFilePDB::CalculateAbilities() {
 
   if (!m_session_up) {
     // Lazily load and match the PDB file, but only do this once.
-    std::string exePath = m_objfile_sp->GetFileSpec().GetPath();
+    std::string exePath =
+        m_objfile_sp->GetModule()->GetObjectFile()->GetFileSpec().GetPath();
     auto error = loadDataForEXE(PDB_ReaderType::DIA, llvm::StringRef(exePath),
                                 m_session_up);
     if (error) {
@@ -287,8 +292,10 @@ uint32_t SymbolFilePDB::CalculateAbilities() {
 }
 
 void SymbolFilePDB::InitializeObject() {
-  lldb::addr_t obj_load_address =
-      m_objfile_sp->GetBaseAddress().GetFileAddress();
+  lldb::addr_t obj_load_address = m_objfile_sp->GetModule()
+                                      ->GetObjectFile()
+                                      ->GetBaseAddress()
+                                      .GetFileAddress();
   lldbassert(obj_load_address && obj_load_address != LLDB_INVALID_ADDRESS);
   m_session_up->setLoadAddress(obj_load_address);
   if (!m_global_scope_up)
@@ -903,7 +910,7 @@ uint32_t SymbolFilePDB::ResolveSymbolContext(
         if (source_file.empty())
           continue;
         FileSpec this_spec(source_file, FileSpec::Style::windows);
-        bool need_full_match = !file_spec.GetDirectory().IsEmpty();
+        bool need_full_match = !file_spec.GetDirectory().empty();
         if (FileSpec::Compare(file_spec, this_spec, need_full_match) != 0)
           continue;
       }
@@ -1470,18 +1477,20 @@ void SymbolFilePDB::GetMangledNamesForFunction(
     const std::string &scope_qualified_name,
     std::vector<lldb_private::ConstString> &mangled_names) {}
 
-void SymbolFilePDB::AddSymbols(lldb_private::Symtab &symtab) {
+bool SymbolFilePDB::AddOrModifySymbols(lldb_private::Symtab &symtab) {
+  const size_t num_symbols = symtab.GetNumSymbols();
   std::set<lldb::addr_t> sym_addresses;
   for (size_t i = 0; i < symtab.GetNumSymbols(); i++)
     sym_addresses.insert(symtab.SymbolAtIndex(i)->GetFileAddress());
 
   auto results = m_global_scope_up->findAllChildren<PDBSymbolPublicSymbol>();
   if (!results)
-    return;
+    return false;
 
-  auto section_list = m_objfile_sp->GetSectionList();
+  auto section_list =
+      m_objfile_sp->GetModule()->GetObjectFile()->GetSectionList();
   if (!section_list)
-    return;
+    return false;
 
   while (auto pub_symbol = results->getNext()) {
     auto section_id = pub_symbol->getAddressSection();
@@ -1516,6 +1525,7 @@ void SymbolFilePDB::AddSymbols(lldb_private::Symtab &symtab) {
   }
 
   symtab.Finalize();
+  return symtab.GetNumSymbols() > num_symbols;
 }
 
 void SymbolFilePDB::DumpClangAST(Stream &s, llvm::StringRef filter,
@@ -1757,7 +1767,7 @@ SymbolFilePDB::FindNamespace(lldb_private::ConstString name,
       GetTypeSystemForLanguage(lldb::eLanguageTypeC_plus_plus);
   if (auto err = type_system_or_err.takeError()) {
     LLDB_LOG_ERROR(GetLog(LLDBLog::Symbols), std::move(err),
-                   "Unable to find namespace {1}: {0}", name.AsCString());
+                   "Unable to find namespace {1}: {0}", name);
     return CompilerDeclContext();
   }
   auto ts = *type_system_or_err;

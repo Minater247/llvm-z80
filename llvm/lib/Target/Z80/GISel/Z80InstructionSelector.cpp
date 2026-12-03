@@ -323,7 +323,7 @@ static int64_t getSubRegIndex(unsigned Width, unsigned Off = 0) {
 bool Z80InstructionSelector::selectCopy(MachineInstr &I,
                                         MachineRegisterInfo &MRI) const {
   auto getOpSize = [&](const MachineOperand &MO) {
-    unsigned Size = RBI.getSizeInBits(MO.getReg(), MRI, TRI);
+    unsigned Size = TRI.getRegSizeInBits(MO.getReg(), MRI);
     if (unsigned SubIdx = MO.getSubReg())
       if (unsigned SubSize = TRI.getSubRegIdxSize(SubIdx))
         Size = SubSize;
@@ -369,12 +369,12 @@ bool Z80InstructionSelector::selectCopy(MachineInstr &I,
 
   assert((!SrcReg.isPhysical() || I.isCopy()) &&
          "No phys reg on generic operators");
-  assert((DstSize == SrcSize ||
-          // Copies are a means to setup initial types, the number of
-          // bits may not exactly match.
-          (SrcReg.isPhysical() &&
-           DstSize <= RBI.getSizeInBits(SrcReg, MRI, TRI))) &&
-         "Copy with different width?!");
+  assert(
+      (DstSize == SrcSize ||
+       // Copies are a means to setup initial types, the number of
+       // bits may not exactly match.
+       (SrcReg.isPhysical() && DstSize <= TRI.getRegSizeInBits(SrcReg, MRI))) &&
+      "Copy with different width?!");
 
   if (SrcRegBank.getID() == Z80::GPRRegBankID &&
       DstRegBank.getID() == Z80::GPRRegBankID && SrcSize > DstSize &&
@@ -442,8 +442,8 @@ bool Z80InstructionSelector::select(MachineInstr &I) const {
       if (!selectCopy(*MIB.buildCopy(Acc, I.getOperand(1).getReg()), MRI))
         return false;
       auto Sub = MIB.buildInstr(SubOpc, {}, {I.getOperand(2).getReg()});
-      if (!constrainSelectedInstRegOperands(*Sub, TII, TRI, RBI) ||
-          !selectCopy(*MIB.buildCopy(Dst, Acc), MRI))
+      constrainSelectedInstRegOperands(*Sub, TII, TRI, RBI);
+      if (!selectCopy(*MIB.buildCopy(Dst, Acc), MRI))
         return false;
       I.eraseFromParent();
       return true;
@@ -566,7 +566,8 @@ bool Z80InstructionSelector::select(MachineInstr &I) const {
     return selectBrCond(I, MRI);
   case TargetOpcode::G_BRINDIRECT:
     I.setDesc(TII.get(STI.is24Bit() ? Z80::JP24r : Z80::JP16r));
-    return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    return true;
   case TargetOpcode::G_BRJT:
     return selectBrJT(I, MRI, MF);
   case TargetOpcode::G_IMPLICIT_DEF:
@@ -611,7 +612,8 @@ bool Z80InstructionSelector::selectConstant(MachineInstr &I,
   }
 
   I.setDesc(TII.get(NewOpc));
-  return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  return true;
 }
 
 // Join adjacent byte loads only when no memory operation intervenes. An
@@ -651,8 +653,7 @@ bool Z80InstructionSelector::selectPairLoad(MachineInstr &I,
       Load.addMemOperand(MF.getMachineMemOperand(
           FirstMMO.getPointerInfo(), MachineMemOperand::MOLoad,
           LLT::scalar(16), FirstMMO.getAlign()));
-      if (!constrainSelectedInstRegOperands(*Load, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*Load, TII, TRI, RBI);
       First.setDesc(TII.get(TargetOpcode::COPY));
       First.getOperand(1).setReg(Word);
       First.getOperand(1).setSubReg(Z80::sub_low);
@@ -846,15 +847,15 @@ bool Z80InstructionSelector::selectConsecutiveAdd(
     Register Mid = MRI.createVirtualRegister(&Z80::R16RegClass);
     auto First = BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opc), Mid)
                      .addReg(Previous);
-    if (!constrainSelectedInstRegOperands(*First, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*First, TII, TRI, RBI);
     Previous = Mid;
   }
   I.getOperand(1).setReg(Previous);
   I.removeOperand(2);
   I.setDesc(TII.get(Opc));
   I.setFlags(0);
-  return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  return true;
 }
 
 bool Z80InstructionSelector::selectTruncInc(MachineInstr &I,
@@ -892,7 +893,7 @@ bool Z80InstructionSelector::selectTruncInc(MachineInstr &I,
           Byte = MRI.createVirtualRegister(&Z80::R8RegClass);
           auto Copy = BuildMI(*I.getParent(), I, I.getDebugLoc(),
                               TII.get(TargetOpcode::COPY), Byte)
-                          .addReg(Base, 0, Z80::sub_low);
+                          .addReg(Base, RegState::NoFlags, Z80::sub_low);
           if (!selectCopy(*Copy, MRI))
             return false;
         }
@@ -902,14 +903,14 @@ bool Z80InstructionSelector::selectTruncInc(MachineInstr &I,
           auto Inc = BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opc),
                              NextByte)
                          .addReg(Byte);
-          if (!constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI))
-            return false;
+          constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI);
           Byte = NextByte;
         }
         I.setDesc(TII.get(Opc));
         I.getOperand(1).setReg(Byte);
         I.addImplicitDefUseOperands(*I.getMF());
-        return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        return true;
       }
     }
   }
@@ -991,13 +992,11 @@ bool Z80InstructionSelector::selectSExt(MachineInstr &I,
 
   MachineIRBuilder MIB(I);
   auto Rotate = MIB.buildInstr(Z80::RRC8g, {LLT::scalar(8)}, {SrcReg});
-  if (!constrainSelectedInstRegOperands(*Rotate, TII, TRI, RBI))
-    return false;
+  constrainSelectedInstRegOperands(*Rotate, TII, TRI, RBI);
   auto Fill = MIB.buildInstr(FillOpc);
   if (auto *Use = Fill->findRegisterUseOperand(FillReg, &TRI))
     Use->setIsUndef();
-  if (!constrainSelectedInstRegOperands(*Fill, TII, TRI, RBI))
-    return false;
+  constrainSelectedInstRegOperands(*Fill, TII, TRI, RBI);
   auto CopyFromReg = MIB.buildCopy(DstReg, FillReg);
   if (!RBI.constrainGenericRegister(CopyFromReg.getReg(0), *FillRC, MRI))
     return false;
@@ -1022,11 +1021,9 @@ bool Z80InstructionSelector::selectZExt(MachineInstr &I,
 
   MachineIRBuilder MIB(I);
   auto CopyToA = MIB.buildCopy(Z80::A, SrcReg);
-  if (!constrainSelectedInstRegOperands(*CopyToA, TII, TRI, RBI))
-    return false;
+  constrainSelectedInstRegOperands(*CopyToA, TII, TRI, RBI);
   auto And = MIB.buildInstr(Z80::AND8ai, {}, {int64_t(1)});
-  if (!constrainSelectedInstRegOperands(*And, TII, TRI, RBI))
-    return false;
+  constrainSelectedInstRegOperands(*And, TII, TRI, RBI);
 
   auto CopyFromA = MIB.buildCopy(LLT::scalar(8), Register(Z80::A));
   if (!RBI.constrainGenericRegister(CopyFromA.getReg(0), Z80::R8RegClass, MRI))
@@ -1050,10 +1047,10 @@ bool Z80InstructionSelector::selectAnyExt(MachineInstr &I,
     return true;
 
   const TargetRegisterClass *DstRC = getRegClass(DstReg, MRI);
-  const unsigned DstSize = RBI.getSizeInBits(DstReg, MRI, TRI);
+  const unsigned DstSize = TRI.getRegSizeInBits(DstReg, MRI);
 
   const TargetRegisterClass *SrcRC = getRegClass(SrcReg, MRI);
-  unsigned SrcSize = RBI.getSizeInBits(SrcReg, MRI, TRI);
+  unsigned SrcSize = TRI.getRegSizeInBits(SrcReg, MRI);
 
   assert(RBI.getRegBank(DstReg, MRI, TRI)->getID() ==
              RBI.getRegBank(SrcReg, MRI, TRI)->getID() &&
@@ -1153,7 +1150,8 @@ bool Z80InstructionSelector::selectInOut(MachineInstr &I,
         MachineInstrBuilder(MF, &I).add(ValMO);
       }
       I.addImplicitDefUseOperands(MF);
-      return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      return true;
     }
   }
 
@@ -1186,10 +1184,14 @@ bool Z80InstructionSelector::selectInOut(MachineInstr &I,
                          : Is24Bit ? Z80::OUT24pg : Z80::OUT16pg));
   I.removeOperand(1);
   I.addImplicitDefUseOperands(MF);
-  return RBI.constrainGenericRegister(PtrReg, *PtrRC, MRI) &&
-         RBI.constrainGenericRegister(UndefI.getReg(0), PortRC, MRI) &&
-         RBI.constrainGenericRegister(InsertI.getReg(0), PortRC, MRI) &&
-         constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  if (!RBI.constrainGenericRegister(PtrReg, *PtrRC, MRI))
+    return false;
+  if (!RBI.constrainGenericRegister(UndefI.getReg(0), PortRC, MRI))
+    return false;
+  if (!RBI.constrainGenericRegister(InsertI.getReg(0), PortRC, MRI))
+    return false;
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  return true;
 }
 
 /// Share a constant byte address across a short region of memory accesses.
@@ -1622,8 +1624,10 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
       Adj.addReg(Base).addImm(Offset->getSExtValue());
       if (!IsLoad)
         Adj.addReg(Z80::A);
-      return selectCopy(*Copy, MRI) &&
-             constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      if (!selectCopy(*Copy, MRI))
+        return false;
+      constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      return true;
     }
   }
   bool UnitStep = false;
@@ -1900,8 +1904,10 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
         I.setDesc(TII.get(Opc));
         MIB.add(MOs[0]);
         MIB.addReg(Z80::A, getDefRegState(IsLoad) | RegState::Implicit);
-        return RBI.constrainGenericRegister(ValReg, Z80::R8RegClass, MRI) &&
-               constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        if (!RBI.constrainGenericRegister(ValReg, Z80::R8RegClass, MRI))
+          return false;
+        constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        return true;
       }
       case 16:
         if (STI.is24Bit())
@@ -1912,7 +1918,8 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
         MIB.add(MOs[0]);
         if (!IsLoad)
           MIB.addReg(ValReg);
-        return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        return true;
       case 24:
         assert(STI.is24Bit() && "Illegal memory access size.");
         I.setDesc(TII.get(IsLoad ? Z80::LD24rm : Z80::LD24mr));
@@ -1921,7 +1928,8 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
         MIB.add(MOs[0]);
         if (!IsLoad)
           MIB.addReg(ValReg);
-        return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        return true;
       }
     }
     MOs.clear();
@@ -1944,8 +1952,10 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
     auto Copy = Builder.buildCopy(Register(Z80::A), ValReg);
     I.setDesc(TII.get(Z80::LD8pa));
     MIB.add(MOs[0]).addReg(Z80::A);
-    return selectCopy(*Copy, MRI) &&
-           constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    if (!selectCopy(*Copy, MRI))
+      return false;
+    constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    return true;
   }
   if ((AddressByte || CopySourceByte || AccumulatorByte || SharedAccumulatorByte) &&
       !IsOff && RMWOps.empty()) {
@@ -1984,15 +1994,18 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
       AccumulatorUse->eraseFromParent();
       I.eraseFromParent();
       MRI.markUsesInDebugValueAsUndef(ValReg);
-      return constrainSelectedInstRegOperands(*Load, TII, TRI, RBI);
+      constrainSelectedInstRegOperands(*Load, TII, TRI, RBI);
+      return true;
     }
     MachineIRBuilder Builder(I);
     Builder.setInsertPt(Builder.getMBB(), std::next(Builder.getInsertPt()));
     auto Copy = Builder.buildCopy(ValReg, Register(Z80::A));
     I.setDesc(TII.get(Z80::LD8ap));
     MIB.addDef(Z80::A).add(MOs[0]);
-    return selectCopy(*Copy, MRI) &&
-           constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    if (!selectCopy(*Copy, MRI))
+      return false;
+    constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    return true;
   }
   if (RMWOps.empty()) {
     std::optional<APInt> ValConst;
@@ -2076,8 +2089,7 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
         Reload.addMemOperand(MF.getMachineMemOperand(
             MMO->getPointerInfo(), MachineMemOperand::MOLoad,
             MMO->getMemoryType(), MMO->getAlign(), MMO->getAAInfo()));
-      if (!constrainSelectedInstRegOperands(*Reload, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*Reload, TII, TRI, RBI);
       ValMI->getOperand(0).setReg(MRI.cloneVirtualRegister(ValReg));
     } else if (RMWOrdered) {
       MachineInstr &LoadMI = *MemMOs[1];
@@ -2088,8 +2100,7 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
     }
   }
 
-  if (!constrainSelectedInstRegOperands(I, TII, TRI, RBI))
-    return false;
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
 
   if (WideValReg != ValReg) {
     MachineIRBuilder Builder(*I.getParent(),
@@ -2132,15 +2143,15 @@ bool Z80InstructionSelector::selectFrameIndexOrGep(MachineInstr &I,
               PtrSize == 16 ? &Z80::R16RegClass : &Z80::R24RegClass);
           auto First = BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opc), Mid)
                            .addReg(Previous);
-          if (!constrainSelectedInstRegOperands(*First, TII, TRI, RBI))
-            return false;
+          constrainSelectedInstRegOperands(*First, TII, TRI, RBI);
           Previous = Mid;
         }
         I.getOperand(1).setReg(Previous);
         I.removeOperand(2);
         I.setDesc(TII.get(Opc));
         I.setFlags(0); // The rebased step need not preserve no-wrap flags.
-        return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        return true;
       }
     }
     if (!HasLEA && PtrSize == 16 && OffConst && !OffConst->isSignedIntN(8)) {
@@ -2201,7 +2212,8 @@ bool Z80InstructionSelector::selectFrameIndexOrGep(MachineInstr &I,
         break;
       }
       I.setDesc(TII.get(Opc));
-      return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      return true;
     }
     if (!HasLEA || PtrSize < 16 || !OffConst || !OffConst->isSignedIntN(8)) {
       switch (PtrSize) {
@@ -2218,8 +2230,10 @@ bool Z80InstructionSelector::selectFrameIndexOrGep(MachineInstr &I,
         I.removeOperand(0);
         I.addImplicitDefUseOperands(MF);
         Builder.setInsertPt(Builder.getMBB(), std::next(Builder.getInsertPt()));
-        return selectCopy(*Builder.buildCopy(DstReg, Register(Z80::A)), MRI) &&
-               constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        if (!selectCopy(*Builder.buildCopy(DstReg, Register(Z80::A)), MRI))
+          return false;
+        constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+        return true;
       }
       case 16: Opc = Z80::ADD16ao; break;
       case 24: Opc = Z80::ADD24ao; break;
@@ -2245,7 +2259,8 @@ bool Z80InstructionSelector::selectFrameIndexOrGep(MachineInstr &I,
       }
       I.setDesc(TII.get(Opc));
       I.addImplicitDefUseOperands(MF);
-      return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      return true;
     }
     I.getOperand(2).ChangeToImmediate(OffConst->getSExtValue());
   }
@@ -2263,7 +2278,8 @@ bool Z80InstructionSelector::selectFrameIndexOrGep(MachineInstr &I,
   if (!HasLEA)
     MF.getInfo<Z80MachineFunctionInfo>()->setHasIllegalLEA();
 
-  return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  return true;
 }
 
 bool Z80InstructionSelector::selectMask(MachineInstr &I,
@@ -2287,8 +2303,10 @@ bool Z80InstructionSelector::selectMask(MachineInstr &I,
   I.removeOperand(0);
   I.addImplicitDefUseOperands(MF);
   Builder.setInsertPt(Builder.getMBB(), std::next(Builder.getInsertPt()));
-  return selectCopy(*Builder.buildCopy(DstReg, Register(Z80::A)), MRI) &&
-         constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  if (!selectCopy(*Builder.buildCopy(DstReg, Register(Z80::A)), MRI))
+    return false;
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  return true;
 }
 
 /// Merge complementary byte fields with a single mask. Require single-use
@@ -2341,10 +2359,10 @@ bool Z80InstructionSelector::selectBitfieldMerge(
   auto First = B.buildInstr(Z80::XOR8ar, {}, {Sources[1 - Recent]});
   auto Mask = B.buildInstr(Z80::AND8ai, {}, {int64_t(Masks[Recent])});
   auto Last = B.buildInstr(Z80::XOR8ar, {}, {Sources[1 - Recent]});
-  if (!constrainSelectedInstRegOperands(*First, TII, TRI, RBI) ||
-      !constrainSelectedInstRegOperands(*Mask, TII, TRI, RBI) ||
-      !constrainSelectedInstRegOperands(*Last, TII, TRI, RBI) ||
-      !selectCopy(*B.buildCopy(I.getOperand(0).getReg(), Register(Z80::A)),
+  constrainSelectedInstRegOperands(*First, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(*Mask, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(*Last, TII, TRI, RBI);
+  if (!selectCopy(*B.buildCopy(I.getOperand(0).getReg(), Register(Z80::A)),
                   MRI))
     return false;
   I.eraseFromParent();
@@ -2406,7 +2424,8 @@ bool Z80InstructionSelector::selectALU8(MachineInstr &I,
     I.setDesc(TII.get(Inc ? Z80::INC8r : Z80::DEC8r));
     I.removeOperand(2);
     I.addImplicitDefUseOperands(*I.getMF());
-    return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    return true;
   }
 
   unsigned RotateOpc = 0, RotateCount = 0;
@@ -2526,8 +2545,9 @@ bool Z80InstructionSelector::selectALU8(MachineInstr &I,
                    .addImm(AdjacentOffset)
                    .addImm(MemoryOpc);
     ALU->cloneMemRefs(*I.getMF(), *FoldedLoad);
-    bool Selected = constrainSelectedInstRegOperands(*ALU, TII, TRI, RBI) &&
-                    selectCopy(*Builder.buildCopy(DstReg, Register(Z80::A)), MRI);
+    constrainSelectedInstRegOperands(*ALU, TII, TRI, RBI);
+    bool Selected =
+        selectCopy(*Builder.buildCopy(DstReg, Register(Z80::A)), MRI);
     FoldedLoad->eraseFromParent();
     MRI.markUsesInDebugValueAsUndef(RHSReg);
     I.eraseFromParent();
@@ -2546,7 +2566,8 @@ bool Z80InstructionSelector::selectALU8(MachineInstr &I,
   if (!selectCopy(*Builder.buildCopy(DstReg, Register(Z80::A)), MRI))
     return false;
 
-  return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  return true;
 }
 
 bool Z80InstructionSelector::selectExtract(MachineInstr &I,
@@ -2616,9 +2637,9 @@ bool Z80InstructionSelector::selectUnmergeValues(MachineInstr &I,
     assert(I.getNumOperands() == 3 && "Illegal instruction");
     RC = STI.hasIndexHalfRegs() ? &Z80::R16RegClass : &Z80::G16RegClass;
     MIB.buildInstr(TargetOpcode::COPY, {LoReg}, {})
-        .addReg(SrcReg, 0, Z80::sub_low);
+        .addReg(SrcReg, RegState::NoFlags, Z80::sub_low);
     MIB.buildInstr(TargetOpcode::COPY, {HiReg}, {})
-        .addReg(SrcReg, 0, Z80::sub_high);
+        .addReg(SrcReg, RegState::NoFlags, Z80::sub_high);
     break;
   case 24: {
     Register UpReg = I.getOperand(2).getReg();
@@ -2629,9 +2650,9 @@ bool Z80InstructionSelector::selectUnmergeValues(MachineInstr &I,
     MIB.buildInstr(Z80::LD24or).addFrameIndex(FI).addImm(0).addReg(SrcReg);
     MIB.buildInstr(Z80::LD8ro, {UpReg}, {}).addFrameIndex(FI).addImm(2);
     MIB.buildInstr(TargetOpcode::COPY, {HiReg}, {})
-        .addReg(SrcReg, 0, Z80::sub_high);
+        .addReg(SrcReg, RegState::NoFlags, Z80::sub_high);
     MIB.buildInstr(TargetOpcode::COPY, {LoReg}, {})
-        .addReg(SrcReg, 0, Z80::sub_low);
+        .addReg(SrcReg, RegState::NoFlags, Z80::sub_low);
     if (!RBI.constrainGenericRegister(UpReg, Z80::R8RegClass, MRI))
       return false;
     break;
@@ -2913,24 +2934,22 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
             MRI.getType(Base) == LLT::scalar(16)) {
           auto Inc = MIB.buildInstr(Direction > 0 ? Z80::INCL16 : Z80::DECL16,
                                     {DstReg}, {Previous});
-          if (!constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI))
-            return false;
+          constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI);
         } else {
           // Independent lanes let allocation rematerialize a constant page
           // and preserve either byte across calls. Use the whole-pair form
           // for leaf regions, where updates can retain bank residency.
           Register Byte = MRI.createVirtualRegister(&Z80::R8RegClass);
           auto Copy = MIB.buildInstr(TargetOpcode::COPY, {Byte}, {})
-                          .addReg(Previous, 0, Z80::sub_low);
+                          .addReg(Previous, RegState::NoFlags, Z80::sub_low);
           if (!selectCopy(*Copy, MRI))
             return false;
           auto Inc = MIB.buildInstr(Direction > 0 ? Z80::INC8r : Z80::DEC8r,
                                     {&Z80::R8RegClass}, {Byte});
           auto Insert = MIB.buildInstr(TargetOpcode::INSERT_SUBREG, {DstReg},
                                        {Previous, Inc, int64_t(Z80::sub_low)});
-          if (!constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI) ||
-              !constrainSelectedInstRegOperands(*Insert, TII, TRI, RBI))
-            return false;
+          constrainSelectedInstRegOperands(*Inc, TII, TRI, RBI);
+          constrainSelectedInstRegOperands(*Insert, TII, TRI, RBI);
         }
         if (!SharedLowUses.empty()) {
           // Publish the updated lane for later byte observers. Computing
@@ -2938,7 +2957,7 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
           // pair, defeating the sequential address representation.
           Register Byte = MRI.cloneVirtualRegister(I.getOperand(1).getReg());
           auto Copy = MIB.buildInstr(TargetOpcode::COPY, {Byte}, {})
-                          .addReg(DstReg, 0, Z80::sub_low);
+                          .addReg(DstReg, RegState::NoFlags, Z80::sub_low);
           if (!selectCopy(*Copy, MRI))
             return false;
           for (auto *Use : SharedLowUses) {
@@ -2986,8 +3005,7 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
       if (Page && BankWord) {
         auto Set = MIB.buildInstr(Z80::SETH16, {DstReg},
                                   {Word, Page->getZExtValue()});
-        if (!constrainSelectedInstRegOperands(*Set, TII, TRI, RBI))
-          return false;
+        constrainSelectedInstRegOperands(*Set, TII, TRI, RBI);
         I.eraseFromParent();
         return RBI.constrainGenericRegister(DstReg, *RC, MRI);
       }
@@ -2995,8 +3013,7 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
     auto SeqI = MIB.buildInstr(TargetOpcode::REG_SEQUENCE, {DstReg},
                                {I.getOperand(1), int64_t(Z80::sub_low),
                                 I.getOperand(2), int64_t(Z80::sub_high)});
-    if (!constrainSelectedInstRegOperands(*SeqI, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*SeqI, TII, TRI, RBI);
     break;
   }
   case 24: {
@@ -3013,16 +3030,14 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
       auto SbcI = MIB.buildInstr(Z80::SBC24aa);
       SbcI->findRegisterUseOperand(Z80::UHL, &TRI)->setIsUndef();
       TmpReg = MIB.buildCopy(RC, Register(Z80::UHL)).getReg(0);
-      if (!constrainSelectedInstRegOperands(*AddI, TII, TRI, RBI) ||
-          !constrainSelectedInstRegOperands(*SbcI, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*AddI, TII, TRI, RBI);
+      constrainSelectedInstRegOperands(*SbcI, TII, TRI, RBI);
     } else {
       UpReg = {};
       int FI = MF.getFrameInfo().CreateStackObject(1, Align(1), false);
       auto Store = MIB.buildInstr(Z80::LD8or).addFrameIndex(FI).addImm(0)
                        .add(I.getOperand(3));
-      if (!constrainSelectedInstRegOperands(*Store, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*Store, TII, TRI, RBI);
       TmpReg = MIB.buildInstr(Z80::LD24ro, {RC}, {})
                    .addFrameIndex(FI).addImm(-2).getReg(0);
     }
@@ -3030,16 +3045,14 @@ bool Z80InstructionSelector::selectMergeValues(MachineInstr &I,
       auto InsertI =
           MIB.buildInstr(Z80::INSERT_SUBREG, {RC},
                          {TmpReg, I.getOperand(2), int64_t(Z80::sub_high)});
-      if (!constrainSelectedInstRegOperands(*InsertI, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*InsertI, TII, TRI, RBI);
       TmpReg = InsertI.getReg(0);
     }
     if (I.getOperand(1).getReg() != UpReg) {
       auto InsertI =
           MIB.buildInstr(Z80::INSERT_SUBREG, {RC},
                          {TmpReg, I.getOperand(1), int64_t(Z80::sub_low)});
-      if (!constrainSelectedInstRegOperands(*InsertI, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*InsertI, TII, TRI, RBI);
       TmpReg = InsertI.getReg(0);
     }
     MIB.buildCopy(DstReg, TmpReg);
@@ -3109,8 +3122,7 @@ Z80InstructionSelector::foldCompare(MachineInstr &I, MachineIRBuilder &MIB,
         BitI.add(LoadMI->getOperand(1));
         BitI.addImm(7);
         BitI.cloneMemRefs(*LoadMI);
-        if (!constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI);
         LoadMI->dropMemRefs(MIB.getMF());
         LoadMI->setDesc(TII.get(TargetOpcode::G_IMPLICIT_DEF));
         while (LoadMI->getNumOperands() > 1)
@@ -3119,8 +3131,7 @@ Z80InstructionSelector::foldCompare(MachineInstr &I, MachineIRBuilder &MIB,
       }
     }
     auto BitI = MIB.buildInstr(Z80::BIT8gb, {}, {LHSReg, int64_t(7)});
-    if (!constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI))
-      return Z80::COND_INVALID;
+    constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI);
     return CC == Z80::COND_M ? Z80::COND_NZ : Z80::COND_Z;
   }
 
@@ -3154,43 +3165,34 @@ Z80InstructionSelector::foldCompare(MachineInstr &I, MachineIRBuilder &MIB,
         ConstRHS->Value += Sign;
       else {
         auto CopyRHSToA = MIB.buildCopy(Register(Z80::A), RHSReg);
-        if (!constrainSelectedInstRegOperands(*CopyRHSToA, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*CopyRHSToA, TII, TRI, RBI);
         auto AddRHS = MIB.buildInstr(Z80::ADD8ai, {}, {Sign});
-        if (!constrainSelectedInstRegOperands(*AddRHS, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*AddRHS, TII, TRI, RBI);
         auto CopyRHSFromA = MIB.buildCopy(OpTy, Register(Z80::A));
-        if (!constrainSelectedInstRegOperands(*CopyRHSFromA, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*CopyRHSFromA, TII, TRI, RBI);
         RHSReg = CopyRHSFromA.getReg(0);
       }
       auto CopyLHSToA = MIB.buildCopy(Register(Z80::A), LHSReg);
-      if (!constrainSelectedInstRegOperands(*CopyLHSToA, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*CopyLHSToA, TII, TRI, RBI);
       auto AddLHS = MIB.buildInstr(Z80::ADD8ai, {}, {Sign});
-      if (!constrainSelectedInstRegOperands(*AddLHS, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*AddLHS, TII, TRI, RBI);
       auto CopyLHSFromA = MIB.buildCopy(OpTy, Register(Z80::A));
-      if (!constrainSelectedInstRegOperands(*CopyLHSFromA, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*CopyLHSFromA, TII, TRI, RBI);
       LHSReg = CopyLHSFromA.getReg(0);
       if (!RBI.constrainGenericRegister(LHSReg, Z80::R8RegClass, MRI))
         return Z80::COND_INVALID;
     } else {
       auto LDI = MIB.buildInstr(LDIOpc, {OpTy}, {Sign});
-      if (!constrainSelectedInstRegOperands(*LDI, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*LDI, TII, TRI, RBI);
       if (ConstRHS)
         ConstRHS->Value += Sign;
       else {
         auto AddRHS = MIB.buildInstr(AddOpc, {OpTy}, {RHSReg, LDI});
-        if (!constrainSelectedInstRegOperands(*AddRHS, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*AddRHS, TII, TRI, RBI);
         RHSReg = AddRHS.getReg(0);
       }
       auto AddLHS = MIB.buildInstr(AddOpc, {OpTy}, {LHSReg, LDI});
-      if (!constrainSelectedInstRegOperands(*AddLHS, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*AddLHS, TII, TRI, RBI);
       LHSReg = AddLHS.getReg(0);
     }
     switch (CC) {
@@ -3227,8 +3229,7 @@ Z80InstructionSelector::foldCompare(MachineInstr &I, MachineIRBuilder &MIB,
             unsigned BitIdx = llvm::countr_zero(static_cast<unsigned>(Mask8));
             BitI.addImm(BitIdx);
             BitI.cloneMemRefs(*LoadMI);
-            if (!constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI))
-              return Z80::COND_INVALID;
+            constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI);
             if (MachineInstr *AndMI = MRI.getVRegDef(LHSReg)) {
               AndMI->setDesc(TII.get(TargetOpcode::G_IMPLICIT_DEF));
               while (AndMI->getNumOperands() > 1)
@@ -3259,17 +3260,14 @@ Z80InstructionSelector::foldCompare(MachineInstr &I, MachineIRBuilder &MIB,
         // Another condition may overwrite flags after the original G_ICMP.
         auto CopyHi = MIB.buildCopy(Register(Z80::A), LHSReg);
         CopyHi->getOperand(1).setSubReg(Z80::sub_high);
-        if (!constrainSelectedInstRegOperands(*CopyHi, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*CopyHi, TII, TRI, RBI);
         Register LoReg = MRI.createVirtualRegister(&Z80::R8RegClass);
         auto CopyLo = MIB.buildCopy(LoReg, LHSReg);
         CopyLo->getOperand(1).setSubReg(Z80::sub_low);
-        if (!constrainSelectedInstRegOperands(*CopyLo, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*CopyLo, TII, TRI, RBI);
         auto OrLo = MIB.buildInstr(Z80::OR8ar);
         OrLo.addReg(LoReg);
-        if (!constrainSelectedInstRegOperands(*OrLo, TII, TRI, RBI))
-          return Z80::COND_INVALID;
+        constrainSelectedInstRegOperands(*OrLo, TII, TRI, RBI);
         return CC;
       } else {
         Opc = Z80::Cmp24a0;
@@ -3282,8 +3280,7 @@ Z80InstructionSelector::foldCompare(MachineInstr &I, MachineIRBuilder &MIB,
     } else {
       auto LDI =
           MIB.buildInstr(LDIOpc, {OpTy}, {ConstRHS->Value.getSExtValue()});
-      if (!constrainSelectedInstRegOperands(*LDI, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*LDI, TII, TRI, RBI);
       Ops.clear();
       Ops.push_back(LDI.getReg(0));
     }
@@ -3291,13 +3288,11 @@ Z80InstructionSelector::foldCompare(MachineInstr &I, MachineIRBuilder &MIB,
 
   if (Reg.isValid()) {
     auto Copy = MIB.buildCopy(Reg, LHSReg);
-    if (!constrainSelectedInstRegOperands(*Copy, TII, TRI, RBI))
-      return Z80::COND_INVALID;
+    constrainSelectedInstRegOperands(*Copy, TII, TRI, RBI);
   }
   if (Ops.size() || Reg.isValid()) {
     auto Cmp = MIB.buildInstr(Opc, {}, Ops);
-    if (!constrainSelectedInstRegOperands(*Cmp, TII, TRI, RBI))
-      return Z80::COND_INVALID;
+    constrainSelectedInstRegOperands(*Cmp, TII, TRI, RBI);
   }
   if (IsSigned && OptSize)
     STI.getCallLowering()->buildSCMP(MIB);
@@ -3387,8 +3382,7 @@ Z80::CondCode Z80InstructionSelector::foldExtendedAddSub(
       if (!RBI.constrainGenericRegister(SetCC.getReg(0), Z80::R8RegClass, MRI))
         return Z80::COND_INVALID;
       auto BitI = MIB.buildInstr(Z80::RRC8g, {LLT::scalar(8)}, {SetCC});
-      if (!constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI);
       if (!select(*SetCC))
         return Z80::COND_INVALID;
     }
@@ -3412,8 +3406,7 @@ Z80::CondCode Z80InstructionSelector::foldExtendedAddSub(
   else
     SrcOps.push_back(RHSReg);
   MachineInstrBuilder AddSubI = MIB.buildInstr(AddSubOpc, DstOps, SrcOps);
-  if (!constrainSelectedInstRegOperands(*AddSubI, TII, TRI, RBI))
-    return Z80::COND_INVALID;
+  constrainSelectedInstRegOperands(*AddSubI, TII, TRI, RBI);
   if (MoveDef) {
     DstMO.setReg(createGenericVirtualRegister(MRI, OpTy));
     if (AddSubReg.isValid()) {
@@ -3550,8 +3543,7 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
       auto BitI = MIB.buildInstr(Z80::BIT8gb, {}, {CondReg, int64_t(0)});
       if (CondRC != &Z80::G8RegClass)
         BitI->getOperand(0).setSubReg(Z80::sub_low);
-      if (!constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI);
       CC = PreferredCC != Z80::COND_PE ? Z80::COND_NZ : Z80::COND_PE;
       break;
     }
@@ -3562,8 +3554,7 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
       auto RotateI = MIB.buildInstr(Z80::RRC8g, {s1}, {CondReg});
       if (CondRC != &Z80::R8RegClass)
         RotateI->getOperand(1).setSubReg(Z80::sub_low);
-      if (!constrainSelectedInstRegOperands(*RotateI, TII, TRI, RBI))
-        return Z80::COND_INVALID;
+      constrainSelectedInstRegOperands(*RotateI, TII, TRI, RBI);
       CC = PreferredCC != Z80::COND_M ? Z80::COND_C : Z80::COND_M;
       break;
     }
@@ -3598,7 +3589,8 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
                                                       : Z80::ASHR8v;
     I.setDesc(TII.get(ShiftOpc));
     I.addImplicitDefUseOperands(*I.getMF());
-    return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+    return true;
   }
 
   if (Ty == LLT::scalar(8) &&
@@ -3627,16 +3619,15 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
     Register Lo = MRI.createGenericVirtualRegister(Byte);
     Register Hi = MRI.createGenericVirtualRegister(Byte);
     MIB.buildInstr(TargetOpcode::COPY, {Lo}, {})
-        .addReg(SrcReg, 0, Z80::sub_low);
+        .addReg(SrcReg, RegState::NoFlags, Z80::sub_low);
     MIB.buildInstr(TargetOpcode::COPY, {Hi}, {})
-        .addReg(SrcReg, 0, Z80::sub_high);
+        .addReg(SrcReg, RegState::NoFlags, Z80::sub_high);
     for (unsigned N = Amt->Value.getZExtValue(); N; --N) {
       auto Shift = MIB.buildInstr(
           Opc == TargetOpcode::G_LSHR ? Z80::SRL8g : Z80::SRA8g, {Byte}, {Hi});
       auto Rotate = MIB.buildInstr(Z80::RR8g, {Byte}, {Lo});
-      if (!constrainSelectedInstRegOperands(*Shift, TII, TRI, RBI) ||
-          !constrainSelectedInstRegOperands(*Rotate, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*Shift, TII, TRI, RBI);
+      constrainSelectedInstRegOperands(*Rotate, TII, TRI, RBI);
       Hi = Shift.getReg(0);
       Lo = Rotate.getReg(0);
     }
@@ -3644,7 +3635,8 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
                               {Lo, int64_t(Z80::sub_low), Hi,
                                int64_t(Z80::sub_high)});
     I.eraseFromParent();
-    return constrainSelectedInstRegOperands(*Pair, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*Pair, TII, TRI, RBI);
+    return true;
   }
 
   bool ShareShorterShift = false;
@@ -3702,8 +3694,7 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
       auto Rotate =
           MIB.buildInstr(Opc == TargetOpcode::G_SHL ? Z80::RRC8g : Z80::RLC8g,
                          {Ty}, {Rotated});
-      if (!constrainSelectedInstRegOperands(*Rotate, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*Rotate, TII, TRI, RBI);
       Rotated = Rotate.getReg(0);
     }
     MIB.buildCopy(Z80::A, Rotated);
@@ -3713,8 +3704,10 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
                                             : 0xff >> Count)});
     MIB.buildCopy(DstReg, Register(Z80::A));
     I.eraseFromParent();
-    return constrainSelectedInstRegOperands(*Mask, TII, TRI, RBI) &&
-           RBI.constrainGenericRegister(DstReg, Z80::R8RegClass, MRI);
+    constrainSelectedInstRegOperands(*Mask, TII, TRI, RBI);
+    if (!RBI.constrainGenericRegister(DstReg, Z80::R8RegClass, MRI))
+      return false;
+    return true;
   }
 
   if (Opc == TargetOpcode::G_LSHR && Ty == LLT::scalar(16) && Amt->Value == 8) {
@@ -3723,17 +3716,17 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
         !RBI.constrainGenericRegister(SrcReg, Z80::R16RegClass, MRI))
       return false;
 
-    auto CopyLow =
-        MIB.buildInstr(TargetOpcode::COPY)
-            .addDef(DstReg, RegState::Define, Z80::sub_low)
-            .addReg(SrcReg, 0, Z80::sub_high);
+    auto CopyLow = MIB.buildInstr(TargetOpcode::COPY)
+                       .addDef(DstReg, RegState::Define, Z80::sub_low)
+                       .addReg(SrcReg, RegState::NoFlags, Z80::sub_high);
     auto ZeroHigh =
         MIB.buildInstr(Z80::LD8r0)
             .addDef(DstReg, RegState::Define, Z80::sub_high);
 
     I.eraseFromParent();
-    return constrainSelectedInstRegOperands(*CopyLow, TII, TRI, RBI) &&
-           constrainSelectedInstRegOperands(*ZeroHigh, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*CopyLow, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*ZeroHigh, TII, TRI, RBI);
+    return true;
   }
 
   if ((Opc == TargetOpcode::G_SHL || Opc == TargetOpcode::G_LSHR ||
@@ -3747,15 +3740,13 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
     auto ShiftI =
         MIB.buildInstr(TargetOpc,
                        {ShiftVal == 1 ? DstOp{DstReg} : DstOp{Ty}}, {SrcReg});
-    if (!constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI);
     Register Reg = ShiftI.getReg(0);
     while (--ShiftVal) {
       ShiftI = MIB.buildInstr(TargetOpc,
                               {ShiftVal == 1 ? DstOp{DstReg} : DstOp{Ty}},
                               {Reg});
-      if (!constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI);
       Reg = ShiftI.getReg(0);
     }
     I.eraseFromParent();
@@ -3773,15 +3764,13 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
     auto ShiftI =
         MIB.buildInstr(TargetOpc,
                        {ShiftVal == 1 ? DstOp{DstReg} : DstOp{Ty}}, {SrcReg});
-    if (!constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI);
     Register Reg = ShiftI.getReg(0);
     while (--ShiftVal) {
       ShiftI = MIB.buildInstr(TargetOpc,
                               {ShiftVal == 1 ? DstOp{DstReg} : DstOp{Ty}},
                               {Reg});
-      if (!constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI);
       Reg = ShiftI.getReg(0);
     }
     I.eraseFromParent();
@@ -3828,9 +3817,11 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
     auto SbcI = MIB.buildInstr(SbcOpc);
     MIB.buildCopy(DstReg, Reg);
     I.eraseFromParent();
-    return constrainSelectedInstRegOperands(*AddI, TII, TRI, RBI) &&
-           constrainSelectedInstRegOperands(*SbcI, TII, TRI, RBI) &&
-           RBI.constrainGenericRegister(DstReg, *RC, MRI);
+    constrainSelectedInstRegOperands(*AddI, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*SbcI, TII, TRI, RBI);
+    if (!RBI.constrainGenericRegister(DstReg, *RC, MRI))
+      return false;
+    return true;
   }
   llvm_unreachable("Illegal shift amount");
 }
@@ -3869,10 +3860,9 @@ bool Z80InstructionSelector::selectFunnelShift(MachineInstr &I,
     if (HiReg != LoReg)
       RotateI = MIB.buildInstr(IsLeft ? Z80::RL8g : Z80::RR8g,
                                {Count ? DstOp{Ty} : DstOp{DstReg}}, {LoReg});
-    if (!constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI) ||
-        (HiReg != LoReg &&
-         !constrainSelectedInstRegOperands(*RotateI, TII, TRI, RBI)))
-      return false;
+    constrainSelectedInstRegOperands(*ShiftI, TII, TRI, RBI);
+    if (HiReg != LoReg)
+      constrainSelectedInstRegOperands(*RotateI, TII, TRI, RBI);
     LoReg = (HiReg != LoReg ? &RotateI : &ShiftI)->getReg(0);
     HiReg = ShiftI.getReg(0);
   }
@@ -3897,15 +3887,15 @@ bool Z80InstructionSelector::selectPageStep(
     return false;
   MachineIRBuilder MIB(I);
   auto High = MIB.buildInstr(TargetOpcode::COPY, {&Z80::R8RegClass}, {})
-                  .addReg(Base, 0, Z80::sub_high);
+                  .addReg(Base, RegState::NoFlags, Z80::sub_high);
   auto Step = MIB.buildInstr(Dec ? Z80::DEC8r : Z80::INC8r,
                             {&Z80::R8RegClass}, {High});
   auto Insert = MIB.buildInstr(TargetOpcode::INSERT_SUBREG, {Dst},
                               {Base, Step, int64_t(Z80::sub_high)});
-  if (!selectCopy(*High, MRI) ||
-      !constrainSelectedInstRegOperands(*Step, TII, TRI, RBI) ||
-      !constrainSelectedInstRegOperands(*Insert, TII, TRI, RBI))
+  if (!selectCopy(*High, MRI))
     return false;
+  constrainSelectedInstRegOperands(*Step, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(*Insert, TII, TRI, RBI);
   I.eraseFromParent();
   return true;
 }
@@ -3939,8 +3929,7 @@ bool Z80InstructionSelector::selectConditionalPageStep(
       return false;
     auto Step = MIB.buildInstr(Sub ? Z80::DECH16cc : Z80::INCH16cc, {Dst},
                               {I.getOperand(3 - Op).getReg(), int64_t(CC)});
-    if (!constrainSelectedInstRegOperands(*Step, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*Step, TII, TRI, RBI);
     I.eraseFromParent();
     return true;
   }
@@ -3970,8 +3959,7 @@ bool Z80InstructionSelector::selectConditionalStep(
       return false;
     auto Step = MIB.buildInstr(Sub ? Z80::DEC16cc : Z80::INC16cc,
                               {Dst}, {Base, int64_t(CC)});
-    if (!constrainSelectedInstRegOperands(*Step, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*Step, TII, TRI, RBI);
     I.eraseFromParent();
     return true;
   }
@@ -4036,23 +4024,20 @@ bool Z80InstructionSelector::selectSetCond(unsigned ExtOpc, Register DstReg,
     auto FalseI = MIB.buildInstr(SetOpc, {DstTy}, {int64_t(0)});
     auto SelectI =
         MIB.buildInstr(SelectOpc, {DstReg}, {TrueI, FalseI, int64_t(CC)});
-    if (!constrainSelectedInstRegOperands(*FalseI, TII, TRI, RBI) ||
-        !constrainSelectedInstRegOperands(*TrueI, TII, TRI, RBI) ||
-        !constrainSelectedInstRegOperands(*SelectI, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*FalseI, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*TrueI, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*SelectI, TII, TRI, RBI);
   } else {
     auto FillI = MIB.buildInstr(FillOpc);
     if (auto *Use = FillI->findRegisterUseOperand(FillReg, &TRI))
       Use->setIsUndef();
-    if (!constrainSelectedInstRegOperands(*FillI, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*FillI, TII, TRI, RBI);
     if (ExtOpc == TargetOpcode::G_ZEXT) {
       Register TmpReg = MIB.buildCopy(DstTy, FillReg).getReg(0);
       if (!RBI.constrainGenericRegister(TmpReg, *DstRC, MRI))
         return false;
       auto IncI = MIB.buildInstr(IncOpc, {DstReg}, {TmpReg});
-      if (!constrainSelectedInstRegOperands(*IncI, TII, TRI, RBI))
-        return false;
+      constrainSelectedInstRegOperands(*IncI, TII, TRI, RBI);
     } else if (!RBI.constrainGenericRegister(
                    MIB.buildCopy(DstReg, FillReg).getReg(0), *DstRC, MRI))
       return false;
@@ -4094,7 +4079,8 @@ bool Z80InstructionSelector::selectSelect(MachineInstr &I,
   I.getOperand(3).ChangeToImmediate(CC);
   I.addImplicitDefUseOperands(MF);
 
-  return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+  return true;
 }
 
 bool Z80InstructionSelector::selectBrCond(MachineInstr &I,
@@ -4151,10 +4137,9 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
     auto Carry = MIB.buildInstr(Z80::ADC8ar, {}, {Register(Z80::H)});
     auto High = MIB.buildInstr(Z80::SUB8ar, {}, {Register(Z80::L)});
     MIB.buildCopy(Z80::H, Register(Z80::A));
-    if (!constrainSelectedInstRegOperands(*Low, TII, TRI, RBI) ||
-        !constrainSelectedInstRegOperands(*Carry, TII, TRI, RBI) ||
-        !constrainSelectedInstRegOperands(*High, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*Low, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*Carry, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*High, TII, TRI, RBI);
     AddrReg = Z80::HL;
     AddressAdds = 0;
   }
@@ -4162,8 +4147,7 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
   for (unsigned Factor = 0; Factor != AddressAdds; ++Factor) {
     auto Add = MIB.buildInstr(STI.is24Bit() ? Z80::ADD24ao : Z80::ADD16ao,
                               {AddrTy}, {AddrReg, IndexReg});
-    if (!constrainSelectedInstRegOperands(*Add, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*Add, TII, TRI, RBI);
     AddrReg = Add.getReg(0);
   }
 
@@ -4181,11 +4165,10 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
                               {Register(Z80::HL)});
     MIB.buildCopy(Z80::L, Register(Z80::A));
     auto Jump = MIB.buildInstr(Z80::JP16r, {}, {Register(Z80::HL)});
-    if (!constrainSelectedInstRegOperands(*Low, TII, TRI, RBI) ||
-        !constrainSelectedInstRegOperands(*Step, TII, TRI, RBI) ||
-        !constrainSelectedInstRegOperands(*High, TII, TRI, RBI) ||
-        !constrainSelectedInstRegOperands(*Jump, TII, TRI, RBI))
-      return false;
+    constrainSelectedInstRegOperands(*Low, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*Step, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*High, TII, TRI, RBI);
+    constrainSelectedInstRegOperands(*Jump, TII, TRI, RBI);
     I.eraseFromParent();
     return true;
   }
@@ -4194,13 +4177,11 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
                                  ? Z80::LD24rp
                                  : STI.hasEZ80Ops() ? Z80::LD16rp : Z80::LD88rp,
                              {AddrTy}, {AddrReg});
-  if (!constrainSelectedInstRegOperands(*Load, TII, TRI, RBI))
-    return false;
+  constrainSelectedInstRegOperands(*Load, TII, TRI, RBI);
 
   auto Jump =
       MIB.buildInstr(STI.is24Bit() ? Z80::JP24r : Z80::JP16r, {}, {Load});
-  if (!constrainSelectedInstRegOperands(*Jump, TII, TRI, RBI))
-    return false;
+  constrainSelectedInstRegOperands(*Jump, TII, TRI, RBI);
 
   I.eraseFromParent();
   return true;

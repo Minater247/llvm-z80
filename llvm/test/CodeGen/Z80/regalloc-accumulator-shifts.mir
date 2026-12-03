@@ -1,5 +1,5 @@
-# RUN: llc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
-# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 # Three cheap accumulator instructions repay the two boundary copies.
 # Result flags must be dead for the shorter accumulator forms.
 # CHECK-LABEL: name: shifts

@@ -47,7 +47,7 @@ for allocator in ('z80', 'greedy'):
                          '-mattr='+('+' if bank else '-')+'alternate-regs',
                          '-z80-rotate-counted-loops='+str(enabled).lower(), str(ir)]
                 prepared = subprocess.check_output(
-                    [*flags, '-stop-before=irtranslator', '-o', '-'], text=True)
+                    [*flags, '-stop-before=ir-translator', '-o', '-'], text=True)
                 # The guarded body becomes the header only when entry is proven.
                 assert ('icmp eq i8 %next, 0' in prepared) == (enabled and nonempty)
                 assert ('icmp eq i16 %next, 0' in prepared) == enabled

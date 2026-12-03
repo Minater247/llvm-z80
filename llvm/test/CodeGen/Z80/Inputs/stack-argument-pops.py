@@ -60,7 +60,7 @@ body: |
     cases = 0
     for bank in (False, True):
         assembly = subprocess.check_output([
-            args.llc, '-start-before=prologepilog', '-verify-machineinstrs',
+            args.llc, '-start-before=prolog-epilog', '-verify-machineinstrs',
             '-mattr=' + ('+' if bank else '-') + 'alternate-regs',
             str(source), '-o', '-'], text=True)
         (args.work / ('bank.s' if bank else 'default.s')).write_text(assembly)

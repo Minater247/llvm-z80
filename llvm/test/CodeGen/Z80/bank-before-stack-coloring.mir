@@ -1,4 +1,4 @@
-# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virtregrewriter,z80-alternate-regalloc,stack-slot-coloring -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-regalloc,virt-reg-rewriter,z80-alternate-regalloc,stack-slot-coloring -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: llc -mattr=+alternate-regs -debug-pass=Structure -o /dev/null %S/alternate-calls.ll 2>&1 | FileCheck %s --check-prefix=PIPELINE
 # PIPELINE: Virtual Register Rewriter
 # PIPELINE: Z80 Alternate Bank Allocator

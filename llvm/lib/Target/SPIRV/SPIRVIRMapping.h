@@ -64,7 +64,9 @@ enum SpecialTypeKind {
   STK_Value,
   STK_MachineInstr,
   STK_VkBuffer,
+  STK_Padding,
   STK_ExplictLayoutType,
+  STK_UntypedPointer,
   STK_Last = -1
 };
 
@@ -103,8 +105,9 @@ inline IRHandle irhandle_image(const Type *SampledTy, unsigned Dim,
       SpecialTypeKind::STK_Image);
 }
 
-inline IRHandle irhandle_sampled_image(const Type *SampledTy,
-                                       const MachineInstr *ImageTy) {
+inline IRHandle
+irhandle_image(const Type *SampledTy, const MachineInstr *ImageTy,
+               SpecialTypeKind Kind = SpecialTypeKind::STK_Image) {
   assert(ImageTy->getOpcode() == SPIRV::OpTypeImage);
   unsigned AC = AccessQualifier::AccessQualifier::None;
   if (ImageTy->getNumOperands() > 8)
@@ -116,7 +119,12 @@ inline IRHandle irhandle_sampled_image(const Type *SampledTy,
           ImageTy->getOperand(4).getImm(), ImageTy->getOperand(5).getImm(),
           ImageTy->getOperand(6).getImm(), ImageTy->getOperand(7).getImm(), AC)
           .Val,
-      SpecialTypeKind::STK_SampledImage);
+      Kind);
+}
+
+inline IRHandle irhandle_sampled_image(const Type *SampledTy,
+                                       const MachineInstr *ImageTy) {
+  return irhandle_image(SampledTy, ImageTy, SpecialTypeKind::STK_SampledImage);
 }
 
 inline IRHandle irhandle_sampler() {
@@ -147,6 +155,15 @@ inline IRHandle irhandle_vkbuffer(const Type *ElementType,
                                   bool IsWriteable) {
   return std::make_tuple(ElementType, (SC << 1) | IsWriteable,
                          SpecialTypeKind::STK_VkBuffer);
+}
+
+inline IRHandle irhandle_padding(unsigned Width) {
+  return std::make_tuple(nullptr, Width, SpecialTypeKind::STK_Padding);
+}
+
+inline IRHandle irhandle_untyped_pointer(unsigned AddressSpace) {
+  return std::make_tuple(nullptr, AddressSpace,
+                         SpecialTypeKind::STK_UntypedPointer);
 }
 
 inline IRHandle irhandle_explict_layout_type(const Type *Ty) {
@@ -285,11 +302,6 @@ public:
     if (RequiresExplicitLayout && SPIRV::type_has_layout_decoration(T))
       return findMI(SPIRV::irhandle_explict_layout_type(T), MF);
     return findMI(SPIRV::handle(T), MF);
-  }
-
-  const MachineInstr *findMI(const MachineInstr *Obj,
-                             const MachineFunction *MF) {
-    return findMI(SPIRV::handle(Obj), MF);
   }
 };
 } // namespace llvm

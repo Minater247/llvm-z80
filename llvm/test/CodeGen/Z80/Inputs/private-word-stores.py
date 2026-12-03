@@ -45,7 +45,7 @@ for banks in (False, True):
             args = [llc, '-O2', '-regalloc='+allocator,
                     '-mattr='+('+' if banks else '-')+'alternate-regs',
                     '-verify-machineinstrs', str(path)]
-            prepared = subprocess.check_output([*args, '-stop-before=irtranslator', '-o', '-'], text=True)
+            prepared = subprocess.check_output([*args, '-stop-before=ir-translator', '-o', '-'], text=True)
             body = prepared.split('define void @update(', 1)[1].split('define i16 @observe(', 1)[0]
             if variant in ('low', 'high', 'commuted'):
                 assert 'store i8' in body and 'store i16' not in body, (variant, body)

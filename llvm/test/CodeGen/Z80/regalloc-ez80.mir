@@ -1,4 +1,4 @@
-# RUN: llc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 # 24-bit registers alias their 16-bit and byte subregisters.
 # CHECK-LABEL: name: triples_and_bytes
 # CHECK: $ubc = LD24ri 1234

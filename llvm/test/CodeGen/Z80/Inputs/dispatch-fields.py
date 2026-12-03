@@ -25,7 +25,7 @@ for allocator in ('z80', 'greedy'):
             subprocess.run([*flags, '-o', str(out)], check=True)
             if allocator == 'z80' and not bank:
                 ir = out.with_suffix('.mir')
-                subprocess.run([*flags, '-stop-before=irtranslator', '-o', str(ir)], check=True)
+                subprocess.run([*flags, '-stop-before=ir-translator', '-o', str(ir)], check=True)
                 assert ('dispatch.field' in ir.read_text()) == enabled
                 branch = ir.read_text().split('@branch_dispatch(', 1)[1]
                 entry = branch.split('br i1', 1)[0]

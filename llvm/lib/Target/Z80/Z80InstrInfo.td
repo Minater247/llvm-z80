@@ -166,12 +166,18 @@ def Z80_COND_M  : PatLeaf<(i8 7)>;
 // Z80 Operand Definitions.
 //===----------------------------------------------------------------------===//
 
-def gptr_rc : PointerLikeRegClass<1>;
-def optr_rc : PointerLikeRegClass<2>;
-def aptr_rc : PointerLikeRegClass<3>;
-def iptr_rc : PointerLikeRegClass<4>;
-def rptr_rc : PointerLikeRegClass<5>;
-def hptr_rc : PointerLikeRegClass<6>;
+def Z80Mode24 : HwMode<[In24BitMode]>;
+class Z80PointerRegClass<RegisterClass RC16, RegisterClass RC24>
+    : RegClassByHwMode<[DefaultMode, Z80Mode24], [RC16, RC24]>;
+
+def gptr_rc : Z80PointerRegClass<G16, G24>;
+def optr_rc : Z80PointerRegClass<O16, O24>;
+def aptr_rc : Z80PointerRegClass<A16, A24>;
+def iptr_rc : Z80PointerRegClass<I16, I24>;
+def rptr_rc : Z80PointerRegClass<R16, R24>;
+def hptr_rc : Z80PointerRegClass<H16, H24>;
+
+defm : RemapAllTargetPseudoPointerOperands<rptr_rc>;
 
 // Assembly memory operands retain their addressing form until matching.
 class Z80AsmOperand<string name, string render> : AsmOperandClass {

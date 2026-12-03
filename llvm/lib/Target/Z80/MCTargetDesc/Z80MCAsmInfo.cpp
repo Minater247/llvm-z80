@@ -15,9 +15,9 @@
 #include "llvm/TargetParser/Triple.h"
 using namespace llvm;
 
-void Z80MCAsmInfoELF::anchor() { }
-
-Z80MCAsmInfoELF::Z80MCAsmInfoELF(const Triple &T) {
+Z80MCAsmInfoELF::Z80MCAsmInfoELF(const Triple &T,
+                                 const MCTargetOptions &Options)
+    : MCAsmInfoELF(T, Options) {
   bool Is16Bit = T.isArch16Bit() || T.getEnvironment() == Triple::CODE16;
   CodePointerSize = CalleeSaveStackSlotSize = Is16Bit ? 2 : 3;
   MaxInstLength = 6;
@@ -46,13 +46,4 @@ Z80MCAsmInfoELF::Z80MCAsmInfoELF(const Triple &T) {
   UseLogicalShr = false;
 
   SupportsDebugInformation = true;
-  ExceptionsType = ExceptionHandling::DwarfCFI;
-}
-
-bool Z80MCAsmInfoELF::isAcceptableChar(char C) const {
-  return MCAsmInfo::isAcceptableChar(C);// || C == '%' || C == '^';
-}
-
-bool Z80MCAsmInfoELF::shouldOmitSectionDirective(StringRef SectionName) const {
-  return false;
 }

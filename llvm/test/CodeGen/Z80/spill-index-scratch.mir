@@ -1,6 +1,6 @@
-# RUN: llc -start-before=postrapseudos -verify-machineinstrs %s -o %t.s
+# RUN: llc -start-before=post-ra-pseudos -verify-machineinstrs %s -o %t.s
 # RUN: %python %S/Inputs/spill-index-scratch.py %t.s
-# RUN: llc -run-pass=postrapseudos -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=post-ra-pseudos -verify-machineinstrs %s -o - | FileCheck %s
 --- |
   target triple = "z80"
   define void @spill_index() optsize { ret void }

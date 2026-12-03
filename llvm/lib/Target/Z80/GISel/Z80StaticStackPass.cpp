@@ -220,7 +220,7 @@ bool Z80StaticStackPass::runOnMachineFunction(MachineFunction &MF)
         if (MI.getOperand(2).getReg() != Z80::A) {
           BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Z80::LD8gg))
               .addReg(Z80::A, RegState::Define)
-              .addReg(MI.getOperand(2).getReg(), MI.getOperand(2).getTargetFlags());
+              .addReg(MI.getOperand(2).getReg(), getRegState(MI.getOperand(2)));
           BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Z80::LD8ma))
               .addGlobalAddress(GV, address + offset);
           MI.eraseFromParent();

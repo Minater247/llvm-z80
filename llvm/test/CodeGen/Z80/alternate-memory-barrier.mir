@@ -13,7 +13,7 @@ name: memory_barrier
 tracksRegLiveness: true
 # CHECK-LABEL: name: memory_barrier
 # CHECK: $hl_alt = ALT_SAVE16 $hl
-# CHECK-NEXT: INLINEASM &"", 25
+# CHECK-NEXT: INLINEASM &"", sideeffect mayload maystore attdialect
 # CHECK-NEXT: $de = ALT_LOAD16 $hl_alt
 stack:
   - { id: 0, type: spill-slot, size: 2, alignment: 1 }
@@ -21,7 +21,7 @@ body: |
   bb.0:
     liveins: $hl
     LD88or %stack.0, 0, $hl :: (store (s16) into %stack.0)
-    INLINEASM &"", 25
+    INLINEASM &"", sideeffect mayload maystore attdialect
     $de = LD88ro %stack.0, 0 :: (load (s16) from %stack.0)
     RET16 implicit-def $sps, implicit $sps, implicit $de
 ...
@@ -39,7 +39,7 @@ body: |
   bb.0:
     liveins: $hl
     LD88or %stack.0, 0, $hl :: (store (s16) into %stack.0)
-    INLINEASM &"", 25, 12, implicit-def dead $a
+    INLINEASM &"", sideeffect mayload maystore attdialect, 12, implicit-def dead $a
     $de = LD88ro %stack.0, 0 :: (load (s16) from %stack.0)
     RET16 implicit-def $sps, implicit $sps, implicit $de
 ...

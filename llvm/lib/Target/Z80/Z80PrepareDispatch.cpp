@@ -58,8 +58,8 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
   unsigned RemainingClones = 128;
   for (BasicBlock &BB : F) {
     auto *Switch = dyn_cast<SwitchInst>(BB.getTerminator());
-    auto *Branch = dyn_cast<BranchInst>(BB.getTerminator());
-    if (!Switch && (!Branch || !Branch->isConditional()))
+    auto *Branch = dyn_cast<CondBrInst>(BB.getTerminator());
+    if (!Switch && !Branch)
       continue;
     auto IsField = [&](Value *V) {
       auto *I = dyn_cast<BinaryOperator>(V);

@@ -150,7 +150,7 @@ INITIALIZE_PASS_BEGIN(Z80PostSelectCombiner, DEBUG_TYPE,
                       "Combine Z80 machine instrs after inst selection", false,
                       false)
 INITIALIZE_PASS_DEPENDENCY(TargetPassConfig);
-INITIALIZE_PASS_DEPENDENCY(InstructionSelect);
+INITIALIZE_PASS_DEPENDENCY(InstructionSelectLegacy);
 INITIALIZE_PASS_END(Z80PostSelectCombiner, DEBUG_TYPE,
                     "Combine Z80 machine instrs after inst selection", false,
                     false)

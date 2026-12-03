@@ -91,8 +91,6 @@ Z80TargetLowering::Z80TargetLowering(const Z80TargetMachine &TM,
   // 16-bit adds with carry, avoiding libcall CC overhead and index regs.
   if (Subtarget.is16Bit()) {
     setOperationAction(ISD::ADD, MVT::i32, Expand);
-    // Keep SRL here as well to encourage native pairwise shifts later; harmless
-    // if not immediately matched in tests.
     setOperationAction(ISD::SRL, MVT::i32, Expand);
   }
 
@@ -108,7 +106,7 @@ unsigned Z80TargetLowering::getNumRegistersForCallingConv(
     LLVMContext &Context, CallingConv::ID CC, EVT VT) const {
   if (!VT.isVector()) {
     MVT RegVT = getRegisterTypeForCallingConv(Context, CC, VT);
-    // The scalar type list includes i24 and i48. Counting each successive
+    // The scalar type list includes i24. Counting each successive
     // type as twice as wide overcounts parts such as an i32 in i16 registers.
     return divideCeil(VT.getSizeInBits(), RegVT.getSizeInBits());
   }

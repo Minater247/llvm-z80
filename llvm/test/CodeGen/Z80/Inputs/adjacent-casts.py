@@ -43,7 +43,7 @@ for allocator in ('z80', 'greedy'):
             flags = [llc, '-regalloc='+allocator, '-verify-machineinstrs',
                      '-mattr='+('+' if bank else '-')+'alternate-regs', str(ir)]
             prepared = subprocess.check_output(
-                [*flags, '-stop-before=irtranslator', '-o', '-'], text=True)
+                [*flags, '-stop-before=ir-translator', '-o', '-'], text=True)
             assert ('adjacent.address = getelementptr' in prepared) != overlap
             assembly = subprocess.check_output([*flags, '-o', '-'], text=True)
             program = x.Program(assembly)

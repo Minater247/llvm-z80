@@ -52,7 +52,7 @@ bool Z80FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   // Spills were affecting SP while storing, causing stack object corruption.
   return true;
 
-  return MF.getTarget().Options.DisableFramePointerElim(MF);
+  return MF.disableFramePointerElim();
 }
 bool Z80FrameLowering::isFPSaved(const MachineFunction &MF) const {
   return hasFP(MF) && MF.getInfo<Z80MachineFunctionInfo>()->getUsesAltFP() ==
@@ -496,7 +496,7 @@ shouldUseAltFP(MachineFunction &MF, MCRegister AltFPReg,
   MachineFrameInfo& MFI = MF.getFrameInfo();
   if (MF.getFunction().hasFnAttribute("interrupt") ||
       MF.getFunction().hasOptSize() || MFI.hasVarSizedObjects() ||
-      MF.getTarget().Options.DisableFramePointerElim(MF))
+      MF.disableFramePointerElim())
     return Z80MachineFunctionInfo::AFPM_None;
   if (!MF.getRegInfo().isPhysRegUsed(AltFPReg))
     return Z80MachineFunctionInfo::AFPM_Full;
@@ -538,7 +538,7 @@ static bool useStackArgumentPops(MachineFunction &MF,
       F.hasFnAttribute("static_stack_needs_ix") || MF.needsFrameMoves() ||
       MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
       MFI.isReturnAddressTaken() || MFI.hasStackMap() || MFI.hasPatchPoint() ||
-      MF.getTarget().Options.DisableFramePointerElim(MF))
+      MF.disableFramePointerElim())
     return false;
   for (int I = 0; I != MFI.getObjectIndexEnd(); ++I)
     if (!MFI.isDeadObjectIndex(I))
@@ -606,15 +606,16 @@ static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI) {
   // without an address base. They need no frame pointer when no frame objects
   // remain.
   if ((!F.hasFnAttribute("interrupt") &&
-       llvm::any_of(CSI, [](const CalleeSavedInfo &C) {
-         return !Z80::ALT16RegClass.contains(C.getReg());
-       })) ||
+       llvm::any_of(CSI,
+                    [](const CalleeSavedInfo &C) {
+                      return !Z80::ALT16RegClass.contains(C.getReg());
+                    })) ||
       MFI.hasVarSizedObjects() || MFI.hasOpaqueSPAdjustment() ||
       MFI.isFrameAddressTaken() || MFI.isReturnAddressTaken() ||
       MFI.hasStackMap() || MFI.hasPatchPoint() || F.isVarArg() ||
       F.hasOptNone() || F.hasFnAttribute(Attribute::Naked) ||
       F.hasFnAttribute("static_stack_needs_ix") || MF.needsFrameMoves() ||
-      MF.getTarget().Options.DisableFramePointerElim(MF))
+      MF.disableFramePointerElim())
     return false;
   // Bank allocation can remove every spill while leaving dead frame-object
   // entries behind. Only surviving objects require stack storage.

@@ -15,5 +15,5 @@
 #include "Z80Subtarget.h"
 using namespace llvm;
 
-// Provides entry points of CC_Z80 and RetCC_Z80.
+#define GET_CALLING_CONV_IMPL
 #include "Z80GenCallingConv.inc"

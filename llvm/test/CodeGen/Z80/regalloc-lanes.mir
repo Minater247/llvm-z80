@@ -1,4 +1,4 @@
-# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+undoc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 # A pair's independent lanes can share HL. A whole-interval alias test would
 # reject legal packing. Also exercise reversed virtual-register order and
 # a copy between two subregisters of the same virtual register.

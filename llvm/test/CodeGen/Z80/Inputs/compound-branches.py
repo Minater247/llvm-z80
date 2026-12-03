@@ -22,7 +22,7 @@ for allocator in ('z80', 'greedy'):
         subprocess.run([*flags, '-o', str(out)], check=True)
         if allocator == 'z80' and not bank:
             ir = out.with_suffix('.mir')
-            subprocess.run([*flags, '-stop-before=irtranslator', '-o', str(ir)], check=True)
+            subprocess.run([*flags, '-stop-before=ir-translator', '-o', str(ir)], check=True)
             text = ir.read_text()
             for name in ('either', 'both', 'nested'):
                 body = text.split('@'+name+'(', 1)[1].split('\n  }', 1)[0]

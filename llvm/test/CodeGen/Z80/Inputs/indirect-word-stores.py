@@ -30,7 +30,7 @@ for pointer in ('bc', 'de'):
             path = directory/f'{pointer}-{source}-{preserve_a}.mir'
             path.write_text(text)
             assembly = subprocess.check_output([
-                llc, '-start-before=postrapseudos', '-verify-machineinstrs',
+                llc, '-start-before=post-ra-pseudos', '-verify-machineinstrs',
                 str(path), '-o', '-'], text=True)
             program = x.Program(assembly)
             rng = random.Random(289)
@@ -63,5 +63,5 @@ for pointer in ('ubc', 'ude'):
         text = text.replace('RET16', 'RET24').replace('$sps', '$spl')
         path = directory/f'{pointer}-{source}.mir'
         path.write_text(text)
-        subprocess.run([llc, '-run-pass=postrapseudos', '-verify-machineinstrs',
+        subprocess.run([llc, '-run-pass=post-ra-pseudos', '-verify-machineinstrs',
                         str(path), '-o', str(path)+'.out'], check=True)

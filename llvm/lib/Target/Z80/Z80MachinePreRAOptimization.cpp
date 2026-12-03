@@ -481,7 +481,8 @@ static bool selectBankInstructions(MachineFunction &MF) {
     auto &MBB = *MI->getParent();
     auto Load = BuildMI(MBB, MI, MI->getDebugLoc(),
                         TII->get(Post ? Z80::LD8A_POST16 : Z80::LD8ap));
-    Load.addReg(Z80::A, RegState::Define | (Post ? RegState::EarlyClobber : 0));
+    Load.addReg(Z80::A, RegState::Define | (Post ? RegState::EarlyClobber
+                                                 : RegState::NoFlags));
     if (Post) {
       Load.add(MI->getOperand(1));
       Widened.insert(MI->getOperand(1).getReg());
@@ -1482,7 +1483,7 @@ static bool coalesceCursorUpdates(MachineFunction &MF) {
           });
       if (Escapes)
         BuildMI(MBB, It, First.getDebugLoc(), TII.get(TargetOpcode::COPY), Byte)
-            .addReg(Pair, 0, Sub);
+            .addReg(Pair, RegState::NoFlags, Sub);
       MRI.markUsesInDebugValueAsUndef(Byte);
       MRI.clearKillFlags(Pair);
       Changed = true;
@@ -1937,7 +1938,7 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
             }
           BuildMI(*MBB, After, Last->getDebugLoc(), TII.get(TargetOpcode::COPY),
                   Variable)
-              .addReg(Pair, 0, VariableSub);
+              .addReg(Pair, RegState::NoFlags, VariableSub);
         }
       }
     }
@@ -1991,10 +1992,10 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
       Register Pair = Pairs[MI];
       BuildMI(*MI->getParent(), Insert, MI->getDebugLoc(),
               TII.get(TargetOpcode::COPY), Variable)
-          .addReg(Pair, 0, VariableSub);
+          .addReg(Pair, RegState::NoFlags, VariableSub);
       BuildMI(*MI->getParent(), Insert, MI->getDebugLoc(),
               TII.get(TargetOpcode::COPY), Stable)
-          .addReg(Pair, 0, StableSub);
+          .addReg(Pair, RegState::NoFlags, StableSub);
     }
     // A range may originally require an index pair for an offset load. Its
     // other word uses, such as call arguments, can use ordinary pairs once
@@ -2984,9 +2985,10 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
           if (!FoldAsLoadDefCandidates.count(Reg))
             continue;
           MachineInstr *DefMI = nullptr;
+          MachineInstr *CopyMI = nullptr;
           Register FoldAsLoadDefReg = Reg;
-          if (MachineInstr *FoldMI =
-                  TII.optimizeLoadInstr(*MI, &MRI, FoldAsLoadDefReg, DefMI)) {
+          if (MachineInstr *FoldMI = TII.optimizeLoadInstr(
+                  *MI, &MRI, FoldAsLoadDefReg, DefMI, CopyMI)) {
             // Update LocalMIs since we replaced MI with FoldMI and deleted
             // DefMI.
             LLVM_DEBUG(dbgs() << "Replacing: " << *MI);
@@ -3316,20 +3318,21 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
 
       BuildMI(MBB, MachineBasicBlock::iterator(SecondStore),
               SecondStore.getDebugLoc(), TII.get(StepOpc), PtrBase)
-          .addReg(PtrBase, RegState::Kill);
+          .addReg(PtrBase);
 
       LLVM_DEBUG(dbgs() << "[z80-prera] Rewriting store pair: base=" << BaseAddr
                         << " second=" << SecondAddr << " delta=" << Delta
                         << "\n");
 
       MachineInstrBuilder NewStore;
-      unsigned PtrFlags = PtrUsedLater ? 0 : RegState::Kill;
+      RegState PtrFlags =
+          getKillRegState(PtrBase.isPhysical() && !PtrUsedLater);
       switch (SecondInfo.Opcode) {
       case Z80::LD8ma: {
         NewStore = BuildMI(MBB, MachineBasicBlock::iterator(SecondStore),
                            SecondStore.getDebugLoc(), TII.get(Z80::LD8pg))
                        .addReg(PtrBase, PtrFlags);
-        NewStore.addReg(ValReg, ValIsKill ? RegState::Kill : 0);
+        NewStore.addReg(ValReg, ValIsKill ? RegState::Kill : RegState::NoFlags);
         break;
       }
       case Z80::LD8pi: {
@@ -3342,10 +3345,11 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
       case Z80::LD8pg: {
         Register Src = SecondStore.getOperand(1).getReg();
         bool SrcKill = SecondStore.getOperand(1).isKill();
-        NewStore = BuildMI(MBB, MachineBasicBlock::iterator(SecondStore),
-                           SecondStore.getDebugLoc(), TII.get(Z80::LD8pg))
-                       .addReg(PtrBase, PtrFlags)
-                       .addReg(Src, SrcKill ? RegState::Kill : 0);
+        NewStore =
+            BuildMI(MBB, MachineBasicBlock::iterator(SecondStore),
+                    SecondStore.getDebugLoc(), TII.get(Z80::LD8pg))
+                .addReg(PtrBase, PtrFlags)
+                .addReg(Src, SrcKill ? RegState::Kill : RegState::NoFlags);
         break;
       }
       default:

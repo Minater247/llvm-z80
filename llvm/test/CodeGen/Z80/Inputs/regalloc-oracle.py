@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / 'oracle.mir'
     path.write_text('\n'.join(text) + '\n')
     result = subprocess.run([sys.argv[1], '-mattr=+undoc',
-                             '-run-pass=z80-regalloc,virtregrewriter',
+                             '-run-pass=z80-regalloc,virt-reg-rewriter',
                              '-verify-machineinstrs', str(path), '-o', '-'],
                             check=True, capture_output=True, text=True).stdout
 

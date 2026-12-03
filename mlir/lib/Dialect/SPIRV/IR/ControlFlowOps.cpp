@@ -15,6 +15,7 @@
 #include "mlir/Dialect/SPIRV/IR/SPIRVTypes.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/InterleavedRange.h"
 
 #include "SPIRVOpUtils.h"
@@ -138,7 +139,7 @@ LogicalResult BranchConditionalOp::verify() {
       return emitOpError("must have exactly two branch weights");
     }
     if (llvm::all_of(*weights, [](Attribute attr) {
-          return llvm::cast<IntegerAttr>(attr).getValue().isZero();
+          return cast<IntegerAttr>(attr).getValue().isZero();
         }))
       return emitOpError("branch weights cannot both be zero");
   }
@@ -204,11 +205,11 @@ FunctionCallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
 }
 
 CallInterfaceCallable FunctionCallOp::getCallableForCallee() {
-  return (*this)->getAttrOfType<SymbolRefAttr>(getCalleeAttrName());
+  return getCalleeAttr();
 }
 
 void FunctionCallOp::setCalleeFromCallable(CallInterfaceCallable callee) {
-  (*this)->setAttr(getCalleeAttrName(), cast<SymbolRefAttr>(callee));
+  setCalleeAttr(cast<FlatSymbolRefAttr>(cast<SymbolRefAttr>(callee)));
 }
 
 Operation::operand_range FunctionCallOp::getArgOperands() {
@@ -266,12 +267,14 @@ LogicalResult SwitchOp::verify() {
   if (!literals && targets.empty())
     return success();
 
-  Type selectorType = getSelector().getType();
-  Type literalType = literals->getType().getElementType();
-  if (literalType != selectorType)
-    return emitOpError() << "'selector' type (" << selectorType
-                         << ") should match literals type (" << literalType
-                         << ")";
+  if (literals) {
+    Type selectorType = getSelector().getType();
+    Type literalType = literals->getType().getElementType();
+    if (literalType != selectorType)
+      return emitOpError() << "'selector' type (" << selectorType
+                           << ") should match literals type (" << literalType
+                           << ")";
+  }
 
   if (literals && literals->size() != static_cast<int64_t>(targets.size()))
     return emitOpError() << "number of literals (" << literals->size()
@@ -301,6 +304,77 @@ Block *SwitchOp::getSuccessorForOperands(ArrayRef<Attribute> operands) {
   }
   return nullptr;
 }
+
+//===----------------------------------------------------------------------===//
+// spirv.KHR.Abort
+//===----------------------------------------------------------------------===//
+
+/// Returns true if `type` is a numerical scalar, physical pointer, vector,
+/// matrix, or an aggregate recursively containing only such types. Without an
+/// enclosing `moduleOp` any pointer is accepted.
+static bool isConcreteType(Type type, spirv::ModuleOp moduleOp) {
+  return TypeSwitch<Type, bool>(type)
+      .Case([&](spirv::PointerType pointerType) {
+        if (!moduleOp)
+          return true;
+        spirv::AddressingModel addressingModel = moduleOp.getAddressingModel();
+        if (addressingModel == spirv::AddressingModel::Logical)
+          return false;
+        return addressingModel !=
+                   spirv::AddressingModel::PhysicalStorageBuffer64 ||
+               pointerType.getStorageClass() ==
+                   spirv::StorageClass::PhysicalStorageBuffer;
+      })
+      .Case(
+          [](spirv::ScalarType scalarType) { return !scalarType.isInteger(1); })
+      .Case<VectorType, spirv::ArrayType, spirv::MatrixType>(
+          [&](auto compositeType) {
+            return isConcreteType(compositeType.getElementType(), moduleOp);
+          })
+      .Case([&](spirv::StructType structType) {
+        return llvm::all_of(structType.getElementTypes(),
+                            [&](Type elementType) {
+                              return isConcreteType(elementType, moduleOp);
+                            });
+      })
+      .Default(false);
+}
+
+LogicalResult KHRAbortOp::verify() {
+  if (!isConcreteType(getMessage().getType(),
+                      (*this)->getParentOfType<spirv::ModuleOp>()))
+    return emitOpError("message must be of a concrete type (numerical scalar, "
+                       "physical pointer, vector, matrix, or aggregate of such "
+                       "types)");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// spirv.LifetimeStart / spirv.LifetimeStop
+//===----------------------------------------------------------------------===//
+
+template <typename LifetimeOpTy>
+static LogicalResult verifyLifetimeOp(LifetimeOpTy op) {
+  auto ptrType = cast<spirv::PointerType>(op.getPointer().getType());
+  if (ptrType.getStorageClass() != spirv::StorageClass::Function)
+    return op.emitOpError("pointer must have the Function storage class");
+
+  if (op.getSize() == 0)
+    return success();
+  auto moduleOp = op->template getParentOfType<spirv::ModuleOp>();
+  if (!moduleOp)
+    return success();
+  // A non-zero size needs the Addresses capability, which Physical32/64 imply.
+  spirv::AddressingModel model = moduleOp.getAddressingModel();
+  if (model != spirv::AddressingModel::Physical32 &&
+      model != spirv::AddressingModel::Physical64)
+    return op.emitOpError("size must be 0 without a physical addressing model");
+  return success();
+}
+
+LogicalResult LifetimeStartOp::verify() { return verifyLifetimeOp(*this); }
+
+LogicalResult LifetimeStopOp::verify() { return verifyLifetimeOp(*this); }
 
 //===----------------------------------------------------------------------===//
 // spirv.mlir.loop
@@ -358,6 +432,14 @@ static bool hasOtherMerge(Region &region) {
   return !region.empty() && llvm::any_of(region.getOps(), [&](Operation &op) {
     return isa<spirv::MergeOp>(op) && op.getBlock() != &region.back();
   });
+}
+
+/// Returns true if types yielded by `spirv.mlir.merge` in the region match
+/// those returned by the `op`.
+static bool returnTypesMatch(Region &region, Operation *op) {
+  auto mergeOps = region.getOps<spirv::MergeOp>();
+  Operation *mergeOp = llvm::getSingleElement(mergeOps);
+  return llvm::equal(mergeOp->getOperandTypes(), op->getResultTypes());
 }
 
 LogicalResult LoopOp::verifyRegions() {
@@ -445,6 +527,10 @@ LogicalResult LoopOp::verifyRegions() {
     }
   }
 
+  if (!returnTypesMatch(region, op))
+    return emitOpError(
+        "result types do not match types yielded with `spirv.mlir.merge`");
+
   return success();
 }
 
@@ -504,8 +590,8 @@ LogicalResult ReturnValueOp::verify() {
 //===----------------------------------------------------------------------===//
 
 LogicalResult SelectOp::verify() {
-  if (auto conditionTy = llvm::dyn_cast<VectorType>(getCondition().getType())) {
-    auto resultVectorTy = llvm::dyn_cast<VectorType>(getResult().getType());
+  if (auto conditionTy = dyn_cast<VectorType>(getCondition().getType())) {
+    auto resultVectorTy = dyn_cast<VectorType>(getResult().getType());
     if (!resultVectorTy) {
       return emitOpError("result expected to be of vector type when "
                          "condition is of vector type");
@@ -608,6 +694,10 @@ LogicalResult SelectionOp::verifyRegions() {
 
   if (region.hasOneBlock())
     return emitOpError("must have a selection header block");
+
+  if (!returnTypesMatch(region, op))
+    return emitOpError(
+        "result types do not match types yielded with `spirv.mlir.merge`");
 
   return success();
 }

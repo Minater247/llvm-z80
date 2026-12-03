@@ -1,4 +1,4 @@
-# RUN: llc -mattr=+alternate-regs -run-pass=z80-machine-prera-opt,z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-machine-prera-opt,z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: llc -mattr=-alternate-regs -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=OFF
 # OFF-NOT: BANK_
 --- |

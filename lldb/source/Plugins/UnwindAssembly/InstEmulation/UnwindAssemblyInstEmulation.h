@@ -64,7 +64,7 @@ private:
                               lldb_private::EmulateInstruction *inst_emulator)
       : UnwindAssembly(arch), m_inst_emulator_up(inst_emulator),
         m_range_ptr(nullptr), m_unwind_plan_ptr(nullptr),
-        m_curr_row_modified(false), m_forward_branch_offset(0) {
+        m_curr_row_modified(false) {
     if (m_inst_emulator_up) {
       m_inst_emulator_up->SetBaton(this);
       m_inst_emulator_up->SetCallbacks(ReadMemory, WriteMemory, ReadRegister,
@@ -97,13 +97,6 @@ private:
                 const lldb_private::RegisterInfo *reg_info,
                 const lldb_private::RegisterValue &reg_value);
 
-  //    size_t
-  //    ReadMemory (lldb_private::EmulateInstruction *instruction,
-  //                const lldb_private::EmulateInstruction::Context &context,
-  //                lldb::addr_t addr,
-  //                void *dst,
-  //                size_t length);
-
   size_t WriteMemory(lldb_private::EmulateInstruction *instruction,
                      const lldb_private::EmulateInstruction::Context &context,
                      lldb::addr_t addr, const void *dst, size_t length);
@@ -126,6 +119,15 @@ private:
   bool GetRegisterValue(const lldb_private::RegisterInfo &reg_info,
                         lldb_private::RegisterValue &reg_value);
 
+  /// The sentinel value for a given register, which is used to determine
+  /// whether a register contains the same value it did at function entry.
+  static uint64_t GetSentinelFor(const lldb_private::RegisterInfo &reg_info);
+
+  /// Whether \a reg_info currently holds its sentinel value. This is not the
+  /// same as the register being unwritten: a register that was overwritten and
+  /// then restored (e.g. through a move from another register) holds it again.
+  bool RegisterHoldsEntryValue(const lldb_private::RegisterInfo &reg_info);
+
   typedef std::map<uint64_t, lldb_private::RegisterValue> RegisterValueMap;
   struct UnwindState {
     lldb_private::UnwindPlan::Row row = {};
@@ -133,6 +135,13 @@ private:
     bool fp_is_cfa = false;
     RegisterValueMap register_values = {};
   };
+
+  /// Follow a call into a compiler-outlined helper and emulate its body in the
+  /// caller's state. Outlined functions don't respect ABI, which is why this
+  /// unwinder must follow outlined function calls.  A prime target for
+  /// outlining is function prologues. This function supports emulating
+  /// straightline code with no branches, which is the case for prologues.
+  bool EmulateOutlinedFunction(lldb_private::Address func_addr);
 
   std::unique_ptr<lldb_private::EmulateInstruction> m_inst_emulator_up;
   lldb_private::AddressRange *m_range_ptr;
@@ -152,7 +161,9 @@ private:
   bool m_curr_row_modified;
   // The instruction is branching forward with the given offset. 0 value means
   // no branching.
-  uint32_t m_forward_branch_offset;
+  int64_t m_branch_offset = 0;
+  // The instruction is a non-tail function call.
+  bool m_branch_is_call = false;
 };
 
 #endif // LLDB_SOURCE_PLUGINS_UNWINDASSEMBLY_INSTEMULATION_UNWINDASSEMBLYINSTEMULATION_H

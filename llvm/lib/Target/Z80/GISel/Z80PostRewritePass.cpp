@@ -376,8 +376,7 @@ static bool sinkBankReloads(MachineFunction &MF) {
       // Splitting the entry keeps the transfer outside the loop, unlike
       // sinking it directly into the header on every iteration.
       auto *Edge = MBB.SplitCriticalEdge(
-          Target, MachineBasicBlock::SplitCriticalEdgeAnalyses{}, nullptr,
-          nullptr);
+          Target, MachineBasicBlock::SplitCriticalEdgeAnalyses{});
       if (!Edge)
         continue;
       SmallVector<MCPhysReg, 4> Replaced;

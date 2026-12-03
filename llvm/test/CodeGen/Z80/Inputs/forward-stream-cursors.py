@@ -77,7 +77,7 @@ for allocator in ('z80', 'greedy'):
                              '-z80-rebase-forward-cursors='+str(enabled).lower(),
                              str(ir)]
                     prepared = subprocess.check_output(
-                        [*flags, '-stop-before=irtranslator', '-o', '-'], text=True)
+                        [*flags, '-stop-before=ir-translator', '-o', '-'], text=True)
                     assert ('stream.next' in prepared) == (enabled and kind in ('complete', 'tail')), (allocator, banks, kind, origin, enabled, prepared)
                     assembly = subprocess.check_output([*flags, '-o', '-'], text=True)
                     program = x.Program(assembly)

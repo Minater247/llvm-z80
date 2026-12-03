@@ -1,11 +1,11 @@
-# RUN: llc -run-pass=z80-regalloc,virtregrewriter -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=z80-regalloc,virt-reg-rewriter -verify-machineinstrs %s -o - | FileCheck %s
 # No A16 register is free for the entire interval. Widen its inactive portion
 # to R16 and transfer to HL only at the memory access, avoiding a stack spill.
 # CHECK-LABEL: name: split_class
 # CHECK: stack: []
 # CHECK: $hl = LD16ri 42
 # CHECK-NEXT: KILL $hl
-# CHECK-NEXT: $hl = COPY killed $de
+# CHECK-NEXT: $hl = {{(lr-split )?}}COPY killed $de
 # CHECK-NEXT: $a = LD8gp killed $hl
 --- |
   target triple = "z80"
@@ -32,7 +32,7 @@ tracksRegLiveness: true
 # CHECK: stack: []
 # CHECK: $hl = LD16ri 42
 # CHECK-NEXT: KILL $hl
-# CHECK-NEXT: $hl = COPY killed $de
+# CHECK-NEXT: $hl = {{(lr-split )?}}COPY killed $de
 # CHECK-NEXT: $a = LD8gp $hl
 # CHECK-NEXT: $a = LD8gp killed $hl
 body: |

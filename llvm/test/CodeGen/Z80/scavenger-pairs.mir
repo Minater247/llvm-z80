@@ -1,4 +1,4 @@
-# RUN: llc -run-pass=prologepilog -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=prolog-epilog -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: %python %S/Inputs/scavenger-pairs.py --llc llc --mir %s --work %t
 --- |
   target triple = "z80"

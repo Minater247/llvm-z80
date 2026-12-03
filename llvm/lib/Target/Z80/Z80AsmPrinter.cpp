@@ -52,7 +52,8 @@ void Z80AsmPrinter::emitStartOfAsmFile(Module &M) {
 }
 
 void Z80AsmPrinter::emitInlineAsmEnd(const MCSubtargetInfo &StartInfo,
-                                     const MCSubtargetInfo *EndInfo) const {
+                                     const MCSubtargetInfo *EndInfo,
+                                     const MachineInstr *MI) {
   if (StartInfo.getTargetTriple().getArch() != Triple::ez80)
     return;
   bool Was16 = isCode16(StartInfo.getTargetTriple());
