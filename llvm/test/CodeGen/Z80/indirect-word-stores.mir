@@ -1,0 +1,24 @@
+# RUN: llc -run-pass=postrapseudos -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: %python %S/Inputs/indirect-word-stores.py llc %s %t.dir
+--- |
+  target triple = "z80"
+  define void @store_pair() { ret void }
+...
+---
+name: store_pair
+tracksRegLiveness: true
+# CHECK-LABEL: name: store_pair
+# CHECK: PUSH16AF
+# CHECK: $a = LD8gg $l
+# CHECK-NEXT: LD8pa $bc, $a :: (volatile store (s8))
+# CHECK-NEXT: $a = LD8gg $h
+# CHECK-NEXT: $bc = INC16r $bc
+# CHECK-NEXT: LD8pa $bc, $a :: (volatile store (s8)
+# CHECK-NEXT: $bc = DEC16r $bc
+# CHECK-NEXT: POP16AF
+body: |
+  bb.0:
+    liveins: $af, $bc, $de, $hl, $ix, $iy
+    LD88pr $bc, $hl :: (volatile store (s16), align 1)
+    RET16 implicit-def $sps, implicit $sps, implicit $af, implicit $bc, implicit $de, implicit $hl, implicit $ix, implicit $iy
+...

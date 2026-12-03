@@ -221,6 +221,10 @@ unsigned extraAccessCost(const MachineInstr &MI, unsigned Operand, MCRegister P,
                   Opc == Z80::BANK_LD16ro;
   bool StorePair = Opc == Z80::LD88or || Opc == Z80::LD88pr ||
                    Opc == Z80::BANK_LD16or;
+  /* Include two transfers through A and a possible live-A save/restore. */
+  if (Opc == Z80::LD88pr && Operand == 0 &&
+      (Z80::O16RegClass.contains(P) || Z80::O24RegClass.contains(P)))
+    return Bytes ? 4 : 29;
   unsigned Last = MI.getNumExplicitOperands() - 1;
   if ((LoadPair && Operand == 0) || (StorePair && Operand == Last)) {
     if (Z80::I16RegClass.contains(P))

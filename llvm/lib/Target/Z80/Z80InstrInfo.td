@@ -638,7 +638,7 @@ let mayStore = true in {
                       [(store R16:$src, iPTR:$dst)]>,
                Requires<[In16BitMode, HaveEZ80Ops]>;
   def LD88pr : Pseudo<               "ld", "\t$dst, $src", "",
-                      (outs), (ins aptr:$dst, R16:$src),
+                      (outs), (ins rptr:$dst, R16:$src),
                       [(store R16:$src, iPTR:$dst)]>;
   def LD24pr : I24   <Pre<Idx0Pre, EDPre>, 0x0F, "ld", "\t$dst, $src", "",
                       (outs), (ins aptr:$dst, R24:$src),

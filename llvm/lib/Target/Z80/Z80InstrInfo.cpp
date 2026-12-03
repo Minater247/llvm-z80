@@ -2043,6 +2043,61 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     auto UndefLane = [&](MCRegister R) { return isUndefLane(MBB, MI, R, TRI); };
     bool UndefLow = UndefLane(TRI.getSubReg(OrigReg, Z80::sub_low));
     bool UndefHigh = UndefLane(TRI.getSubReg(OrigReg, Z80::sub_high));
+    if (Opc == Z80::LD88pr &&
+        (Z80::O16RegClass.contains(AddrReg) ||
+         Z80::O24RegClass.contains(AddrReg))) {
+      bool SaveA = isLive(Z80::A, MI);
+      if (SaveA) {
+        auto &Save = applySPAdjust(
+            *BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::PUSH24AF : Z80::PUSH16AF)));
+        markUseUndef(Save, Z80::AF, TRI);
+        MachineInstrBuilder(MF, &Save).addReg(Z80::A, RegState::Implicit);
+        if (isLive(Z80::F, MI))
+          MachineInstrBuilder(MF, &Save).addReg(Z80::F, RegState::Implicit);
+      }
+      MCRegister Source = OrigReg;
+      bool IndexSource = Z80::I16RegClass.contains(Source);
+      MCRegister Scratch = Is24Bit ? Z80::UHL : Z80::HL;
+      bool SaveHL = IndexSource && isLive(Scratch, MI);
+      if (SaveHL)
+        applySPAdjust(*BuildMI(MBB, MI, DL,
+                              get(Is24Bit ? Z80::PUSH24r : Z80::PUSH16r))
+                           .addReg(Scratch));
+      if (IndexSource) {
+        copyPhysReg(MBB, MI, DL, Z80::HL, Source);
+        Source = Z80::HL;
+      }
+      BuildMI(MBB, MI, DL, get(Z80::LD8gg), Z80::A)
+          .addReg(TRI.getSubReg(Source, Z80::sub_low),
+                  getUndefRegState(UndefLow));
+      auto Low = BuildMI(MBB, MI, DL, get(Z80::LD8pa))
+                     .addReg(AddrReg).addReg(Z80::A);
+      /* Source may alias AddrReg, whose increment can change the high byte. */
+      BuildMI(MBB, MI, DL, get(Z80::LD8gg), Z80::A)
+          .addReg(TRI.getSubReg(Source, Z80::sub_high),
+                  getUndefRegState(UndefHigh));
+      BuildMI(MBB, MI, DL, get(Is24Bit ? Z80::INC24r : Z80::INC16r), AddrReg)
+          .addReg(AddrReg);
+      bool Restore = !AddrOp.isKill() ||
+                     (TRI.regsOverlap(OrigReg, AddrReg) && !SrcOp.isKill());
+      MI.setDesc(get(Z80::LD8pa));
+      if (Restore)
+        MI.getOperand(0).setIsKill(false);
+      SrcOp.setReg(Z80::A);
+      SrcOp.setIsKill(false);
+      SrcOp.setIsUndef(false);
+      splitWordMemRefs(*Low, MI);
+      if (Restore)
+        BuildMI(MBB, Next, DL, get(Is24Bit ? Z80::DEC24r : Z80::DEC16r), AddrReg)
+            .addReg(AddrReg);
+      if (SaveHL)
+        applySPAdjust(*BuildMI(MBB, Next, DL,
+                              get(Is24Bit ? Z80::POP24r : Z80::POP16r), Scratch));
+      if (SaveA)
+        applySPAdjust(*BuildMI(MBB, Next, DL,
+                              get(Is24Bit ? Z80::POP24AF : Z80::POP16AF)));
+      break;
+    }
     MCRegister Reg = OrigReg;
     unsigned LowOpc = Opc == Z80::LD88pr ? Z80::LD8pr : Z80::LD8or;
     unsigned HighOpc =

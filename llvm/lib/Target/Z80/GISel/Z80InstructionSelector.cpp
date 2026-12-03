@@ -2006,6 +2006,14 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
                                           : IsLoad ? Z80::LD16rp : Z80::LD16pr
                                   : IsOff ? IsLoad ? Z80::LD88ro : Z80::LD88or
                                           : IsLoad ? Z80::LD88rp : Z80::LD88pr;
+      if (Opc == Z80::LD88pr && STI.is16Bit()) {
+        auto *Address = getDefIgnoringCopies(PtrReg, MRI);
+        if (Address && Address->getOpcode() == TargetOpcode::G_INTTOPTR)
+          Address = getDefIgnoringCopies(Address->getOperand(1).getReg(), MRI);
+        if (Address && (Address->getOpcode() == TargetOpcode::G_PTR_ADD ||
+                        Address->getOpcode() == TargetOpcode::G_ADD))
+          RBI.constrainGenericRegister(PtrReg, Z80::A16RegClass, MRI);
+      }
       if (IsLoad && STI.is24Bit() &&
           llvm::all_of(I.memoperands(), [](MachineMemOperand *MMO) {
             return MMO->isUnordered();
