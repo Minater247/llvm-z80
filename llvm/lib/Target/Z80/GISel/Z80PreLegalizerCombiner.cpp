@@ -145,9 +145,9 @@ Z80PreLegalizerCombinerImpl::Z80PreLegalizerCombinerImpl(
 {
 }
 
-/// Compare extended bytes in their original width. Matching extensions retain
-/// their ordering; a comparison of zero-extended bytes uses unsigned ordering.
-/// Constants participate only when the same extension reproduces their value.
+/// Compare extended bytes in their original width. Matching extensions
+/// preserve ordering, with zero-extended bytes compared as unsigned. Include
+/// constants only when the same extension reproduces their value.
 static bool combineExtendedByteCompare(MachineInstr &MI,
                                        MachineIRBuilder &Builder,
                                        GISelChangeObserver &Observer) {
@@ -240,8 +240,8 @@ static bool combineMaskedWordShift(MachineInstr &MI, MachineIRBuilder &Builder,
   auto Parts = Builder.buildUnmerge(Byte, Shift->getOperand(1).getReg());
   Register Value = Parts.getReg(First / 8);
   unsigned Base = First & ~7u;
-  /* The selected byte can start above the original shift count when only
-     high output bits are retained. Shift that byte left into their positions. */
+  // The selected byte can start above the original shift count when only
+  // high output bits are retained. Shift that byte left into their positions.
   if (Count > Base)
     Value = Builder
                 .buildLShr(Byte, Value, Builder.buildConstant(Byte, Count - Base))
@@ -290,9 +290,9 @@ static bool preferReadModifyWriteOperands(MachineFunction &MF) {
       Register RHSReg = I.getOperand(2).getReg();
       auto *LHS = MRI.getVRegDef(LHSReg);
       auto *RHS = MRI.getVRegDef(RHSReg);
-      /* A read/modify/write address can share the ALU's memory operand with
-         its following store. Loading the other input through A also leaves
-         its address free to occupy BC or DE instead of an index pair. */
+      // A read/modify/write address can share the ALU's memory operand with
+      // its following store. Loading the other input through A also leaves
+      // its address free to occupy BC or DE instead of an index pair.
       auto HasStore = [&](Register Pointer) {
         unsigned Budget = 16;
         for (const auto &Use : MRI.use_nodbg_instructions(Pointer)) {
@@ -377,16 +377,16 @@ bool Z80PreLegalizerCombinerImpl::tryCombineAll(MachineInstr &MI) const {
         MRI.getType(MI.getOperand(0).getReg()).getAddressSpace() == 0 &&
         !Base->getOperand(1).getTargetFlags() &&
         !Base->getOperand(1).getGlobal()->isThreadLocal()) {
-      /* Absolute relocations can materialize a field address directly.
-         Keeping a shared global base plus arithmetic instead makes every
-         field address occupy a live pair and prevents rematerialization. */
+      // Absolute relocations can materialize a field address directly.
+      // Keeping a shared global base plus arithmetic instead makes every
+      // field address occupy a live pair and prevents rematerialization.
       MachineOperand Global = Base->getOperand(1);
       APInt Addend(64, Global.getOffset(), true);
       Addend += Offset->Value.sextOrTrunc(64);
       const GlobalValue *GV = Global.getGlobal();
       Type *Ty = GV->getValueType();
-      /* Keep the relocation within its object so folding cannot introduce
-         an address-space overflow that runtime pointer arithmetic wraps. */
+      // Keep the relocation within its object so folding cannot introduce
+      // an address-space overflow that runtime pointer arithmetic wraps.
       if (Ty->isSized() && !Addend.isNegative() && Addend.isSignedIntN(32) &&
           !GV->getDataLayout().getTypeAllocSize(Ty).isScalable() &&
           Addend.getZExtValue() < GV->getDataLayout().getTypeAllocSize(Ty)) {
@@ -400,8 +400,8 @@ bool Z80PreLegalizerCombinerImpl::tryCombineAll(MachineInstr &MI) const {
       }
     }
   }
-  /* Materialize the known shift count directly. The generic power-of-two
-     combine introduces a CTTZ that would otherwise need a software helper. */
+  // Materialize the known shift count directly. The generic power-of-two
+  // combine introduces a CTTZ that would otherwise need a software helper.
   if (MI.getOpcode() == TargetOpcode::G_UDIV ||
       MI.getOpcode() == TargetOpcode::G_UREM) {
     auto D = getIConstantVRegValWithLookThrough(MI.getOperand(2).getReg(), MRI);
@@ -457,8 +457,8 @@ static bool combineByteRemainder(MachineInstr &MI, MachineIRBuilder &Builder,
         getIConstantVRegValWithLookThrough(MI.getOperand(3 - Op).getReg(), MRI);
     if (!D || !M || D->Value != M->Value || D->Value.getZExtValue() < 8)
       continue;
-    /* Recover the two-result operation before constant multiplication becomes
-       shifts and adds. Its loop already computes both results. */
+    // Recover the two-result operation before constant multiplication becomes
+    // shifts and adds. Its loop already computes both results.
     Builder.setInstrAndDebugLoc(*Div);
     Builder.buildInstr(
         TargetOpcode::G_UDIVREM,
@@ -499,8 +499,8 @@ static bool matchConstantMultiply(MachineInstr &MI, MachineRegisterInfo &MRI,
   if (Value == 1)
     return false;
   bool Subtract = !isPowerOf2_64(Value - 1);
-  /* Pair negation can require a runtime call when optimizing for size.
-     Express negative pair factors directly as x - (x << k) instead. */
+  // Pair negation can require a runtime call when optimizing for size.
+  // Express negative pair factors directly as x - (x << k) instead.
   if (Negative && Ty != LLT::scalar(8))
     Subtract = true;
   uint64_t Power = Subtract ? Value + 1 : Value - 1;
@@ -525,8 +525,8 @@ static void applyConstantMultiply(MachineInstr &MI, MachineIRBuilder &Builder,
   Register Partial = Match.PostShift || Match.Negate
                          ? Builder.getMRI()->createGenericVirtualRegister(Ty)
                          : Dst;
-  /* The intermediate shift may wrap even when the original product has a
-     no-wrap flag. Keep the new operations modular instead of copying flags. */
+  // The intermediate shift may wrap even when the original product has a
+  // no-wrap flag. Keep the new operations modular instead of copying flags.
   if (Match.Subtract) {
     if (Match.Reverse)
       Builder.buildSub(Partial, Match.Src, Shifted);
@@ -551,8 +551,8 @@ static void applyConstantMultiply(MachineInstr &MI, MachineIRBuilder &Builder,
 }
 
 /// Recognize 16-bit sums whose high byte is independent of the low-byte sum.
-/// Either operand can supply the page. Byte bounds must prove that adding the
-/// low parts preserves that page; sums that can carry retain word arithmetic.
+/// Either operand can supply the page. Require byte bounds that prove no carry
+/// into the page, preserving word arithmetic otherwise.
 static bool matchPageOffset(MachineInstr &MI, MachineRegisterInfo &MRI,
                             GISelValueTracking *VT, PageOffset &Match) {
   LLT Ty = MRI.getType(MI.getOperand(0).getReg());
@@ -565,9 +565,9 @@ static bool matchPageOffset(MachineInstr &MI, MachineRegisterInfo &MRI,
   bool ByteOffset = OffsetBits.countMinLeadingZeros() >= 8;
   bool AlignedOffset = OffsetBits.countMinTrailingZeros() >= 8;
   auto BaseBits = VT->getKnownBits(Base);
-  /* Rebuilt page pointers introduce casts and a byte merge. Query their
-     independent bytes directly so those representation nodes do not hide the
-     low-byte range at the value tracker's bounded recursion limit. */
+  // Rebuilt page pointers introduce casts and a byte merge. Query their
+  // independent bytes directly so those representation nodes do not hide the
+  // low-byte range at the value tracker's bounded recursion limit.
   auto *BaseDef = getDefIgnoringCopies(Base, MRI);
   if (BaseDef && BaseDef->getOpcode() == TargetOpcode::G_INTTOPTR)
     BaseDef = getDefIgnoringCopies(BaseDef->getOperand(1).getReg(), MRI);
@@ -638,8 +638,8 @@ static void applyPageOffset(MachineInstr &MI, MachineIRBuilder &Builder,
   }
   if (Match.AddBaseLow)
     Low = Builder.buildAdd(Byte, Low, Builder.buildTrunc(Byte, Base)).getReg(0);
-  /* Proven absence of a carry lets the high byte stay unchanged. Only the
-     low byte needs arithmetic when the base has a nonzero page offset. */
+  // Proven absence of a carry lets the high byte stay unchanged. Only the
+  // low byte needs arithmetic when the base has a nonzero page offset.
   auto Address = Builder.buildMergeValues(Word, {Low, High.getReg(0)});
   if (Builder.getMRI()->getType(MI.getOperand(0).getReg()).isPointer())
     Builder.buildIntToPtr(MI.getOperand(0).getReg(), Address);
@@ -685,7 +685,8 @@ static bool matchFlipSetCCCond(MachineInstr &MI, MachineRegisterInfo &MRI,
 static void applyFlipSetCCCond(MachineInstr &MI, MachineIRBuilder &Builder,
                                GISelChangeObserver &Observer,
                                MachineInstr &SetCCMI) {
-  // Warning, SetCC has a physreg use, so don't create the SetCC at the G_XOR!
+  // SETCC reads physical flags, so emit it at the comparison rather than at
+  // the later XOR.
   Observer.changingInstr(SetCCMI);
   SetCCMI.getOperand(0).setReg(MI.getOperand(0).getReg());
   MachineOperand &Cond = SetCCMI.getOperand(1);
@@ -814,9 +815,9 @@ static bool narrowByteOnlyValues(MachineFunction &MF) {
         }))
       Worklist.push_back(MI);
   }
-  /* Propagate full-width demand backwards through the candidate graph.
-     Cyclic PHIs remain narrow only when every path to an observable use
-     discards the high byte. Each rejected instruction is visited once. */
+  // Propagate full-width demand backwards through the candidate graph.
+  // Cyclic PHIs remain narrow only when every path to an observable use
+  // discards the high byte. Each rejected instruction is visited once.
   while (!Worklist.empty()) {
     auto *MI = Worklist.pop_back_val();
     if (!Narrow.erase(MI))
@@ -865,9 +866,9 @@ static bool narrowByteOnlyValues(MachineFunction &MF) {
       Register Right = Low(MI->getOperand(2).getReg());
       B.buildInstr(MI->getOpcode(), {Result}, {Left, Right});
     }
-    /* Boundary users observe only the low byte. Reconstruct its word type
-       for those users; internal graph edges use the byte directly. Overflow
-       flags on the original word arithmetic do not apply to the byte. */
+    // Boundary users require the original word type but observe only its low
+    // byte. Reconstruct the word there and use bytes within the graph. The
+    // word arithmetic's overflow flags do not apply to byte operations.
     B.buildZExt(Dst, Result);
     MRI.markUsesInDebugValueAsUndef(Dst);
     MI->eraseFromParent();
@@ -939,9 +940,9 @@ static bool narrowWrappingCounters(MachineFunction &MF) {
         Initial->Value.getSExtValue() < -256)
       continue;
 
-    /* The high bits remain all ones until the terminating addition. A zero
-       byte result therefore identifies exactly the original word overflow,
-       and exposes INC's zero flag without keeping a word-sized addend live. */
+    // The high bits remain all ones until the terminating addition. A zero
+    // byte result therefore identifies exactly the original word overflow,
+    // and exposes INC's zero flag without keeping a word-sized addend live.
     MachineBasicBlock *Entry = Phi->getOperand(EntryOp + 1).getMBB();
     MachineIRBuilder Builder(MF);
     Builder.setInsertPt(*Entry, Entry->getFirstTerminator());
@@ -994,8 +995,8 @@ static bool combineByteIncrementBranch(MachineInstr &MI,
       return false;
   }
 
-  /* INC provides this zero flag in any byte register. An unsigned add's
-     carry flag would instead constrain the increment to the accumulator. */
+  // INC provides this zero flag in any byte register. An unsigned add's
+  // carry flag would instead constrain the increment to the accumulator.
   MachineIRBuilder Builder(MI);
   Register Sum = MI.getOperand(0).getReg();
   Builder.buildAdd(Sum, Value, Step);
@@ -1074,14 +1075,14 @@ bool Z80PreLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
                                    /*CSEInfo*/ nullptr, RuleConfig, ST, MDT,
                                    LI);
   Changed |= Impl.combineMachineInstrs();
-  /* Local folding first exposes existing byte address arithmetic. Narrow the
-     remaining value graph afterwards, preserving those canonical forms and
-     their placement relative to calls. */
+  // Local folding first exposes existing byte address arithmetic. Narrow the
+  // remaining value graph afterwards, preserving those canonical forms and
+  // their placement relative to calls.
   if (EnableOpt) {
     Changed |= narrowByteOnlyValues(MF);
-    /* Preserve address dependencies and page facts for operand placement.
-       Selecting individual instructions first can hide those facts for only
-       part of a stream and introduce conflicting address constraints. */
+    // Preserve address dependencies and page facts for operand placement.
+    // Selecting individual instructions first can hide those facts for only
+    // part of a stream and introduce conflicting address constraints.
     Changed |= preferReadModifyWriteOperands(MF);
   }
   return Changed;

@@ -46,31 +46,14 @@ bool Z80StaticStackPass::runOnMachineFunction(MachineFunction &MF)
     return false;
   }
 
-  return false; // test with this off. it's a bother anyways
+  return false; // Static spill allocation is disabled.
 
-  // Idea is that instead of using stack for local variables that spill,
-  // we use a global variable for spilled local variables.
-  // This is a lot faster as 16 bit load from global is 20 t-states,
-  // while offset access using IX by 8-bit registers is 2*19=38 t-states.
-  //
-  // 8-bit access is tricky though as there is no direct instruction
-  // for them -- it can be done with only using A. So there is no
-  // dramatic speedup for 8-bit access and it depends on the
-  // existing code already having allocated A for the operation.
-  //
-  // Only spilled values are moved into globals, all other stack
-  // objects are left in the stack. If all stack objects are moved into
-  // global, stack is eliminated.
-  //
-  // If there is no need for stack and we have 8-bit access using other than
-  // register A then we use the frame pointer register IX placing the global
-  // into it and accessing bytes using an offset load operation.
-  //
-  // Limitation: this hack means that recursion is not possible and
-  // functions take more memory. If recursion is needed, the function must
-  // be marked with __attribute__((reentrant)). This disables that
-  // optimization. Using recursion without that attribute will lead to
-  // undefined behavior -- there is no detection for such a situation.
+  // The disabled transformation below assigns fixed storage to spill slots.
+  // Direct word accesses take 20 T-states compared with 38 for two indexed
+  // byte accesses. Byte accesses may still require an index register.
+  // Static spill storage is shared by every invocation of the function.
+  // Recursive or otherwise reentrant functions therefore require a separate
+  // frame and cannot use this transformation.
 
   bool canTransformEverything = true;
   for (int i = MFI.getObjectIndexBegin(); i < MFI.getObjectIndexEnd(); ++i) {

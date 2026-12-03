@@ -27,9 +27,9 @@ public:
 
 Z80RegisterOptPass::Z80RegisterOptPass() : MachineFunctionPass(ID) {}
 
-/// Keep a byte load with its following unit cursor update. Each old pointer
-/// must have exactly these two uses in one block; the updated pointer may be
-/// used after the load or by successor blocks. Memory accesses remain in place.
+/// Fuse a byte load with a unit cursor update when they are the pointer's only
+/// uses in one block. The updated pointer may be used after the load or in
+/// successor blocks. Preserve memory-operation order.
 static bool combinePostIncrementLoads(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   if (!ST.is16Bit() || ST.hasEZ80Ops())
@@ -72,9 +72,9 @@ static bool combinePostIncrementLoads(MachineFunction &MF) {
         continue;
       bool Accumulator = Opc == Z80::LD8ap;
       if (ST.useAlternateRegs() && !Accumulator) {
-        /* Copies, PHIs and rotates can retain the loaded byte in A. Binary
-           source operands compete with the accumulator's other input, so
-           preserving their independent load placement is usually cheaper. */
+        // Copies, PHIs and rotates can retain the loaded byte in A. Binary
+        // source operands compete with the accumulator's other input, so
+        // preserving their independent load placement is usually cheaper.
         unsigned Uses = 0;
         if (llvm::any_of(MRI.use_nodbg_instructions(Load.getOperand(0).getReg()),
                          [&](const MachineInstr &Use) {
@@ -84,8 +84,8 @@ static bool combinePostIncrementLoads(MachineFunction &MF) {
                                    Use.getOpcode() != Z80::RRC8g);
                          }))
           continue;
-        /* Alternate pairs address bytes through A. Introduce that bridge only
-           when it replaces a dead accumulator value at the original read. */
+        // Alternate pairs address bytes through A. Introduce that bridge only
+        // when it replaces a dead accumulator value at the original read.
         if (MBB.computeRegisterLiveness(ST.getRegisterInfo(), Z80::A,
                                        MachineBasicBlock::const_iterator(Load),
                                        48) !=
@@ -98,9 +98,9 @@ static bool combinePostIncrementLoads(MachineFunction &MF) {
           MRI.use_nodbg_empty(Next))
         continue;
       if (ST.useAlternateRegs()) {
-        /* A cursor carried through PHIs can repay the tied bank choice over
-           repeated reads. A one-shot address stored back to memory needs
-           freedom to choose its load and update placements independently. */
+        // A cursor carried through PHIs can repay the tied bank choice over
+        // repeated reads. A one-shot address stored back to memory needs
+        // freedom to choose its load and update placements independently.
         SmallVector<Register, 8> Work{Next};
         SmallSet<Register, 16> Seen;
         bool Recurs = false;
@@ -128,15 +128,14 @@ static bool combinePostIncrementLoads(MachineFunction &MF) {
       }
       const auto *PtrRC =
           Accumulator ? &Z80::R16RegClass : &Z80::A16RegClass;
-      /* A later arithmetic use can constrain the advanced cursor to BC/DE.
-         Preserve separate operations when the fused addressing class cannot
-         represent either cursor; a failed constraint must not leave an
-         illegal pseudo in the function. */
+      // Keep the load and update separate when either cursor's uses require
+      // registers outside the fused instruction's class. A failed constraint
+      // must leave the original instructions intact.
       if (!ST.getRegisterInfo()->getCommonSubClass(MRI.getRegClass(Ptr), PtrRC) ||
           !ST.getRegisterInfo()->getCommonSubClass(MRI.getRegClass(Next), PtrRC))
         continue;
-      /* Moving a pure update after the read is legal only when none of its
-         consumers precedes that read. Limit the scan to a small local region. */
+      // Moving a pure update after the read is legal only when none of its
+      // consumers precedes that read. Limit the scan to a small local region.
       auto Scan = Inc->getIterator();
       bool Found = false;
       unsigned Distance = 0;
@@ -220,8 +219,8 @@ bool Z80RegisterOptPass::runOnMachineFunction(MachineFunction &MF) {
         unsigned LoadOpc = Previous->getOpcode();
         Register Value = MI.getOperand(1).getReg();
         // A byte transferred directly between memory locations can use A,
-        // exposing BC/DE addressing before allocation. Keep both accesses in
-        // place, including volatile accesses; no memory ordering changes.
+        // exposing BC/DE addressing before allocation. Preserve both access
+        // positions, including for volatile accesses.
         if ((LoadOpc == Z80::LD8rp || LoadOpc == Z80::LD8gp ||
              LoadOpc == Z80::LD8ro || LoadOpc == Z80::LD8go) &&
             Value.isVirtual() && !MI.getOperand(1).getSubReg() &&
@@ -257,8 +256,9 @@ bool Z80RegisterOptPass::runOnMachineFunction(MachineFunction &MF) {
         LiveA = true;
     }
   }
-  // Recompute from every remaining use: arithmetic may still require HL or
-  // an index pair, while pure accumulator accesses can admit BC and DE.
+  // Recompute constraints from every remaining use because arithmetic may
+  // require HL or an index pair even when accumulator accesses also admit BC
+  // and DE.
   for (Register Address : Addresses)
     MRI.recomputeRegClass(Address);
   return combinePostIncrementLoads(MF) || changed;

@@ -16,9 +16,8 @@
 using namespace llvm;
 
 namespace {
-// Only complete, zero-offset frame accesses are considered below. Keep widths
-// explicit: register aliases alone do not prove that all loaded bytes were
-// stored.
+// Track widths explicitly when matching complete, zero-offset frame accesses.
+// Register aliases alone cannot prove that a store covered every loaded byte.
 static unsigned spillAccessWidth(unsigned Opc) {
   switch (Opc) {
   case Z80::LD8ro:
@@ -55,10 +54,10 @@ public:
 
 } // end anonymous namespace
 
-/// Remove writes of values already held in private spill slots.
-/// Follow physical copies and unchanged register lanes within a bounded local
-/// window. Calls, unknown side effects and potentially aliasing writes end the
-/// proof; ordinary hardware accesses retain their original order.
+/// Remove writes of values already held in private spill slots. Follow
+/// physical copies and unchanged register lanes within a bounded local window.
+/// Calls, unknown side effects and potentially aliasing writes end the proof.
+/// Preserve memory-operation order.
 static bool removeUnchangedSpills(MachineFunction &MF, SlotIndexes *Indexes) {
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   const auto &TRI = *MF.getSubtarget().getRegisterInfo();
@@ -110,9 +109,9 @@ static bool removeUnchangedSpills(MachineFunction &MF, SlotIndexes *Indexes) {
             Value = Src;
             continue;
           }
-          /* A pair copy also preserves its individual byte lanes. Following
-             the lane avoids treating an unrelated high-byte update as a
-             change to the byte being written back. */
+          // A pair copy also preserves its individual byte lanes. Following
+          // the lane avoids treating an unrelated high-byte update as a
+          // change to the byte being written back.
           if (unsigned Lane = TRI.getSubRegIndex(Dst, Value))
             if (Register Part = TRI.getSubReg(Src, Lane)) {
               Value = Part;
@@ -256,11 +255,10 @@ bool llvm::reuseZ80SpillLoads(MachineFunction &MF, SlotIndexes *Indexes) {
       }
     }
   }
-  // Forwarding can expose a spill overwritten before any memory access.
-  // A private spill cannot be observed asynchronously; keep this deliberately
-  // local and stop at potentially aliasing accesses, calls and control flow.
-  // LLVM IR memory references cannot alias private spill objects; preserving
-  // that distinction lets cursor updates remain in registers across stores.
+  // Forwarding can expose overwritten spills. Private spill objects cannot be
+  // observed asynchronously or alias LLVM IR memory references. Restrict
+  // elimination to a local region bounded by potentially aliasing accesses,
+  // calls and control flow.
   for (auto &MBB : MF) {
     for (auto &MI : MBB) {
       int FI;
@@ -374,9 +372,9 @@ static bool sinkBankReloads(MachineFunction &MF) {
       }
       if (!Safe || !Target || Target == &MBB)
         continue;
-      /* A loop header can have a backedge as well as this incoming edge.
-         Splitting the entry keeps the transfer outside the loop, unlike
-         sinking it directly into the header on every iteration. */
+      // A loop header can have a backedge as well as this incoming edge.
+      // Splitting the entry keeps the transfer outside the loop, unlike
+      // sinking it directly into the header on every iteration.
       auto *Edge = MBB.SplitCriticalEdge(
           Target, MachineBasicBlock::SplitCriticalEdgeAnalyses{}, nullptr,
           nullptr);
@@ -407,8 +405,8 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   const auto &TRI = *MF.getSubtarget().getRegisterInfo();
   const auto &MFI = MF.getFrameInfo();
-  /* Resolve transfers before frame lowering counts physical definitions.
-     A coalesced known-value copy emits nothing and needs no callee save. */
+  // Resolve transfers before frame lowering counts physical definitions.
+  // A coalesced known-value copy emits nothing and needs no callee save.
   for (auto &MBB : MF)
     for (auto &MI : llvm::make_early_inc_range(MBB))
       if (MI.getOpcode() == Z80::ADD16rr || MI.getOpcode() == Z80::BANK_ADD16 ||
@@ -417,9 +415,9 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
           MI.getOpcode() == Z80::BANK_KNOWN16)
         changed |= TII.expandPostRAPseudo(MI);
   changed |= reuseZ80SpillLoads(MF);
-  /* When both a primary pair and an index need the same bank value, load the
-     primary pair first. The bank transfer then saves an index prefix, while
-     the remaining primary-to-index copy has the same cost as the reverse. */
+  // When both a primary pair and an index need the same bank value, load the
+  // primary pair first. The bank transfer then saves an index prefix, while
+  // the remaining primary-to-index copy has the same cost as the reverse.
   if (MF.getSubtarget<Z80Subtarget>().is16Bit() &&
       !MF.getSubtarget<Z80Subtarget>().hasEZ80Ops())
     for (auto &MBB : MF)
@@ -502,9 +500,9 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
     for (auto MI = MBB.begin(), End = MBB.end(); MI != End;) {
       int64_t NN;
       if (matchOptimizeLoadAddCopy(MBB, *MI, BCDead.contains(&*MI), NN)) {
-        // Exchange DE into HL, add the constant through dead BC, then
-        // restore any live halves of the old HL. ADD16aa doubles HL; the
-        // arbitrary-pair addition here must use ADD16ao with both inputs.
+        // Exchange DE into HL, add the constant through dead BC and restore
+        // live halves of the old HL. Use ADD16ao for the two distinct inputs
+        // because ADD16aa doubles HL.
         auto Exchange = [&](bool Restore) {
           auto Ex = BuildMI(MBB, MI, MI->getDebugLoc(), TII.get(Z80::EX16DE));
           Register Saved = Restore ? Z80::DE : Z80::HL;

@@ -17,6 +17,8 @@
 #include <optional>
 
 namespace llvm {
+  /// Track known register constants and base-relative offsets for local folding.
+  /// Definitions invalidate facts about overlapping registers and derived values.
   class Z80Tracker {
     static constexpr const char *DEBUG_TYPE = "z80-tracker";
 

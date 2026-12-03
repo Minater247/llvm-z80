@@ -120,10 +120,10 @@ bool Z80PostLegalizerCombinerImpl::tryCombineAll(MachineInstr &I) const {
       MRI.getType(I.getOperand(0).getReg()) == LLT::scalar(8) &&
       !I.getMF()->getFunction().hasMinSize() &&
       !getIConstantVRegValWithLookThrough(I.getOperand(2).getReg(), MRI)) {
-    /* Byte shifts are legal, including the counted loop used for size.
-       For speed, test each count bit once instead of looping per shifted bit.
-       Keeping this choice out of legalization lets generic combines narrow
-       word operations to byte shifts after the unused lanes are exposed. */
+    // Byte shifts are legal, including the counted loop used for size.
+    // For speed, test each count bit once instead of looping per shifted bit.
+    // Keeping this choice out of legalization lets generic combines narrow
+    // word operations to byte shifts after the unused lanes are exposed.
     B.setInstrAndDebugLoc(I);
     LLT Byte = LLT::scalar(8);
     Register Value = I.getOperand(1).getReg();
@@ -149,8 +149,8 @@ bool Z80PostLegalizerCombinerImpl::tryCombineAll(MachineInstr &I) const {
               .countMinLeadingZeros() >= 8 &&
       ValueTracking.getKnownBits(I.getOperand(3).getReg())
               .countMinLeadingZeros() >= 8) {
-    /* Both words hold unsigned bytes. Compare their low lanes directly;
-       signed word ordering is also unsigned byte ordering in this range. */
+    // Both words hold unsigned bytes, so their low lanes determine the result.
+    // Signed word ordering also matches unsigned byte ordering in this range.
     B.setInstrAndDebugLoc(I);
     auto Left = B.buildTrunc(LLT::scalar(8), I.getOperand(2).getReg());
     auto Right = B.buildTrunc(LLT::scalar(8), I.getOperand(3).getReg());
@@ -169,9 +169,9 @@ bool Z80PostLegalizerCombinerImpl::tryCombineAll(MachineInstr &I) const {
       APInt Difference = *True ^ *False;
       if (!Difference.isZero() &&
           (Difference.isIntN(8) || Difference.getLoBits(8).isZero())) {
-        /* Keep the common byte outside the select. Only the changing byte
-           needs conditional definitions, releasing the other lane of both
-           input pairs before register allocation. */
+        // Keep the common byte outside the select. Only the changing byte
+        // needs conditional definitions, releasing the other lane of both
+        // input pairs before register allocation.
         unsigned Shift = Difference.isIntN(8) ? 0 : 8;
         B.setInstrAndDebugLoc(I);
         LLT Byte = LLT::scalar(8);
@@ -245,10 +245,10 @@ Z80PostLegalizerCombiner::Z80PostLegalizerCombiner(bool IsOptNone)
   initializeZ80PostLegalizerCombinerPass(*PassRegistry::getPassRegistry());
 }
 
-/// Reuse advanced bytes when forming addresses and incoming PHI values.
-/// Equivalent truncations share a base and additions wrap at byte width.
-/// Address construction reuses local single-use values; PHI inputs may also
-/// reuse values from dominating blocks. Memory operations retain their order.
+/// Reuse preceding byte updates in address construction and PHI inputs.
+/// Equivalent truncations share a base, and additions wrap at byte width.
+/// Address uses require local single-use values. PHI inputs can also use
+/// values from dominating blocks. Preserve memory-operation order.
 static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
   auto &MRI = MF.getRegInfo();
   struct Offset {
@@ -298,9 +298,9 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
     MachineInstr *Best = nullptr;
     int64_t Delta = Input.Amount;
     for (auto Candidate : Offsets.find(Base)->second) {
-      /* Positions remain stable until the later sinking walk. Same-block
-         dominance can use their order instead of scanning the block again
-         for every pair of candidate additions. */
+      // Positions remain stable until the later sinking walk. Same-block
+      // dominance can use their order instead of scanning the block again
+      // for every pair of candidate additions.
       if (Candidate.MI->getParent() == MI.getParent()) {
         if (Candidate.Order >= Input.Order)
           continue;
@@ -317,9 +317,9 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
     }
     if (!Best)
       continue;
-    /* Byte legalization flattens offsets through wider additions. Restore
-       the useful dependency after combining, so an exit no longer keeps
-       the original address alive throughout a partially consumed group. */
+    // Byte legalization flattens offsets through wider additions. Restore
+    // the useful dependency after combining, so an exit no longer keeps
+    // the original address alive throughout a partially consumed group.
     Best->clearFlags(MachineInstr::NoUWrap | MachineInstr::NoSWrap);
     MI.clearFlags(MachineInstr::NoUWrap | MachineInstr::NoSWrap);
     MachineIRBuilder B(MI);
@@ -329,10 +329,9 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
     Updated.push_back(&MI);
     Changed = true;
   }
-  /* Keep each update after accesses to its predecessor. Legalization may
-     have placed independent sums early; after chaining them, that placement
-     unnecessarily overlaps old and new cursors. Sink pure byte arithmetic
-     to its first local observer, stopping at calls and control flow. */
+  // Place chained updates after accesses to their preceding values to avoid
+  // overlapping cursor lifetimes. Sink pure byte arithmetic to its first local
+  // observer, stopping at calls and control flow.
   for (auto *MI : llvm::reverse(Updated)) {
     auto &MBB = *MI->getParent();
     auto Stop = std::next(MI->getIterator());

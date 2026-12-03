@@ -38,14 +38,9 @@ Z80DanglingRegPass::Z80DanglingRegPass()
 
 bool Z80DanglingRegPass::runOnMachineFunction(MachineFunction &MF)
 {
-  // For some unknown reason we have leftover COPY statements in the code, like
-  //      $bc = COPY $hl
-  //      .. isntructiosn that do not use $bc or $b or $c
-  //      $bc = LD16ri i16 1794
-  // So $bc is defined, not used, then defined again.
-  // This pass gets rid of the first statement.
-  //
-  // The machine-cp pass does not touch dangling copies like this.
+  // Remove a physical-register definition overwritten before any use. Include
+  // aliases when tracking uses, and preserve instructions with memory effects
+  // or other live results.
 
   bool changes = false;
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();

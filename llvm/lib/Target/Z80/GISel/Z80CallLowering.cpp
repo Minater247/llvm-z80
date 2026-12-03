@@ -233,7 +233,7 @@ struct Z80IncomingValueHandler : public CallLowering::IncomingValueHandler {
 
   /// How the physical register gets marked varies between formal
   /// parameters (it's a basic-block live-in), and a call instruction
-  /// (it's an implicit-def of the BL).
+  /// (it's an implicit definition of the call).
   virtual void markPhysRegUsed(MCRegister PhysReg) = 0;
 
 protected:
@@ -329,7 +329,6 @@ bool Z80CallLowering::doCallerAndCalleePassArgsTheSameWay(
 bool Z80CallLowering::areCalleeOutgoingArgsTailCallable(
     CallLoweringInfo &Info, MachineFunction &MF,
     SmallVectorImpl<ArgInfo> &OutArgs) const {
-  // If there are no outgoing arguments, then we are done.
   if (OutArgs.empty())
     return true;
 
@@ -482,8 +481,6 @@ bool Z80CallLowering::isEligibleForTailCallOptimization(
   // We don't have -tailcallopt, so we're allowed to change the ABI (sibcall).
   // Try to find cases where we can do that.
 
-  // I want anyone implementing a new calling convention to think long and hard
-  // about this assert.
   assert((!Info.IsVarArg || CalleeCC == CallingConv::C) &&
          "Unexpected variadic calling convention");
 
@@ -559,7 +556,6 @@ bool Z80CallLowering::lowerTailCall(MachineIRBuilder &MIRBuilder,
     FPDiff = NumReusableBytes - NumBytes;
   }
 
-  // Do the actual argument marshalling.
   TailCallArgHandler Handler(MIRBuilder, MRI, MIB, FPDiff);
   if (!determineAndHandleAssignments(Handler, CalleeAssigner, OutArgs,
                                      MIRBuilder, Info.CallConv, Info.IsVarArg))
@@ -580,7 +576,6 @@ bool Z80CallLowering::lowerTailCall(MachineIRBuilder &MIRBuilder,
         .addImm(NumBytes).addImm(0);
   }
 
-  // Now we can add the actual call instruction to the correct basic block.
   MIRBuilder.insertInstr(MIB);
 
   // If Callee is a reg, since it is used by a target specific instruction,
@@ -664,7 +659,6 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
                  .addRegMask(TRI.getCallPreservedMask(MF, Info.CallConv));
 
   OutgoingValueAssigner Assigner(CC_Z80);
-  // Do the actual argument marshalling.
   CallArgHandler Handler(MIRBuilder, MRI, MIB);
   if (!determineAndHandleAssignments(Handler, Assigner, OutArgs, MIRBuilder,
                                      Info.CallConv, Info.IsVarArg))
@@ -672,7 +666,6 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
 
   Handler.finish(Info.CallConv, Assigner.StackSize);
 
-  // Now we can add the actual call instruction to the correct basic block.
   MIRBuilder.insertInstr(MIB);
 
   // If Callee is a reg, since it is used by a target specific
@@ -807,9 +800,9 @@ bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
   // Move back to the end of the basic block.
   MIRBuilder.setMBB(MBB);
 
-  /* Argument ranges are part of the IR contract. Represent a proven page
-     explicitly so that address arithmetic and allocation can use its byte
-     lanes independently, while retaining the existing incoming ABI. */
+  // Argument ranges are part of the IR contract. Represent a proven page
+  // explicitly so that address arithmetic and allocation can use its byte
+  // lanes independently, while retaining the existing incoming ABI.
   for (auto [Result, Incoming, Page] : ConstantPages) {
     if (!Page) {
       MIRBuilder.buildAssertZExt(Result, Incoming, 8);
@@ -892,9 +885,9 @@ Z80CallLowering::buildSCMP(MachineIRBuilder &MIRBuilder) const {
   const uint32_t *Preserved =
       TRI.getCallPreservedMask(MF, TLI.getLibcallCallingConv(RTLIB::SCMP));
   if (!Is24Bit && !STI.hasEZ80Ops()) {
-    /* The signed-compare helper changes S while preserving data registers
-       in both banks. Its mask is independent of multiword arithmetic
-       helpers, which may use alternate registers as scratch storage. */
+    // The signed-compare helper changes S while preserving data registers
+    // in both banks. Its mask is independent of multiword arithmetic
+    // helpers, which may use alternate registers as scratch storage.
     uint32_t *Mask = MF.allocateRegMask();
     std::copy_n(Preserved, MachineOperand::getRegMaskSize(TRI.getNumRegs()), Mask);
     for (MCRegister R : {Z80::AF_ALT, Z80::UBC_ALT, Z80::UDE_ALT,

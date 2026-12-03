@@ -103,8 +103,8 @@ void Z80Tracker::process(MachineInstr& MI)
     auto& MO1 = MI.getOperand(1);
     Register Dst = MO0.getReg();
     Register Src = MO1.getReg();
-    /* Entries describe whole-register values. A lane copy cannot establish
-       equality with its parent register or with a different lane of it. */
+    // Entries describe whole-register values. A lane copy cannot establish
+    // equality with its parent register or with a different lane of it.
     if (MO0.getSubReg() || MO1.getSubReg()) {
       getReg(Src).use(MI);
       clobber(Dst, true);
@@ -269,8 +269,6 @@ std::optional<int64_t> Z80Tracker::extractImmediate(MachineOperand& MO) {
     if (auto Imm = getIConstantVRegValWithLookThrough(MO.getReg(), MRI)) {
       return Imm->Value.getSExtValue();
     }
-    // This fails because of invalid LLT type of the Reg. What the heck?
-    //if (MachineInstr *DefMI = getDefIgnoringCopies(Reg, MRI)) { }
     if (MachineInstr *DefMI = MRI.getVRegDef(Reg)) {
       if (DefMI->getOpcode() == Z80::LD16ri) {
         return extractImmediate(DefMI->getOperand(1));

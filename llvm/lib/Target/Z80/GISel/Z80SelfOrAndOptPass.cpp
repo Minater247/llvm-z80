@@ -36,7 +36,7 @@ Z80SelfOrAndOptPass::Z80SelfOrAndOptPass()
 
 bool Z80SelfOrAndOptPass::runOnMachineFunction(MachineFunction &MF)
 {
-  // For "OR a, a" "AND a,a" clear the implicit-def flag on the register A as register value is not changed.
+  // Self-tests preserve A. Remove their implicit accumulator definitions.
   bool changed = false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
