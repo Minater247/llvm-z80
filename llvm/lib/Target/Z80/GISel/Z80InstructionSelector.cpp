@@ -675,7 +675,8 @@ bool Z80InstructionSelector::selectPairLoad(MachineInstr &I,
 /// return an empty register when no profitable candidate is found.
 /// Bound the search to 64 instructions and four blocks.
 static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
-                               bool Byte, MachineRegisterInfo &MRI, bool &Inc) {
+                               bool Byte, MachineRegisterInfo &MRI, bool &Inc,
+                               unsigned &Steps, unsigned MaxSteps = 1) {
   auto Root = [&](Register R) {
     for (unsigned Depth = 0; Depth != 4; ++Depth) {
       auto *Def = MRI.getVRegDef(R);
@@ -817,9 +818,10 @@ static Register previousCursor(MachineInstr &I, Register Base, int64_t Step,
                      MRI.use_nodbg_empty(Candidate.getOperand(0).getReg())))
       continue;
     auto Offset = getIConstantVRegVal(Add->getOperand(2).getReg(), MRI);
-    if (Offset && (Offset->getSExtValue() == Step - 1 ||
-                   Offset->getSExtValue() == Step + 1)) {
-      Inc = Offset->getSExtValue() == Step - 1;
+    int64_t Distance = Offset ? Step - Offset->getSExtValue() : 0;
+    if (Distance && std::abs(Distance) <= MaxSteps) {
+      Inc = Distance > 0;
+      Steps = std::abs(Distance);
       // The new use may require wrapping arithmetic even when the old use
       // allowed poison. Refining the earlier step to modular arithmetic avoids
       // introducing its no-wrap/inbounds assumptions into the later result.
@@ -842,13 +844,24 @@ bool Z80InstructionSelector::selectConsecutiveAdd(
   if (!Offset || !Offset->isSignedIntN(16) || Offset->isZero())
     return false;
   bool Inc = !Offset->isNegative();
+  unsigned Steps;
   Register Previous = previousCursor(I, I.getOperand(1).getReg(),
-                                    Offset->getSExtValue(), false, MRI, Inc);
+                                    Offset->getSExtValue(), false, MRI, Inc,
+                                    Steps, 2);
   if (!Previous)
     return false;
+  unsigned Opc = Inc ? Z80::INC16r : Z80::DEC16r;
+  if (Steps == 2) {
+    Register Mid = MRI.createVirtualRegister(&Z80::R16RegClass);
+    auto First = BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opc), Mid)
+                     .addReg(Previous);
+    if (!constrainSelectedInstRegOperands(*First, TII, TRI, RBI))
+      return false;
+    Previous = Mid;
+  }
   I.getOperand(1).setReg(Previous);
   I.removeOperand(2);
-  I.setDesc(TII.get(Inc ? Z80::INC16r : Z80::DEC16r));
+  I.setDesc(TII.get(Opc));
   I.setFlags(0);
   return constrainSelectedInstRegOperands(I, TII, TRI, RBI);
 }
@@ -877,7 +890,9 @@ bool Z80InstructionSelector::selectTruncInc(MachineInstr &I,
         bool Double = Step->getSExtValue() == 2 || Step->getSExtValue() == -2;
         Register Byte;
         bool Inc = !Step->isNegative();
-        Byte = previousCursor(I, Base, Step->getSExtValue(), true, MRI, Inc);
+        unsigned Steps;
+        Byte = previousCursor(I, Base, Step->getSExtValue(), true, MRI, Inc,
+                              Steps);
         bool Reused = bool(Byte);
         if (!Reused && !Double && Step->getSExtValue() != 1 &&
             Step->getSExtValue() != -1)
@@ -1655,8 +1670,10 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
       if (!STI.hasEZ80Ops() && !UnitStep && !Step->isZero() &&
           Step->isSignedIntN(16)) {
         bool Inc;
+        unsigned Steps;
         UnitStep = bool(previousCursor(*PtrMI, PtrMI->getOperand(1).getReg(),
-                                       Step->getSExtValue(), false, MRI, Inc));
+                                       Step->getSExtValue(), false, MRI, Inc,
+                                       Steps));
       }
     }
   bool PreferRegPtrFor8 =
@@ -2119,13 +2136,23 @@ bool Z80InstructionSelector::selectFrameIndexOrGep(MachineInstr &I,
     if (!HasLEA && PtrSize >= 16 && OffConst &&
         OffConst->isSignedIntN(16) && !OffConst->isZero()) {
       bool Inc = !OffConst->isNegative();
+      unsigned Steps;
       if (Register Previous = previousCursor(I, I.getOperand(1).getReg(),
                                              OffConst->getSExtValue(), false,
-                                             MRI, Inc)) {
-        I.getOperand(1).setReg(Previous);
-        I.removeOperand(2);
+                                             MRI, Inc, Steps, 2)) {
         Opc = PtrSize == 16 ? (Inc ? Z80::INC16r : Z80::DEC16r)
                             : (Inc ? Z80::INC24r : Z80::DEC24r);
+        if (Steps == 2) {
+          Register Mid = MRI.createVirtualRegister(
+              PtrSize == 16 ? &Z80::R16RegClass : &Z80::R24RegClass);
+          auto First = BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opc), Mid)
+                           .addReg(Previous);
+          if (!constrainSelectedInstRegOperands(*First, TII, TRI, RBI))
+            return false;
+          Previous = Mid;
+        }
+        I.getOperand(1).setReg(Previous);
+        I.removeOperand(2);
         I.setDesc(TII.get(Opc));
         I.setFlags(0); // The rebased step need not preserve no-wrap flags.
         return constrainSelectedInstRegOperands(I, TII, TRI, RBI);

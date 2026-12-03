@@ -1476,6 +1476,12 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
         continue;
       auto *Constraint = MI->getRegClassConstraintEffectForVReg(
           LI.reg(), Super, ST->getInstrInfo(), TRI, true);
+      bool PairedWordStore = !MainBank && Previous &&
+          Previous->getParent() == MI->getParent() &&
+          Previous->getOpcode() == Z80::LD88rp &&
+          Previous->getOperand(1).getReg() == LI.reg() &&
+          MI->getOpcode() == Z80::LD88pr &&
+          MI->getOperand(0).getReg() == LI.reg();
       if (MainBank) {
         if (MI->getOpcode() != Z80::BANK_ADD16)
           continue;
@@ -1515,7 +1521,7 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
         Constraint = TRI->getCommonSubClass(Constraint, &Z80::R16RegClass);
       }
 
-      if (!MainBank && Constraint &&
+      if (!MainBank && !PairedWordStore && Constraint &&
           RegClassInfo.getNumAllocatableRegs(Constraint) ==
               RegClassInfo.getNumAllocatableRegs(Super))
         continue;
@@ -1535,11 +1541,12 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
              I != MI->getIterator(); ++I)
           if (GroupSpan + ++Distance > 4 || I->mayLoadOrStore() ||
               I->isCall() || I->isInlineAsm() ||
-              llvm::any_of(I->defs(), [&](const MachineOperand &MO) {
-                return MO.isReg() && MO.getReg().isVirtual() &&
-                       TRI->getRegSizeInBits(*MRI->getRegClass(MO.getReg())) >
-                           8;
-              })) {
+              (!PairedWordStore &&
+               llvm::any_of(I->defs(), [&](const MachineOperand &MO) {
+                 return MO.isReg() && MO.getReg().isVirtual() &&
+                        TRI->getRegSizeInBits(*MRI->getRegClass(MO.getReg())) >
+                            8;
+               }))) {
             Join = false;
             break;
           }
@@ -1556,6 +1563,8 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
         });
         Join = !Choices.empty();
       }
+      if (PairedWordStore && !Join)
+        continue;
       if (!Join) {
         FinishGroup();
         First = Use;
