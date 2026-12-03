@@ -20,10 +20,12 @@ for allocator in ('z80', 'greedy'):
         for seed in range(32):
             for base in (0, 0xffff, 0xfffe, 0x30fe):
                 for entry in ('scalar_stream', 'copied_post_stream', 'live_accumulator', 'word_assembly',
-                              'copied_word_assembly', 'page_stream'):
+                              'copied_word_assembly', 'page_stream',
+                              'mixed_page_stream', 'mixed_post_stream', 'separate_streams'):
                     cpu = x.CPU(random.Random(seed))
                     data = [cpu.mem[((base & 0xff00) | ((base+i)&255))
-                                    if entry == 'page_stream' else (base+i)&65535]
+                                    if entry in ('page_stream', 'mixed_page_stream')
+                                    else (base+i)&65535]
                             for i in range(4)]
                     cpu.put('de', base)
                     cpu.put('bc', 0x4000)
@@ -31,10 +33,13 @@ for allocator in ('z80', 'greedy'):
                     sp, ix = cpu.sp, cpu.get('ix')
                     cpu.run(program, entry=entry)
                     context = (allocator, banks, seed, base, entry)
-                    if entry in ('scalar_stream', 'copied_post_stream', 'page_stream'):
+                    if entry in ('scalar_stream', 'copied_post_stream', 'page_stream',
+                                 'mixed_page_stream', 'mixed_post_stream'):
                         assert cpu.mem[0x4000] == data[2], context
                         if entry == 'copied_post_stream':
                             assert cpu.get('hl') == (base+3)&65535, context
+                    elif entry == 'separate_streams':
+                        assert cpu.mem[0x4000] == cpu.mem[(base+7)&65535], context
                     elif entry == 'live_accumulator':
                         assert cpu.get('a') == (17+sum(data[:3]))&255, context
                     else:

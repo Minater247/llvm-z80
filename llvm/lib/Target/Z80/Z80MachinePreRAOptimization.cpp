@@ -382,11 +382,103 @@ static bool selectBankInstructions(MachineFunction &MF) {
     if (Steps)
       StreamLoads[Pointer] = Count;
   }
+  /* Existing accumulator accesses contribute within a contiguous stream.
+     Conditional future reads do not justify rerouting an earlier load; a
+     two-block loop can carry its stream across the backedge. */
+  SmallPtrSet<MachineInstr *, 32> ScalarLoads(Loads.begin(), Loads.end());
+  SmallPtrSet<MachineInstr *, 32> MixedLoads;
+  SmallPtrSet<MachineBasicBlock *, 16> StreamBlocks;
+  for (auto *MI : Loads)
+    StreamBlocks.insert(MI->getParent());
+  for (auto &MBB : MF) {
+    if (!StreamBlocks.contains(&MBB))
+      continue;
+    struct Stream {
+      unsigned Count = 0;
+      bool Advanced = false;
+      SmallVector<MachineInstr *, 4> Loads;
+    };
+    SmallVector<Stream, 8> Streams;
+    DenseMap<Register, unsigned> Cursors;
+    auto GetStream = [&](Register R) {
+      auto [It, New] = Cursors.try_emplace(R, Streams.size());
+      if (New)
+        Streams.emplace_back();
+      return It->second;
+    };
+    auto *Pred = MBB.getSinglePredecessor();
+    if (Pred == &MBB)
+      Pred = nullptr;
+    bool Cyclic = false;
+    if (!Pred)
+      for (auto *Succ : MBB.successors())
+        if (Succ != &MBB && Succ->getSinglePredecessor() == &MBB &&
+            Succ->succ_size() == 1 && *Succ->succ_begin() == &MBB) {
+          Pred = Succ;
+          Cyclic = true;
+          break;
+        }
+    if (Pred && llvm::hasNItemsOrMore(*Pred, 65)) {
+      Pred = nullptr;
+      Cyclic = false;
+    }
+    for (auto *Part : {Pred, &MBB}) {
+      if (!Part)
+        continue;
+      for (auto &MI : *Part) {
+        unsigned Opc = MI.getOpcode();
+        if (MI.isCall()) {
+          if (!Cyclic)
+            Cursors.clear();
+          continue;
+        }
+        if (MI.isFullCopy() && MI.getOperand(0).getReg().isVirtual() &&
+            MI.getOperand(1).getReg().isVirtual() &&
+            !MI.getOperand(1).isUndef() &&
+            Z80::R16RegClass.hasSubClassEq(
+                MRI.getRegClass(MI.getOperand(0).getReg()))) {
+          unsigned Index = GetStream(MI.getOperand(1).getReg());
+          Cursors[MI.getOperand(0).getReg()] = Index;
+          continue;
+        }
+        bool Post = Opc == Z80::LD8_POST16 || Opc == Z80::LD8A_POST16;
+        if (ScalarLoads.contains(&MI) || Opc == Z80::LD8ap ||
+            Opc == Z80::LD8A_POST16) {
+          const auto &Pointer = MI.getOperand(Post ? 2 : 1);
+          if (Pointer.getReg().isVirtual() && !Pointer.getSubReg()) {
+            unsigned Index = GetStream(Pointer.getReg());
+            auto &S = Streams[Index];
+            ++S.Count;
+            if (Part == &MBB && ScalarLoads.contains(&MI))
+              S.Loads.push_back(&MI);
+            if (Post) {
+              Cursors[MI.getOperand(1).getReg()] = Index;
+              S.Advanced = true;
+              continue;
+            }
+          }
+        }
+        if (Opc == Z80::INC16r || Opc == Z80::INCL16 ||
+            (Opc == Z80::INC8r &&
+             MI.getOperand(0).getSubReg() == Z80::sub_low)) {
+          Streams[GetStream(MI.getOperand(0).getReg())].Advanced = true;
+          continue;
+        }
+        for (const auto &MO : MI.defs())
+          if (MO.isReg() && MO.getReg().isVirtual())
+            Cursors.erase(MO.getReg());
+      }
+    }
+    for (const auto &S : Streams)
+      if (S.Count >= 3 && S.Advanced)
+        MixedLoads.insert(S.Loads.begin(), S.Loads.end());
+  }
   SmallDenseSet<Register, 16> Widened;
   for (auto *MI : Loads) {
     bool Post = MI->getOpcode() == Z80::LD8_POST16;
     Register Pointer = MI->getOperand(Post ? 2 : 1).getReg();
-    if (!ScalarStreamLoads || StreamLoads.lookup(Pointer) < 3)
+    if (!ScalarStreamLoads ||
+        (StreamLoads.lookup(Pointer) < 3 && !MixedLoads.contains(MI)))
       continue;
     auto &MBB = *MI->getParent();
     auto Load = BuildMI(MBB, MI, MI->getDebugLoc(),
