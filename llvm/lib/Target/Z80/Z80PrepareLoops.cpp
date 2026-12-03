@@ -54,10 +54,116 @@ static cl::opt<bool> ReuseExitComparisons(
     "z80-reuse-exit-comparisons", cl::Hidden, cl::init(true),
     cl::desc("Test advanced exit cursors against a common constant"));
 
-/// Test an advanced merged cursor in place of its old value and edge constants.
-/// Equality of masked low bits is invariant under wrapping translations. Every
-/// incoming edge must produce the same translated constant; other predicates
-/// and constants outside the mask retain their original comparisons.
+/// Test an available page-local cursor instead of retaining its previous value.
+/// Translate equality constants modulo the low-bit mask and preserve wrapping
+/// updates. The replacement must dominate the test and remain live beyond it.
+static bool reusePageCursorComparisons(Function &F) {
+  SmallVector<ICmpInst *, 16> Tests;
+  for (Instruction &I : instructions(F)) {
+    auto *Cmp = dyn_cast<ICmpInst>(&I);
+    if (!Cmp || !Cmp->isEquality() || Tests.size() == 32)
+      continue;
+    auto *Mask = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+    auto *Bits = Mask && Mask->getOpcode() == Instruction::And
+                     ? dyn_cast<ConstantInt>(Mask->getOperand(1))
+                     : nullptr;
+    auto *Expected = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+    if (Bits && Bits->getType()->isIntegerTy(16) && Bits->getValue().isMask() &&
+        Expected && Mask->hasOneUse() &&
+        !(Expected->getValue() & ~Bits->getValue()))
+      Tests.push_back(Cmp);
+  }
+  if (Tests.empty())
+    return false;
+  std::optional<DominatorTree> DT;
+  bool Changed = false;
+  for (auto *Cmp : Tests) {
+    auto *Mask = cast<BinaryOperator>(Cmp->getOperand(0));
+    auto *Bits = cast<ConstantInt>(Mask->getOperand(1));
+    auto *Expected = cast<ConstantInt>(Cmp->getOperand(1));
+    Value *Base = Mask->getOperand(0);
+    SmallVector<BinaryOperator *, 8> Adds;
+    unsigned Budget = 64;
+    for (User *U : Base->users()) {
+      if (!Budget)
+        break;
+      --Budget;
+      auto *Add = dyn_cast<BinaryOperator>(U);
+      auto *Amount = Add && Add->getOpcode() == Instruction::Add &&
+                             Add->getOperand(0) == Base
+                         ? dyn_cast<ConstantInt>(Add->getOperand(1))
+                         : nullptr;
+      if (Amount && Amount->getSExtValue() >= -32 &&
+          Amount->getSExtValue() <= 32)
+        Adds.push_back(Add);
+    }
+    BinaryOperator *Replacement = nullptr, *Step = nullptr;
+    for (auto *Add : Adds) {
+      for (User *U : Add->users()) {
+        if (!Budget)
+          break;
+        --Budget;
+        auto *Low = dyn_cast<BinaryOperator>(U);
+        if (!Low || Low->getOpcode() != Instruction::And ||
+            Low->getOperand(1) != Bits)
+          continue;
+        for (User *LU : Low->users()) {
+          if (!Budget)
+            break;
+          --Budget;
+          auto *Next = dyn_cast<BinaryOperator>(LU);
+          if (!Next || Next->getOpcode() != Instruction::Or)
+            continue;
+          Value *Other = Next->getOperand(Next->getOperand(0) == Low ? 1 : 0);
+          auto *High = dyn_cast<BinaryOperator>(Other);
+          auto *HighBits = High && High->getOpcode() == Instruction::And &&
+                                   High->getOperand(0) == Base
+                               ? dyn_cast<ConstantInt>(High->getOperand(1))
+                               : nullptr;
+          if (!HighBits || HighBits->getValue() != ~Bits->getValue())
+            continue;
+          if (!DT)
+            DT.emplace(F);
+          if (!DT->dominates(Next, Cmp))
+            continue;
+          for (User *NU : Next->users()) {
+            if (!Budget)
+              break;
+            --Budget;
+            auto *Use = dyn_cast<Instruction>(NU);
+            if (Use && Use->getParent() == Cmp->getParent() &&
+                Cmp->comesBefore(Use)) {
+              Replacement = Next;
+              Step = Add;
+              break;
+            }
+          }
+          if (Replacement)
+            break;
+        }
+        if (Replacement)
+          break;
+      }
+      if (Replacement)
+        break;
+    }
+    if (!Replacement)
+      continue;
+    auto *Amount = cast<ConstantInt>(Step->getOperand(1));
+    Step->dropPoisonGeneratingFlags();
+    IRBuilder<> B(Cmp);
+    Cmp->setOperand(0, B.CreateAnd(Replacement, Bits, "cursor.test"));
+    Cmp->setOperand(1, ConstantInt::get(F.getContext(), (Expected->getValue() +
+                                                         Amount->getValue()) &
+                                                            Bits->getValue()));
+    Mask->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
+/// Rebase masked cursor equality tests when every incoming edge yields the
+/// same translated constant. Return whether any comparisons changed.
 static bool reuseExitComparisons(Function &F) {
   bool Changed = false;
   SmallPtrSet<Instruction *, 32> Dead;
@@ -507,7 +613,11 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
        !ReuseExitComparisons) ||
       skipFunction(F) || !ST.is16Bit() || ST.hasEZ80Ops())
     return false;
-  bool Changed = ReuseExitComparisons && reuseExitComparisons(F);
+  bool Changed = false;
+  if (ReuseExitComparisons) {
+    Changed |= reuseExitComparisons(F);
+    Changed |= reusePageCursorComparisons(F);
+  }
   /* Rotate the original loop before adding extensions for its wider users.
      Such extensions can otherwise obscure the isolated countdown test. */
   auto Finish = [&] {
