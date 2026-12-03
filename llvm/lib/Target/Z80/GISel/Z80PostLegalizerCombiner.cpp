@@ -78,6 +78,43 @@ private:
 
 bool Z80PostLegalizerCombinerImpl::tryCombineAll(MachineInstr &I) const {
   unsigned Opc = I.getOpcode();
+  if (Opc == TargetOpcode::G_UNMERGE_VALUES &&
+      (I.getNumExplicitDefs() == 2 || I.getNumExplicitDefs() == 3) &&
+      MRI.getType(I.getOperand(0).getReg()) == LLT::scalar(8) &&
+      MRI.getType(I.getOperand(I.getNumExplicitDefs()).getReg()) ==
+          LLT::scalar(I.getNumExplicitDefs() * 8)) {
+    unsigned Bytes = I.getNumExplicitDefs();
+    auto *Shift = getDefIgnoringCopies(I.getOperand(Bytes).getReg(), MRI);
+    if (Shift && (Shift->getOpcode() == TargetOpcode::G_SHL ||
+                  Shift->getOpcode() == TargetOpcode::G_LSHR ||
+                  Shift->getOpcode() == TargetOpcode::G_ASHR)) {
+      auto Amount = getIConstantVRegValWithLookThrough(
+          Shift->getOperand(2).getReg(), MRI);
+      if (Amount && !Amount->Value.isZero() &&
+          Amount->Value.ult(Bytes * 8) && Amount->Value.urem(8) == 0) {
+        B.setInstrAndDebugLoc(I);
+        LLT Byte = LLT::scalar(8);
+        auto Parts = B.buildUnmerge(Byte, Shift->getOperand(1).getReg());
+        unsigned Offset = Amount->Value.getZExtValue() / 8;
+        Register Fill =
+            Shift->getOpcode() == TargetOpcode::G_ASHR
+                ? B.buildAShr(Byte, Parts.getReg(Bytes - 1),
+                              B.buildConstant(Byte, 7)).getReg(0)
+                : B.buildConstant(Byte, 0).getReg(0);
+        for (unsigned N = 0; N != Bytes; ++N) {
+          int From = Shift->getOpcode() == TargetOpcode::G_SHL
+                         ? int(N) - int(Offset)
+                         : int(N + Offset);
+          B.buildCopy(I.getOperand(N).getReg(),
+                      From >= 0 && unsigned(From) < Bytes ? Parts.getReg(From)
+                                                        : Fill);
+        }
+        Observer.erasingInstr(I);
+        I.eraseFromParent();
+        return true;
+      }
+    }
+  }
   if ((Opc == TargetOpcode::G_SHL || Opc == TargetOpcode::G_LSHR ||
        Opc == TargetOpcode::G_ASHR) &&
       MRI.getType(I.getOperand(0).getReg()) == LLT::scalar(8) &&
