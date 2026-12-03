@@ -39,6 +39,12 @@
 #define DEBUG_TYPE "z80-machine-prera-opt"
 
 using namespace llvm;
+static cl::opt<bool> CompleteLowCopies(
+    "z80-complete-low-copies", cl::Hidden, cl::init(true),
+    cl::desc("Complete low-byte copies with matching high lanes"));
+static cl::opt<bool> ReuseIncomingCopies(
+    "z80-reuse-incoming-copies", cl::Hidden, cl::init(true),
+    cl::desc("Reuse cursor pairs equated by incoming copies"));
 
 static cl::opt<bool> ScalarStreamLoads(
     "z80-scalar-stream-loads", cl::Hidden, cl::init(true),
@@ -883,10 +889,210 @@ static void identifySingleBankRegion(MachineFunction &MF) {
   MF.getInfo<Z80MachineFunctionInfo>()->setHasSingleBankRegion();
 }
 
+/// Replace a low-byte copy with a word copy when both high bytes agree.
+/// Prove equality along every incoming path, allowing low-byte updates and
+/// copies between the pair. A differing high-byte definition or an exhausted
+/// search budget preserves the original partial assignment.
+static bool completeLowByteCopies(MachineFunction &MF) {
+  if (!CompleteLowCopies)
+    return false;
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  if (!ST.is16Bit() || ST.hasEZ80Ops())
+    return false;
+  auto &MRI = MF.getRegInfo();
+  bool Changed = false;
+  for (auto &MBB : MF)
+    for (auto &MI : MBB) {
+      if (!MI.isCopy() || MI.getNumOperands() != 2 || MI.isBundled() ||
+          MI.getOperand(0).getSubReg() != Z80::sub_low ||
+          MI.getOperand(1).getSubReg() != Z80::sub_low ||
+          MI.getOperand(0).isUndef() || MI.getOperand(1).isUndef())
+        continue;
+      Register Dst = MI.getOperand(0).getReg(), Src = MI.getOperand(1).getReg();
+      if (!Dst.isVirtual() || !Src.isVirtual() || Dst == Src ||
+          !Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(Dst)) ||
+          !Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(Src)))
+        continue;
+      SmallPtrSet<MachineBasicBlock *, 16> Seen;
+      unsigned Budget = 256;
+      auto Equal = [&](auto &&Self, MachineBasicBlock &BB,
+                       MachineBasicBlock::instr_iterator End) -> bool {
+        while (End != BB.instr_begin()) {
+          if (!Budget--)
+            return false;
+          auto &Def = *--End;
+          if (Def.isBundled())
+            return false;
+          bool ChangesHigh = false;
+          for (auto &MO : Def.defs()) {
+            if (!MO.isReg() || (MO.getReg() != Dst && MO.getReg() != Src))
+              continue;
+            if (MO.getSubReg() == Z80::sub_low && !MO.isUndef())
+              continue;
+            if ((Def.getOpcode() == Z80::INCL16 ||
+                 Def.getOpcode() == Z80::DECL16) &&
+                Def.getOperand(1).getReg() == MO.getReg() &&
+                !Def.getOperand(1).isUndef())
+              continue;
+            ChangesHigh = true;
+          }
+          if (!ChangesHigh)
+            continue;
+          return Def.isCopy() && Def.getNumOperands() == 2 &&
+                 !Def.getOperand(1).isUndef() &&
+                 ((Def.getOperand(0).getReg() == Dst &&
+                   Def.getOperand(1).getReg() == Src) ||
+                  (Def.getOperand(0).getReg() == Src &&
+                   Def.getOperand(1).getReg() == Dst)) &&
+                 Def.getOperand(0).getSubReg() ==
+                     Def.getOperand(1).getSubReg() &&
+                 (!Def.getOperand(0).getSubReg() ||
+                  Def.getOperand(0).getSubReg() == Z80::sub_high);
+        }
+        if (BB.pred_empty())
+          return false;
+        for (auto *Pred : BB.predecessors()) {
+          /* Revisiting an edge closes a cycle whose scanned instructions
+             preserve equality. Every entry into that cycle must still pass
+             the same proof; a copy on an entry path establishes equality. */
+          if (!Seen.insert(Pred).second)
+            continue;
+          if (Seen.size() > 32 || !Self(Self, *Pred, Pred->instr_end()))
+            return false;
+        }
+        return true;
+      };
+      if (!Equal(Equal, MBB, MI.getIterator()))
+        continue;
+      MI.getOperand(0).setSubReg(0);
+      /* The original dead flag describes only the low byte. */
+      MI.getOperand(0).setIsDead(false);
+      MI.getOperand(1).setSubReg(0);
+      MRI.clearKillFlags(Src);
+      Changed = true;
+    }
+  return Changed;
+}
+
+/// Reuse an advancing pair for old-address reads when entry copies equate them.
+/// Every predecessor must establish the same two word values. Delay the first
+/// update past nearby old-address reads, preserving live flags and call order.
+static bool reuseIncomingCursorCopies(MachineFunction &MF) {
+  if (!ReuseIncomingCopies)
+    return false;
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  if (!ST.is16Bit() || ST.hasEZ80Ops())
+    return false;
+  auto &MRI = MF.getRegInfo();
+  const auto &TRI = *ST.getRegisterInfo();
+  auto SameOnEdge = [&](MachineBasicBlock *Pred, Register A, Register B) {
+    unsigned Budget = 32;
+    for (auto &MI : llvm::reverse(*Pred)) {
+      if (!Budget-- || MI.isBundled())
+        break;
+      if (MI.modifiesRegister(A, &TRI) || MI.modifiesRegister(B, &TRI))
+        return MI.isFullCopy() && MI.getNumOperands() == 2 &&
+               !MI.getOperand(1).isUndef() &&
+               ((MI.getOperand(0).getReg() == A &&
+                 MI.getOperand(1).getReg() == B) ||
+                (MI.getOperand(0).getReg() == B &&
+                 MI.getOperand(1).getReg() == A));
+    }
+    return false;
+  };
+  bool Changed = false;
+  for (auto &MBB : MF) {
+    if (MBB.pred_size() < 2 || MBB.pred_size() > 4)
+      continue;
+    SmallSet<Register, 32> Defined;
+    unsigned Prefix = 64;
+    for (auto &Step : llvm::make_early_inc_range(MBB)) {
+      if (!Prefix--)
+        break;
+      unsigned Opc = Step.getOpcode();
+      bool Candidate = Opc == Z80::INC16r || Opc == Z80::DEC16r ||
+                       Opc == Z80::INCL16 || Opc == Z80::DECL16;
+      Register R = Candidate ? Step.getOperand(0).getReg() : Register();
+      bool First = R && !Defined.contains(R);
+      for (auto &MO : Step.operands())
+        if (MO.isReg() && MO.isDef() && MO.getReg().isVirtual())
+          Defined.insert(MO.getReg());
+      if (!Candidate || !First || !R.isVirtual() || Step.isBundled() ||
+          Step.getOperand(1).getReg() != R ||
+          !Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(R)))
+        continue;
+      bool Flags = Step.modifiesRegister(Z80::F, &TRI);
+      if (Flags && !Step.registerDefIsDead(Z80::F, &TRI))
+        continue;
+      SmallSet<Register, 8> Choices;
+      auto End = std::next(Step.getIterator());
+      unsigned Budget = 24;
+      for (; End != MBB.end() && Budget--; ++End) {
+        if (End->isCall() || End->isInlineAsm() || End->isBundled() ||
+            End->isTerminator() || End->readsRegister(R, &TRI) ||
+            End->modifiesRegister(R, &TRI) ||
+            (Flags && (End->readsRegister(Z80::F, &TRI) ||
+                       (End->modifiesRegister(Z80::F, &TRI) &&
+                        !End->registerDefIsDead(Z80::F, &TRI)))))
+          break;
+      }
+      for (auto It = MBB.instr_begin(); It != End; ++It)
+        for (auto &MO : It->operands())
+          if (MO.isReg() && MO.isUse() && !MO.isUndef() &&
+              MO.getReg().isVirtual() && MO.getReg() != R &&
+              !Defined.contains(MO.getReg()) && Choices.size() < 8 &&
+              Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(MO.getReg())))
+            Choices.insert(MO.getReg());
+      for (Register S : Choices) {
+        if (!llvm::all_of(MBB.predecessors(), [&](auto *Pred) {
+              return SameOnEdge(Pred, R, S);
+            }))
+          continue;
+        auto Last = Step.getIterator();
+        bool AfterStep = false, Valid = true;
+        for (auto It = MBB.instr_begin(); It != End; ++It) {
+          if (It->modifiesRegister(S, &TRI)) {
+            Valid = false;
+            break;
+          }
+          AfterStep |= &*It == &Step;
+          if (AfterStep && It->readsRegister(S, &TRI))
+            Last = It;
+        }
+        if (!Valid)
+          continue;
+        auto *Common = TRI.getCommonSubClass(MRI.getRegClass(R),
+                                             MRI.getRegClass(S));
+        if (!Common)
+          continue;
+        MRI.setRegClass(R, Common);
+        /* Both registers still contain the entry value before the delayed
+           step. Replacing these reads releases the duplicate whole-pair
+           lifetime; later observations of S retain their original value. */
+        for (auto It = MBB.instr_begin(); It != End; ++It)
+          for (auto &MO : It->operands())
+            if (MO.isReg() && MO.isUse() && MO.getReg() == S) {
+              MO.setReg(R);
+              MO.setIsKill(false);
+            }
+        if (Last != Step.getIterator())
+          MBB.splice(std::next(Last), &MBB, Step.getIterator());
+        MRI.clearKillFlags(R);
+        MRI.clearKillFlags(S);
+        Changed = true;
+        break;
+      }
+    }
+  }
+  return Changed;
+}
+
 /// Shorten a copied cursor's lifetime by advancing it after nearby uses of
 /// the original address. Preserve the value across source definitions and
 /// calls, and keep its first consumer after the update. Return whether any
-/// flag-preserving word increments or decrements were moved.
+/// word or low-byte increments or decrements were moved. Low-byte updates
+/// move only when their flag results are dead and crossed instructions leave
+/// no live flag dependency.
 static bool delayCopiedPairSteps(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   if (!ST.is16Bit() || ST.hasEZ80Ops())
@@ -895,6 +1101,7 @@ static bool delayCopiedPairSteps(MachineFunction &MF) {
   const auto &TRI = *ST.getRegisterInfo();
   bool Changed = false;
   SmallSet<Register, 16> ChangedRegisters;
+  SmallVector<MachineInstr *, 16> Remove;
   for (auto &MBB : MF)
     for (auto &MI : llvm::make_early_inc_range(MBB)) {
       if (!MI.isFullCopy() || MI.getNumOperands() != 2 || MI.isBundled())
@@ -902,15 +1109,25 @@ static bool delayCopiedPairSteps(MachineFunction &MF) {
       Register Dst = MI.getOperand(0).getReg(), Src = MI.getOperand(1).getReg();
       if (!Dst.isVirtual() || !Src.isVirtual() || Dst == Src ||
           MI.getOperand(1).isUndef() ||
-          !Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(Dst)))
+          (!Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(Dst)) &&
+           MRI.getRegClass(Dst) != &Z80::B16RegClass))
         continue;
       auto Step = std::next(MI.getIterator());
-      if (Step == MBB.end() || Step->getNumOperands() != 2 ||
+      if (Step == MBB.end() || Step->getNumExplicitOperands() != 2 ||
           Step->isBundled() ||
           (Step->getOpcode() != Z80::INC16r &&
-           Step->getOpcode() != Z80::DEC16r) ||
+           Step->getOpcode() != Z80::DEC16r &&
+           Step->getOpcode() != Z80::INCL16 &&
+           Step->getOpcode() != Z80::DECL16 &&
+           Step->getOpcode() != Z80::BANK_INC16 &&
+           Step->getOpcode() != Z80::BANK_DEC16 &&
+           Step->getOpcode() != Z80::BANK_INCL16 &&
+           Step->getOpcode() != Z80::BANK_DECL16) ||
           Step->getOperand(0).getReg() != Dst ||
           Step->getOperand(1).getReg() != Dst)
+        continue;
+      bool SetsFlags = Step->modifiesRegister(Z80::F, &TRI);
+      if (SetsFlags && !Step->registerDefIsDead(Z80::F, &TRI))
         continue;
       auto End = std::next(Step), Last = End;
       bool Found = false;
@@ -919,21 +1136,74 @@ static bool delayCopiedPairSteps(MachineFunction &MF) {
         if (End->isCall() || End->isInlineAsm() || End->isBundled() ||
             End->isTerminator() || End->readsRegister(Dst, &TRI) ||
             End->modifiesRegister(Dst, &TRI) ||
-            End->modifiesRegister(Src, &TRI))
+            End->modifiesRegister(Src, &TRI) ||
+            (SetsFlags && (End->readsRegister(Z80::F, &TRI) ||
+                          (End->modifiesRegister(Z80::F, &TRI) &&
+                           !End->registerDefIsDead(Z80::F, &TRI)))))
           break;
         if (End->readsRegister(Src, &TRI)) {
           Last = End;
           Found = true;
         }
       }
-      if (!Found)
+      if (!Found) {
+        /* A common step may precede a fork whose arms first consume the old
+           address. Placing the flag-preserving step after those reads lets
+           both paths reuse one pair instead of carrying old and new cursors. */
+        if (SetsFlags || End == MBB.end() || !End->isTerminator() ||
+            MBB.succ_size() != 2 || MBB.hasEHPadSuccessor() ||
+            llvm::any_of(make_range(End, MBB.instr_end()), [&](const auto &Term) {
+              return (!Term.isTerminator() && !Term.isDebugInstr()) ||
+                     Term.readsRegister(Src, &TRI) ||
+                     Term.modifiesRegister(Src, &TRI) ||
+                     Term.readsRegister(Dst, &TRI) ||
+                     Term.modifiesRegister(Dst, &TRI);
+            }))
+          continue;
+        SmallVector<MachineInstr *, 2> After;
+        for (auto *Succ : MBB.successors()) {
+          if (Succ->pred_size() != 1)
+            break;
+          MachineInstr *Read = nullptr;
+          unsigned Scan = 24;
+          for (auto &Use : *Succ) {
+            if (!Scan-- || Use.isCall() || Use.isInlineAsm() ||
+                Use.isBundled() || Use.isTerminator() ||
+                Use.modifiesRegister(Src, &TRI) ||
+                Use.readsRegister(Dst, &TRI) ||
+                Use.modifiesRegister(Dst, &TRI))
+              break;
+            if (Use.readsRegister(Src, &TRI))
+              Read = &Use;
+          }
+          if (!Read)
+            break;
+          After.push_back(Read);
+        }
+        if (After.size() != 2)
+          continue;
+        for (auto *Read : After) {
+          auto *Succ = Read->getParent();
+          auto At = std::next(Read->getIterator());
+          Succ->insert(At, MF.CloneMachineInstr(&MI));
+          Succ->insert(At, MF.CloneMachineInstr(&*Step));
+        }
+        Remove.push_back(&MI);
+        Remove.push_back(&*Step);
+        ChangedRegisters.insert(Src);
+        ChangedRegisters.insert(Dst);
+        MRI.leaveSSA();
+        Changed = true;
         continue;
+      }
       auto Insert = std::next(Last);
       MBB.splice(Insert, &MBB, MI.getIterator(), std::next(Step));
       ChangedRegisters.insert(Src);
       ChangedRegisters.insert(Dst);
       Changed = true;
     }
+  for (auto *MI : Remove)
+    MI->eraseFromParent();
   for (Register R : ChangedRegisters)
     MRI.clearKillFlags(R);
   return Changed;
@@ -2988,10 +3258,12 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
+  Changed |= reuseIncomingCursorCopies(MF);
   Changed |= coalesceCursorUpdates(MF);
   Changed |= trimOverwrittenCopyLanes(MF);
   Changed |= separateStableLanes(MF, Z80::sub_high);
   Changed |= separateStableLanes(MF, Z80::sub_low);
+  Changed |= completeLowByteCopies(MF);
   Changed |= sinkIncomingCopies(MF);
   Changed |= sinkAccumulatorCaptures(MF);
   Changed |= shareAbsoluteByteAddresses(MF);

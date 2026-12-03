@@ -67,6 +67,10 @@ STATISTIC(NumExactRegions, "Number of Z80 allocation regions solved exactly");
 STATISTIC(NumSplits, "Number of Z80 live ranges split");
 STATISTIC(NumSpills, "Number of Z80 live ranges sent to the spiller");
 
+static cl::opt<unsigned> RepairBudget(
+    "z80-repair-budget", cl::Hidden, cl::init(512),
+    cl::desc("Maximum Z80 allocation search states per local repair"));
+
 static cl::opt<unsigned>
     SearchBudget("z80-regalloc-search-budget", cl::Hidden, cl::init(65536),
                  cl::desc("Maximum Z80 allocation search states per function"));
@@ -1649,7 +1653,8 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     // its blockers is worthwhile only if their increased cost is also paid.
     if (Free)
       Matrix->assign(LI, Free);
-    bool Improved = search(std::move(Region), 32, Free ? Register() : LI.reg());
+    bool Improved =
+        search(std::move(Region), RepairBudget, Free ? Register() : LI.reg());
     MCRegister Chosen =
         VRM->hasPhys(LI.reg()) ? VRM->getPhys(LI.reg()) : MCRegister();
     if (Chosen)
@@ -2145,13 +2150,22 @@ void Z80RegisterAllocator::coalesceSplits() {
           !MI.getOperand(1).getSubReg() && !MI.getOperand(1).isUndef())
         Copies.emplace_back(MI.getOperand(0).getReg(),
                             MI.getOperand(1).getReg());
+  DenseMap<Register, Register> JoinedInto;
+  auto Representative = [&](Register R) {
+    while (JoinedInto.count(R))
+      R = JoinedInto.lookup(R);
+    return R;
+  };
   for (auto [D, S] : Copies) {
+    D = Representative(D);
+    S = Representative(S);
     if (!D.isVirtual() || !S.isVirtual() || D == S || !VRM->hasPhys(D) ||
         !VRM->hasPhys(S) || VRM->getOriginal(D) != VRM->getOriginal(S))
       continue;
     auto &DL = LIS->getInterval(D), &SL = LIS->getInterval(S);
-    if (DL.hasSubRanges() || SL.hasSubRanges())
-      continue;
+    /* Whole-register value equality also proves lane equality. Recompute
+       subranges after joining, preserving any partial definitions outside
+       the overlapping copies. */
     const auto *RC =
         TRI->getCommonSubClass(MRI->getRegClass(D), MRI->getRegClass(S));
     if (!RC)
@@ -2243,6 +2257,9 @@ void Z80RegisterAllocator::coalesceSplits() {
     }
     MRI->setRegClass(D, RC);
     MRI->replaceRegWith(S, D);
+    /* Later edges can name the removed sibling. Follow their surviving
+       interval so one successful join does not hide the rest of a chain. */
+    JoinedInto[S] = D;
     SmallVector<MachineInstr *, 8> Dead;
     SmallPtrSet<MachineInstr *, 8> SeenDead;
     for (auto &MI : MRI->reg_nodbg_instructions(D))
@@ -2478,8 +2495,19 @@ void Z80RegisterAllocator::refinePlacementRegions() {
         LIS->getInterval(R).empty())
       continue;
     MCRegister Current = VRM->getPhys(R);
+    bool PairCopy = Z80::G16RegClass.contains(Current) &&
+                    llvm::any_of(MRI->reg_nodbg_instructions(R),
+                                 [&](const MachineInstr &MI) {
+      if (!MI.isFullCopy() || MI.getOperand(1).isUndef())
+        return false;
+      Register Other = MI.getOperand(MI.getOperand(0).getReg() == R ? 1 : 0)
+                           .getReg();
+      return Other.isVirtual() && VRM->hasPhys(Other) &&
+             Z80::G16RegClass.contains(VRM->getPhys(Other)) &&
+             VRM->getPhys(Other) != Current;
+    });
     if (!Z80::I16RegClass.contains(Current) &&
-        !Z80::ALT16RegClass.contains(Current))
+        !Z80::ALT16RegClass.contains(Current) && !PairCopy)
       continue;
     const auto &LI = LIS->getInterval(R);
     SmallVector<std::pair<double, MCRegister>, 12> Costs;

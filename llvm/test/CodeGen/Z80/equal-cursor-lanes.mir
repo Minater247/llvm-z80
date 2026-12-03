@@ -1,0 +1,37 @@
+# RUN: llc -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: %python %S/Inputs/equal-cursor-lanes.py llc %s %t.dir
+--- |
+  target triple = "z80"
+  define i16 @equal_lanes() { ret i16 0 }
+...
+---
+name: equal_lanes
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de
+    successors: %bb.1
+    %0:r16 = COPY $de
+    %1:r16 = COPY %0
+    %2:r8 = LD8ri 3
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2, %bb.3
+    %1:r16 = INCL16 %1, implicit-def dead $f
+    %2:r8 = DEC8r %2, implicit-def $f
+    JQCC %bb.3, 1, implicit $f
+    JQ %bb.2
+  bb.2:
+    successors: %bb.1
+    %0:r16 = COPY %1
+    JQ %bb.1
+  bb.3:
+    %0.sub_low:r16 = COPY %1.sub_low
+    %0.sub_low:r16 = INC8r %0.sub_low, implicit-def dead $f
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+# CHECK-LABEL: name: equal_lanes
+# CHECK: bb.3:
+# CHECK-NEXT: %0:r16 = COPY %1

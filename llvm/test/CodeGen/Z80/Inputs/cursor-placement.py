@@ -30,7 +30,7 @@ for allocator in ('z80', 'greedy'):
                         if entry == 'indexed_branch':
                             offsets = (2,) if choice else (0, 1, 2, 3)
                         else:
-                            offsets = (2, 1) if entry == 'changed_base' else (0, 1)
+                            offsets = (2, 1) if entry in ('changed_base', 'forked_changed_base') else (0, 1)
                         expected = sum(cpu.mem[(base+i)&65535] for i in offsets)&255
                         sp, ix = cpu.sp, cpu.get('ix')
                         cpu.run(program, entry=entry)

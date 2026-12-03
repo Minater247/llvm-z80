@@ -1,9 +1,11 @@
 # RUN: llc -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
-# RUN: %python %S/Inputs/cursor-placement.py llc %s %t.dir delayed_step changed_base
+# RUN: %python %S/Inputs/cursor-placement.py llc %s %t.dir delayed_step changed_base forked_step forked_changed_base
 --- |
   target triple = "z80"
   define i8 @delayed_step() { ret i8 0 }
   define i8 @changed_base() { ret i8 0 }
+  define i8 @forked_step() { ret i8 0 }
+  define i8 @forked_changed_base() { ret i8 0 }
 ...
 ---
 name: delayed_step
@@ -50,3 +52,73 @@ body: |
 # CHECK: %1:a16 = COPY %0
 # CHECK-NEXT: %1:a16 = INC16r %1
 # CHECK-NEXT: %0:a16 = INC16r %0
+---
+name: forked_step
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de, $a
+    successors: %bb.1, %bb.2
+    %0:a16 = COPY $de
+    %1:a16 = COPY %0
+    %1:a16 = INC16r %1
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.1:
+    $a = LD8ap %0
+    ADD8ap %1, implicit-def $a, implicit-def $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    $a = LD8ap %0
+    LD8ma 24576, implicit $a :: (volatile store (s8))
+    ADD8ap %1, implicit-def $a, implicit-def $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+# CHECK-LABEL: name: forked_step
+# CHECK: bb.0:
+# CHECK-NOT: INC16r
+# CHECK: bb.1:
+# CHECK: $a = LD8ap %0
+# CHECK-NEXT: %1:a16 = COPY %0
+# CHECK-NEXT: %1:a16 = INC16r %1
+# CHECK: bb.2:
+# CHECK: $a = LD8ap %0
+# CHECK-NEXT: %1:a16 = COPY %0
+# CHECK-NEXT: %1:a16 = INC16r %1
+---
+name: forked_changed_base
+tracksRegLiveness: true
+selected: true
+body: |
+  bb.0:
+    liveins: $de, $a
+    successors: %bb.1, %bb.2
+    %0:a16 = COPY $de
+    %1:a16 = COPY %0
+    %1:a16 = INC16r %1
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.1:
+    %0:a16 = INC16r %0
+    %0:a16 = INC16r %0
+    $a = LD8ap %0
+    ADD8ap %1, implicit-def $a, implicit-def $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    %0:a16 = INC16r %0
+    %0:a16 = INC16r %0
+    $a = LD8ap %0
+    LD8ma 24576, implicit $a :: (volatile store (s8))
+    ADD8ap %1, implicit-def $a, implicit-def $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+# CHECK-LABEL: name: forked_changed_base
+# CHECK: %1:a16 = COPY %0
+# CHECK-NEXT: %1:a16 = INC16r %1
+# CHECK: bb.1:
+# CHECK: %0:a16 = INC16r %0
+# CHECK: $a = LD8ap %0
+# CHECK-NEXT: ADD8ap %1
