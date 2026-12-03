@@ -212,8 +212,11 @@ TargetPassConfig *Z80TargetMachine::createPassConfig(PassManagerBase &PM) {
 }
 
 void Z80PassConfig::addIRPasses() {
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (getOptLevel() != CodeGenOptLevel::None) {
     addPass(createZ80StatePromotion(getZ80TargetMachine()));
+    // Set counter widths before loop strength reduction chooses recurrences.
+    addPass(createZ80NarrowCounters(getZ80TargetMachine()));
+  }
   TargetPassConfig::addIRPasses();
 }
 

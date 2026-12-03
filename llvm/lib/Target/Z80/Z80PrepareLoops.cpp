@@ -45,6 +45,10 @@ static cl::opt<bool> NarrowShiftRecurrences(
     "z80-narrow-shift-recurrences", cl::Hidden, cl::init(true),
     cl::desc("Use byte arithmetic for bounded right-shift recurrences"));
 
+static cl::opt<bool> NarrowCounterRecurrences(
+    "z80-narrow-counter-recurrences", cl::Hidden, cl::init(true),
+    cl::desc("Use byte arithmetic for bounded counter recurrences"));
+
 static cl::opt<bool> ReuseLoopExitOffsets(
     "z80-reuse-loop-exit-offsets", cl::Hidden, cl::init(true),
     cl::desc("Use advanced cursors for constant offsets after loop exits"));
@@ -259,10 +263,58 @@ static bool reuseExitComparisons(Function &F) {
   return Changed;
 }
 
-/// Reduce right-shift recurrences whose initial value fits in an unsigned byte.
+/// Preserve wide observations of a byte counter while narrowing its exit PHIs
+/// and comparisons with other unsigned byte values. Byte must equal Wide
+/// after zero extension.
+static void replaceByteCounterUses(Instruction *Wide, Value *Byte) {
+  SmallVector<std::pair<Instruction *, Value *>, 8> Worklist{{Wide, Byte}};
+  SmallPtrSet<ICmpInst *, 8> Comparisons;
+  for (unsigned I = 0; I != Worklist.size(); ++I) {
+    auto [Old, Narrow] = Worklist[I];
+    for (User *U : Old->users()) {
+      if (auto *Cmp = dyn_cast<ICmpInst>(U))
+        Comparisons.insert(Cmp);
+      auto *Phi = dyn_cast<PHINode>(U);
+      if (!Phi || Phi->getNumIncomingValues() != 1 || Worklist.size() == 32)
+        continue;
+      auto *NewPhi = PHINode::Create(
+          Narrow->getType(), 1, Phi->getName() + ".byte", Phi->getIterator());
+      NewPhi->addIncoming(Narrow, Phi->getIncomingBlock(0));
+      NewPhi->setDebugLoc(Phi->getDebugLoc());
+      Worklist.emplace_back(Phi, NewPhi);
+    }
+    IRBuilder<> At(isa<PHINode>(Old) ? Old->getParent()->getFirstNonPHIIt()
+                                     : Old->getIterator());
+    Old->replaceAllUsesWith(At.CreateZExt(Narrow, Old->getType()));
+    Old->eraseFromParent();
+  }
+  for (auto *Cmp : Comparisons) {
+    auto GetByte = [&](Value *V) -> Value * {
+      if (auto *Ext = dyn_cast<ZExtInst>(V))
+        if (Ext->getSrcTy()->isIntegerTy(8))
+          return Ext->getOperand(0);
+      if (auto *C = dyn_cast<ConstantInt>(V))
+        if (C->getValue().ule(255))
+          return ConstantInt::get(Type::getInt8Ty(Cmp->getContext()),
+                                  C->getZExtValue());
+      return nullptr;
+    };
+    Value *LHS = GetByte(Cmp->getOperand(0));
+    Value *RHS = GetByte(Cmp->getOperand(1));
+    if (!LHS || !RHS)
+      continue;
+    IRBuilder<> At(Cmp);
+    Cmp->replaceAllUsesWith(
+        At.CreateICmp(Cmp->getUnsignedPredicate(), LHS, RHS));
+    Cmp->eraseFromParent();
+  }
+}
+
+/// Reduce recurrences whose values remain within an unsigned byte.
 /// Preserve wider observations with zero extension, including early exits.
 /// Constant shifts of at least eight bits produce zero on the next iteration.
-static bool narrowShiftRecurrences(Function &F) {
+static bool narrowByteRecurrences(Function &F, bool Shifts) {
+  std::optional<DominatorTree> DT;
   SmallVector<PHINode *, 8> Candidates;
   for (BasicBlock &BB : F) {
     if (Candidates.size() == 32)
@@ -282,21 +334,88 @@ static bool narrowShiftRecurrences(Function &F) {
     BinaryOperator *Step = nullptr;
     Value *Initial = nullptr, *Amount = nullptr;
     if (!matchSimpleRecurrence(P, Step, Initial, Amount) ||
-        (Step->getOpcode() != Instruction::LShr &&
-         Step->getOpcode() != Instruction::AShr) ||
         Step->getOperand(0) != P)
       continue;
     auto *C = dyn_cast<ConstantInt>(Amount);
     unsigned Width = P->getType()->getIntegerBitWidth();
-    if (!C || C->isZero() || C->getValue().uge(Width) ||
+    if (!C || C->isZero() ||
         computeKnownBits(Initial, F.getDataLayout()).countMinLeadingZeros() <
             Width - 8)
       continue;
 
-    // Both right shifts preserve the initial unsigned bound. Narrowing the
-    // entire recurrence removes its cyclic word arithmetic. Arithmetic right
-    // shifts become logical shifts because the original sign bit is zero,
-    // whereas bit seven of the narrowed value may be set.
+    bool IsShift = Step->getOpcode() == Instruction::LShr ||
+                   Step->getOpcode() == Instruction::AShr;
+    if (IsShift) {
+      if (!Shifts || C->getValue().uge(Width))
+        continue;
+    } else if (C->isNegative()) {
+      if (Shifts || Step->getOpcode() != Instruction::Add ||
+          (-C->getValue()).ugt(255))
+        continue;
+      // A guarded decrement preserves the initial byte bound. Without the
+      // guard, underflow would make the upper bytes observable.
+      auto *Decrement = ConstantInt::get(P->getType(), -C->getValue());
+      const Instruction *Context = Step;
+      bool Guarded = false;
+      for (unsigned Depth = 0; Depth != 8; ++Depth) {
+        if (isImpliedByDomCondition(ICmpInst::ICMP_UGE, P, Decrement, Context,
+                                    F.getDataLayout()) == true) {
+          Guarded = true;
+          break;
+        }
+        auto *Pred = Context->getParent()->getSinglePredecessor();
+        if (!Pred || Pred == P->getParent())
+          break;
+        Context = Pred->getTerminator();
+      }
+      if (!Guarded)
+        continue;
+    } else {
+      if (Shifts || Step->getOpcode() != Instruction::Add ||
+          C->getValue().ugt(255))
+        continue;
+      if (!DT)
+        DT.emplace(F);
+      bool Guarded = false;
+      auto *Node = DT->getNode(Step->getParent());
+      for (unsigned Depth = 0; Node && Depth != 8;
+           ++Depth, Node = Node->getIDom()) {
+        auto *Branch = dyn_cast<CondBrInst>(Node->getBlock()->getTerminator());
+        auto *Cmp =
+            Branch ? dyn_cast<ICmpInst>(Branch->getCondition()) : nullptr;
+        if (!Cmp)
+          continue;
+        for (unsigned Taken = 0; Taken != 2; ++Taken) {
+          if (!DT->dominates(
+                  BasicBlockEdge(Node->getBlock(), Branch->getSuccessor(Taken)),
+                  Step->getParent()))
+            continue;
+          auto Pred =
+              Taken == 0 ? Cmp->getPredicate() : Cmp->getInversePredicate();
+          Value *Bound = Cmp->getOperand(1);
+          if (Cmp->getOperand(1) == P) {
+            Pred = CmpInst::getSwappedPredicate(Pred);
+            Bound = Cmp->getOperand(0);
+          } else if (Cmp->getOperand(0) != P) {
+            continue;
+          }
+          // The strict upper bound reserves room for the increment, including
+          // the value observed after the final iteration.
+          if (Pred == ICmpInst::ICMP_ULT &&
+              computeKnownBits(Bound, F.getDataLayout())
+                  .getMaxValue()
+                  .ule(256 - C->getZExtValue()))
+            Guarded = true;
+        }
+        if (Guarded)
+          break;
+      }
+      if (!Guarded)
+        continue;
+    }
+
+    // Arithmetic right shifts become logical shifts because the original
+    // sign bit is zero, whereas bit seven of the narrowed value may be set.
     unsigned EntryIndex = P->getIncomingValue(0) == Initial ? 0 : 1;
     Instruction *EntryTerm = P->getIncomingBlock(EntryIndex)->getTerminator();
     if (Initial == EntryTerm)
@@ -309,16 +428,15 @@ static bool narrowShiftRecurrences(Function &F) {
     Byte->addIncoming(Start, P->getIncomingBlock(EntryIndex));
     IRBuilder<> AtStep(Step);
     Value *Next =
-        C->getZExtValue() >= 8
+        !IsShift ? AtStep.CreateAdd(Byte, AtStep.getInt8(C->getSExtValue()),
+                                    Step->getName() + ".byte")
+        : C->getZExtValue() >= 8
             ? AtStep.getInt8(0)
             : AtStep.CreateLShr(Byte, AtStep.getInt8(C->getZExtValue()),
                                 Step->getName() + ".byte", Step->isExact());
     Byte->addIncoming(Next, P->getIncomingBlock(1 - EntryIndex));
-    IRBuilder<> AtPhi(P->getParent(), P->getParent()->getFirstNonPHIIt());
-    P->replaceAllUsesWith(AtPhi.CreateZExt(Byte, P->getType()));
-    Step->replaceAllUsesWith(AtStep.CreateZExt(Next, Step->getType()));
-    Step->eraseFromParent();
-    P->eraseFromParent();
+    replaceByteCounterUses(P, Byte);
+    replaceByteCounterUses(Step, Next);
     Changed = true;
   }
   return Changed;
@@ -582,6 +700,21 @@ static bool reuseLoopExitOffsets(ArrayRef<PHINode *> Phis, LoopInfo &LI,
 }
 
 namespace {
+class Z80NarrowCounters : public FunctionPass {
+  const Z80TargetMachine &TM;
+
+public:
+  static char ID;
+  explicit Z80NarrowCounters(const Z80TargetMachine &TM)
+      : FunctionPass(ID), TM(TM) {}
+  StringRef getPassName() const override { return "Z80 counter widths"; }
+  bool runOnFunction(Function &F) override {
+    const auto &ST = *TM.getSubtargetImpl(F);
+    return NarrowCounterRecurrences && !skipFunction(F) && ST.is16Bit() &&
+           !ST.hasEZ80Ops() && narrowByteRecurrences(F, false);
+  }
+};
+
 /// Reduce repeated address and counter arithmetic in word-sized loops.
 class Z80PrepareLoops : public FunctionPass {
   const Z80TargetMachine &TM;
@@ -615,7 +748,8 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
   // Rotate the original loop before adding extensions for its wider users.
   // Such extensions can otherwise obscure the isolated countdown test.
   auto Finish = [&] {
-    return (NarrowShiftRecurrences && narrowShiftRecurrences(F)) || Changed;
+    return (NarrowShiftRecurrences && narrowByteRecurrences(F, true)) ||
+           Changed;
   };
   SmallVector<BinaryOperator *, 8> Shifts;
   for (Instruction &I : instructions(F))
@@ -683,9 +817,8 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
       if (!Budget--)
         break;
       BasicBlock *Header = L->getHeader();
-      auto *Branch = dyn_cast<BranchInst>(Header->getTerminator());
+      auto *Branch = dyn_cast<CondBrInst>(Header->getTerminator());
       if (!L->getLoopPreheader() || !L->getLoopLatch() || !Branch ||
-          !Branch->isConditional() ||
           std::next(Header->getFirstNonPHIIt()) !=
               Header->getTerminator()->getIterator())
         continue;
@@ -771,4 +904,9 @@ bool Z80PrepareLoops::runOnFunction(Function &F) {
 char Z80PrepareLoops::ID;
 FunctionPass *llvm::createZ80PrepareLoops(const Z80TargetMachine &TM) {
   return new Z80PrepareLoops(TM);
+}
+
+char Z80NarrowCounters::ID;
+FunctionPass *llvm::createZ80NarrowCounters(const Z80TargetMachine &TM) {
+  return new Z80NarrowCounters(TM);
 }
