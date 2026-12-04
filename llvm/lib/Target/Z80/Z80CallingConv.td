@@ -46,6 +46,8 @@ def CC_Z80_Reg : CallingConv<[
 
 def CC_Z80_C : CallingConv<[
   CCIfByVal<CCPassByVal<1, 1>>,
+  CCIfArgVarArg<CCIfType<[ i16 ], CCAssignToStack<2, 1>>>,
+  CCIfArgVarArg<CCIfType<[ i1, i8 ], CCAssignToStack<1, 1>>>,
   CCIfCC<"CallingConv::Z80_BankState", CCIfInReg<
       CCIfType<[ i16 ], CCAssignToReg<[ BC_ALT, HL_ALT, DE_ALT ]>>>>,
   // Internal fast calls can carry private state or invariant addresses in

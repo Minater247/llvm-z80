@@ -283,6 +283,8 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
       {G_FRAME_INDEX, G_GLOBAL_VALUE, G_BRINDIRECT, G_JUMP_TABLE})
       .legalFor({p[0]});
 
+  if (STI.is16Bit())
+    getActionDefinitionsBuilder(G_VAARG).lower();
   getActionDefinitionsBuilder(G_VASTART).customFor({p[0]});
 
   getActionDefinitionsBuilder(G_ICMP)
