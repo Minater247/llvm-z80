@@ -1,0 +1,100 @@
+# RUN: llc -mattr=+alternate-regs -start-before=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  declare void @consume()
+  define void @transfer() { ret void }
+  define void @occupied() { ret void }
+...
+---
+name: transfer
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    %0:a16 = LD16ri 8192
+    %1:r16 = LD16ri 8208
+    JQ %bb.1
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    $hl_alt = COPY %0
+    $de_alt = COPY %1
+    CALL16 @consume, csr_z80_addresses, implicit $sps, implicit $hl_alt, implicit $de_alt
+    $a = LD8ri 31
+    LD8ma 8192, implicit $a :: (volatile store (s8))
+    LD8am 12288, implicit-def $a :: (load (s8))
+    LD8ma 8208, implicit $a :: (volatile store (s8))
+    $a = LD8ri 17
+    LD8ma 8192, implicit $a :: (volatile store (s8))
+    %2:r16 = LD16rm 4096 :: (load (s16))
+    $a = LD8ap %2 :: (load (s8))
+    LD8ma 8208, implicit $a :: (volatile store (s8))
+    %2.sub_low:r16 = INC8r %2.sub_low, implicit-def dead $f
+    $a = COPY %2.sub_low
+    LD8ma 4096, implicit $a :: (store (s8))
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+
+  bb.2:
+    $hl_alt = COPY %0
+    $de_alt = COPY %1
+    RET16 implicit-def $sps, implicit $sps, implicit $hl_alt, implicit $de_alt
+...
+# CHECK-LABEL: transfer:
+# CHECK: call consume
+# CHECK-NEXT: exx
+# CHECK-NEXT: ld (hl), 31
+# CHECK-NEXT: ld a, (12288)
+# CHECK-NEXT: ld (de), a
+# CHECK-NEXT: ld (hl), 17
+# CHECK-NEXT: ld bc, (4096)
+# CHECK-NEXT: ld a, (bc)
+# CHECK-NEXT: ld (de), a
+# CHECK-NEXT: inc c
+# CHECK-NEXT: ld a, c
+# CHECK-NEXT: exx
+# CHECK-NEXT: ld (4096), a
+---
+name: occupied
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    %0:a16 = LD16ri 8192
+    %1:r16 = LD16ri 8208
+    JQ %bb.1
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    $hl_alt = COPY %0
+    $de_alt = COPY %1
+    CALL16 @consume, csr_z80_addresses, implicit $sps, implicit $hl_alt, implicit $de_alt
+    $bc_alt = BANK_LD16ri 1234
+    $a = LD8ri 31
+    LD8ma 8192, implicit $a :: (volatile store (s8))
+    LD8am 12288, implicit-def $a :: (load (s8))
+    LD8ma 8208, implicit $a :: (volatile store (s8))
+    $a = LD8ri 17
+    LD8ma 8192, implicit $a :: (volatile store (s8))
+    %2:r16 = LD16rm 4096 :: (load (s16))
+    $a = LD8ap %2 :: (load (s8))
+    LD8ma 8208, implicit $a :: (volatile store (s8))
+    %2.sub_low:r16 = INC8r %2.sub_low, implicit-def dead $f
+    $a = COPY %2.sub_low
+    LD8ma 4096, implicit $a :: (store (s8))
+    BANK_LD16mr 4112, $bc_alt :: (store (s16))
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+
+  bb.2:
+    $hl_alt = COPY %0
+    $de_alt = COPY %1
+    RET16 implicit-def $sps, implicit $sps, implicit $hl_alt, implicit $de_alt
+...
+# CHECK-LABEL: occupied:
+# CHECK: ld hl, (4096)
+# CHECK: ld a, (hl)
+# CHECK: ld (4112), bc

@@ -255,6 +255,17 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
           MI.isBundled() || MI.getOperand(0).getReg() != Z80::A ||
           It == MBB.end() || !BankOpcode(*It))
         continue;
+      if (Opc == Z80::LD8ri && MI.getNumOperands() == 2 &&
+          MI.getOperand(1).isImm() && It->getOpcode() == Z80::BANK_LD8pa &&
+          It->getOperand(0).getReg() == Z80::HL_ALT && !It->isBundled() &&
+          MBB.computeRegisterLiveness(&TRI, Z80::A, std::next(It)) ==
+              MachineBasicBlock::LQR_Dead) {
+        It->setDesc(TII.get(Z80::BANK_LD8pi));
+        It->getOperand(1).ChangeToImmediate(MI.getOperand(1).getImm());
+        MI.eraseFromParent();
+        Changed = true;
+        continue;
+      }
       Register Source =
           MI.getOperand(1).isReg() ? MI.getOperand(1).getReg() : Register();
       auto First = MI.getIterator();

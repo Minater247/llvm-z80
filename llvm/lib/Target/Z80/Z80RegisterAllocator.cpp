@@ -412,6 +412,7 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   void refinePlacementRegions();
   void refineSpillAccesses();
   void refineSpillTransfers();
+  void refineBankCursors();
   void reuseSpillValues();
   void coalesceCopies();
   MCRegister selectOrSplit(const LiveInterval &LI,
@@ -2088,6 +2089,87 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
   return false;
 }
 
+// A short cursor between accesses to resident pointers can use the open bank
+// for its load, increment and final byte export. Price the exchanges at the
+// boundaries of the sequence after the neighbouring assignments are known.
+void Z80RegisterAllocator::refineBankCursors() {
+  if (!ST->useAlternateRegs() || !ST->is16Bit() || ST->hasEZ80Ops())
+    return;
+  auto Placement = [&](Register R) -> MCRegister {
+    if (R.isPhysical())
+      return R.asMCReg();
+    return VRM->hasPhys(R) ? VRM->getPhys(R) : MCRegister();
+  };
+  auto Access = [&](MachineInstr &MI) -> Register {
+    switch (MI.getOpcode()) {
+    case Z80::BANK_LD8pa:
+    case Z80::BANK_LD8pi:
+      return MI.getOperand(0).getReg();
+    case Z80::BANK_LD8ap:
+      return MI.getOperand(1).getReg();
+    default:
+      return Register();
+    }
+  };
+  for (auto &MBB : *MF)
+    for (auto &Load : MBB) {
+      if (Load.getOpcode() != Z80::BANK_LD16rm ||
+          Load.getIterator() == MBB.begin())
+        continue;
+      Register R = Load.getOperand(0).getReg();
+      if (!R.isVirtual() || !VRM->hasPhys(R) ||
+          !Z80::R16RegClass.contains(VRM->getPhys(R)))
+        continue;
+      auto Prev = Access(*std::prev(Load.getIterator()));
+      if (!Prev || !Z80::ALT16RegClass.contains(Placement(Prev)))
+        continue;
+      bool Shared = false;
+      unsigned Operands = 1;
+      auto It = std::next(Load.getIterator());
+      for (unsigned I = 0; It != MBB.end() && I != 12; ++It, ++I) {
+        if (Register P = Access(*It)) {
+          if (P == R)
+            ++Operands;
+          else if (Z80::ALT16RegClass.contains(Placement(P)))
+            Shared = true;
+          else
+            break;
+        } else if ((It->getOpcode() == Z80::BANK_INCL16 ||
+                    It->getOpcode() == Z80::BANK_DECL16) &&
+                   It->getOperand(0).getReg() == R)
+          Operands += 2;
+        else if (It->isCopy() &&
+                 Placement(It->getOperand(0).getReg()) == Z80::A &&
+                 It->getOperand(1).getReg() == R &&
+                 It->getOperand(1).getSubReg()) {
+          ++Operands;
+          break;
+        } else
+          break;
+      }
+      if (!Shared || !llvm::hasNItems(MRI->reg_nodbg_operands(R), Operands))
+        continue;
+      auto &LI = LIS->getInterval(R);
+      MCRegister Best;
+      for (MCRegister P : domain(R)) {
+        if (!Z80::ALT16RegClass.contains(P) ||
+            Matrix->checkInterference(LI, P) != LiveRegMatrix::IK_Free)
+          continue;
+        bool NeedsSave = false;
+        for (const MCPhysReg *CSR = TRI->getCalleeSavedRegs(MF); *CSR; ++CSR)
+          if (TRI->regsOverlap(P, *CSR) && !MRI->isPhysRegUsed(*CSR) &&
+              !Matrix->isPhysRegUsed(*CSR))
+            NeedsSave = true;
+        if (!NeedsSave && (!Best || P == Z80::HL_ALT))
+          Best = P;
+      }
+      if (Best) {
+        Matrix->unassign(LI);
+        Matrix->assign(LI, Best);
+      }
+    }
+}
+
 /// Place profitable loop portions of allocated cursors in primary pairs.
 /// Revisit each original range once, retaining assignments outside each loop
 /// and charging entry and exit transfers before splitting.
@@ -2855,6 +2937,7 @@ bool Z80RegisterAllocator::runOnMachineFunction(MachineFunction &Func) {
   refineSpillAccesses();
   refineSpillTransfers();
   reuseSpillValues();
+  refineBankCursors();
   releaseMemory();
   return true;
 }

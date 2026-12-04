@@ -51,6 +51,23 @@ static cl::opt<bool> ScalarStreamLoads(
     cl::desc("Use free accumulators for repeated scalar byte loads"));
 
 namespace {
+static void useByteAddress(MachineInstr &MI, Register Pointer) {
+  const auto &ST = MI.getMF()->getSubtarget<Z80Subtarget>();
+  bool Load = MI.getOpcode() == Z80::LD8am;
+  MachineOperand A =
+      Load ? *MI.findRegisterDefOperand(Z80::A, ST.getRegisterInfo())
+           : *MI.findRegisterUseOperand(Z80::A, ST.getRegisterInfo());
+  A.setImplicit(false);
+  auto New = BuildMI(*MI.getParent(), MI, MI.getDebugLoc(),
+                     ST.getInstrInfo()->get(Load ? Z80::LD8ap : Z80::LD8pa));
+  if (Load)
+    New.add(A).addReg(Pointer);
+  else
+    New.addReg(Pointer).add(A);
+  New.cloneMemRefs(MI).setMIFlags(MI.getFlags());
+  MI.eraseFromParent();
+}
+
 /// Offer a shared pointer for repeated absolute accumulator accesses.
 /// Memory operations retain their position and metadata. Allocation can keep
 /// the pointer in either bank or rematerialize its direct-address accesses.
@@ -92,25 +109,66 @@ static bool shareAbsoluteByteAddresses(MachineFunction &MF) {
     BuildMI(*Block, Block->getFirstNonPHI(), DebugLoc(), TII.get(Z80::LD16ri),
             Pointer)
         .addImm(Address);
-    for (auto *MI : Uses) {
-      bool Load = MI->getOpcode() == Z80::LD8am;
-      auto Access =
-          BuildMI(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(),
-                  TII.get(Load ? Z80::LD8ap : Z80::LD8pa));
-      MachineOperand Acc =
-          Load ? *MI->findRegisterDefOperand(Z80::A, ST.getRegisterInfo())
-               : *MI->findRegisterUseOperand(Z80::A, ST.getRegisterInfo());
-      Acc.setImplicit(false);
-      if (Load)
-        Access.add(Acc).addReg(Pointer);
-      else
-        Access.addReg(Pointer).add(Acc);
-      Access.cloneMemRefs(*MI).setMIFlags(MI->getFlags());
-      MI->eraseFromParent();
-    }
+    for (auto *MI : Uses)
+      useByteAddress(*MI, Pointer);
     Changed = true;
   }
   return Changed;
+}
+
+// A caller can reuse constant pointers that it supplies in preserved bank
+// registers. Group nearby accesses so the savings repay both bank exchanges.
+static bool
+reuseBankAddressArguments(MachineFunction &MF,
+                          SmallPtrSetImpl<MachineBasicBlock *> &Regions) {
+  auto &MRI = MF.getRegInfo();
+  DenseMap<int64_t, Register> Pointers;
+  for (auto &MI : MF.front()) {
+    if (MI.getOpcode() != Z80::LD16ri || !MI.getOperand(1).isImm())
+      continue;
+    Register R = MI.getOperand(0).getReg();
+    if (!R.isVirtual() || !MRI.hasOneDef(R) || MI.getOperand(0).getSubReg())
+      continue;
+    if (llvm::any_of(MRI.use_nodbg_instructions(R), [&](const auto &Use) {
+          return Use.isFullCopy() &&
+                 Z80::ALT16RegClass.contains(Use.getOperand(0).getReg());
+        }))
+      Pointers.try_emplace(MI.getOperand(1).getImm(), R);
+  }
+  if (Pointers.empty())
+    return false;
+  SmallDenseSet<Register, 4> Extended;
+  for (auto &MBB : MF) {
+    if (&MBB == &MF.front())
+      continue;
+    SmallVector<MachineInstr *, 8> Group;
+    auto Flush = [&] {
+      if (Group.size() >= 3) {
+        Regions.insert(&MBB);
+        for (auto *MI : Group) {
+          Register P = Pointers.lookup(MI->getOperand(0).getImm());
+          Extended.insert(P);
+          useByteAddress(*MI, P);
+        }
+      }
+      Group.clear();
+    };
+    for (auto &MI : MBB) {
+      if (MI.isCall() || MI.isInlineAsm() || MI.isBundled() ||
+          MI.hasUnmodeledSideEffects()) {
+        Flush();
+        continue;
+      }
+      if ((MI.getOpcode() == Z80::LD8ma || MI.getOpcode() == Z80::LD8am) &&
+          MI.getNumOperands() == 2 && MI.getOperand(0).isImm() &&
+          Pointers.contains(MI.getOperand(0).getImm()))
+        Group.push_back(&MI);
+    }
+    Flush();
+  }
+  for (Register R : Extended)
+    MRI.clearKillFlags(R);
+  return !Extended.empty();
 }
 
 /// Retain invariant index arguments through calls in a single-block loop.
@@ -279,6 +337,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
     for (const auto &MI : MBB)
       if (MI.isInlineAsm() && MI.getOperand(0).getSymbolName()[0])
         return changed;
+
+  SmallPtrSet<MachineBasicBlock *, 4> BankAccessBlocks;
+  changed |= reuseBankAddressArguments(MF, BankAccessBlocks);
 
   // Whole-pair pointer chains can stay in either bank. Subregister consumers
   // and instructions requiring a primary pair keep their existing classes.
@@ -582,7 +643,8 @@ static bool selectBankInstructions(MachineFunction &MF) {
       // their placement together with the resident address accesses.
       bool BankMemory =
           (BankArguments.contains(R) ||
-           MF.getFunction().hasFnAttribute("z80-address-arguments")) &&
+           MF.getFunction().hasFnAttribute("z80-address-arguments") ||
+           BankAccessBlocks.contains(MI.getParent())) &&
           (Opc == Z80::LD16rm || Opc == Z80::LD16mr || Opc == Z80::BIT8pb ||
            Opc == Z80::LD8pi);
       if (BankMemory && (Opc == Z80::BIT8pb || Opc == Z80::LD8pi))
