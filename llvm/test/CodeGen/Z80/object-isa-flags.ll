@@ -1,3 +1,5 @@
+; RUN: llc -mtriple=z80 -filetype=null %s -o %t
+; RUN: llc -mtriple=ez80 -filetype=null %s -o %t
 ; RUN: llc -mtriple=z80 -filetype=obj %s -o %t.z80.o
 ; RUN: llvm-readobj -h %t.z80.o | FileCheck %s --check-prefix=CODE16
 ; RUN: llc -mtriple=ez80 -filetype=obj %s -o %t.adl.o

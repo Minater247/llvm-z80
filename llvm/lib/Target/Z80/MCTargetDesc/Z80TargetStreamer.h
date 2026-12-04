@@ -27,14 +27,14 @@ class Z80TargetStreamer : public MCTargetStreamer {
 public:
   explicit Z80TargetStreamer(MCStreamer &S);
 
-  virtual void emitAlign(Align Alignment) = 0;
-  virtual void emitBlock(uint64_t NumBytes) = 0;
-  virtual void emitLocal(MCSymbol *Symbol) = 0;
-  virtual void emitWeakGlobal(MCSymbol *Symbol) = 0;
-  virtual void emitGlobal(MCSymbol *Symbol) = 0;
-  virtual void emitExtern(MCSymbol *Symbol) = 0;
-  virtual void emitCode16() = 0;
-  virtual void emitCode24() = 0;
+  virtual void emitAlign(Align Alignment) {}
+  virtual void emitBlock(uint64_t NumBytes) {}
+  virtual void emitLocal(MCSymbol *Symbol) {}
+  virtual void emitWeakGlobal(MCSymbol *Symbol) {}
+  virtual void emitGlobal(MCSymbol *Symbol) {}
+  virtual void emitExtern(MCSymbol *Symbol) {}
+  virtual void emitCode16() {}
+  virtual void emitCode24() {}
 };
 
 class Z80TargetAsmStreamer final : public Z80TargetStreamer {

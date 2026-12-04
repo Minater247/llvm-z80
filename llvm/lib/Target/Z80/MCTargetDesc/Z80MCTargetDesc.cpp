@@ -193,6 +193,11 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeZ80TargetMC() {
     TargetRegistry::RegisterMCAsmBackend(*T, createZ80AsmBackend);
     TargetRegistry::RegisterObjectTargetStreamer(*T, createZ80ObjectTargetStreamer);
 
+    TargetRegistry::RegisterNullTargetStreamer(
+        *T, [](MCStreamer &S) -> MCTargetStreamer * {
+          return new Z80TargetStreamer(S);
+        });
+
     // Register the asm target streamer.
     TargetRegistry::RegisterAsmTargetStreamer(*T, createZ80AsmTargetStreamer);
   }
