@@ -23,6 +23,7 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Target/TargetMachine.h"
 using namespace llvm;
 
 #define DEBUG_TYPE "z80-mclower"
@@ -517,5 +518,11 @@ void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   MCInst TmpInst;
   MCInstLowering.Lower(MI, TmpInst);
+  if ((Opc == Z80::CALL16 || Opc == Z80::CALL24) &&
+      !TM.Options.Z80RestartSymbols.empty() && TmpInst.getOperand(0).isExpr())
+    if (auto *Ref = dyn_cast<MCSymbolRefExpr>(TmpInst.getOperand(0).getExpr()))
+      if (llvm::is_contained(TM.Options.Z80RestartSymbols,
+                             Ref->getSymbol().getName()))
+        TmpInst.setOpcode(Opc == Z80::CALL16 ? Z80::RST16 : Z80::RST24);
   EmitToStreamer(*OutStreamer, TmpInst);
 }

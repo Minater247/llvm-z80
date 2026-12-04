@@ -168,6 +168,12 @@ std::string llvm::computeLTOCacheKey(
   auto AddUint8 = [&](const uint8_t I) {
     Hasher.update(ArrayRef<uint8_t>(&I, 1));
   };
+  if (!Conf.Options.Z80RestartSymbols.empty()) {
+    AddString("Z80RestartSymbols");
+    AddUnsigned(Conf.Options.Z80RestartSymbols.size());
+    for (const auto &Name : Conf.Options.Z80RestartSymbols)
+      AddString(Name);
+  }
   AddString(Conf.CPU);
   // FIXME: Hash more of Options. For now all clients initialize Options from
   // command-line flags (which is unsupported in production), but may set

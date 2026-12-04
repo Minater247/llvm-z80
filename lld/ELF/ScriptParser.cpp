@@ -249,6 +249,10 @@ void ScriptParser::readLinkerScriptStmt(StringRef tok) {
 
   if (tok == "ENTRY") {
     readEntry();
+  } else if (tok == "Z80_RST") {
+    expect("(");
+    ctx.arg.z80RestartSymbols.push_back(readName());
+    expect(")");
   } else if (tok == "EXTERN") {
     readExtern();
   } else if (tok == "GROUP") {

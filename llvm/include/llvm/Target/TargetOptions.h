@@ -21,6 +21,7 @@
 #include "llvm/Support/Compiler.h"
 
 #include <memory>
+#include <vector>
 
 namespace llvm {
 class MemoryBuffer;
@@ -284,6 +285,9 @@ public:
   VectorLibrary VecLib = VectorLibrary::NoLibrary;
 
 public:
+  /// ELF symbols placed at Z80 restart vectors by the linker script.
+  std::vector<std::string> Z80RestartSymbols;
+
   /// Machine level options.
   MCTargetOptions MCOptions;
 

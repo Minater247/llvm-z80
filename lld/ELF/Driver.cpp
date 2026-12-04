@@ -310,6 +310,10 @@ static void initLLVM() {
 // Some command line options or some combinations of them are not allowed.
 // This function checks for such errors.
 static void checkOptions(Ctx &ctx) {
+  if (!ctx.arg.z80RestartSymbols.empty() &&
+      (ctx.arg.emachine != EM_Z80 || ctx.arg.relocatable || ctx.arg.shared ||
+       ctx.arg.pie))
+    ErrAlways(ctx) << "Z80_RST requires a fixed-address Z80 executable";
   if (!ctx.arg.z80InterruptABI.empty() && ctx.arg.emachine != EM_Z80)
     ErrAlways(ctx) << "--z80-interrupt-abi is only supported on Z80 targets";
   if (ctx.arg.z80InterruptABI == "whole-program" &&

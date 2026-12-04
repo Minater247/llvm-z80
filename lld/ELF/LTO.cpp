@@ -61,6 +61,8 @@ static lto::Config createConfig(Ctx &ctx) {
   // LLD supports the new relocations and address-significance tables.
   c.Options = getTargetOptions(ctx.arg.libraryOptions);
   c.Options.EmitAddrsig = true;
+  for (StringRef name : ctx.arg.z80RestartSymbols)
+    c.Options.Z80RestartSymbols.push_back(name.str());
   for (StringRef C : ctx.arg.mllvmOpts)
     c.MllvmArgs.emplace_back(C.str());
 
