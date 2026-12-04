@@ -26,6 +26,8 @@ public:
       return ELF::R_Z80_NONE;
     }
     switch (Fixup.getKind()) {
+    case Z80::fixup_rst:
+      return ELF::R_Z80_RST;
     case FK_Data_1:
       return ELF::R_Z80_8;
     case FK_Data_2:

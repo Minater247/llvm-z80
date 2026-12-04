@@ -21,6 +21,7 @@ enum Fixups {
   fixup_byte3,
   fixup_word0,
   fixup_word1,
+  fixup_rst,
 };
 
 /// Recognize extraction of Size bytes from a 32-bit address. On success,

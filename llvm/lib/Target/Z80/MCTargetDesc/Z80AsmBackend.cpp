@@ -98,6 +98,8 @@ public:
     case Z80::fixup_byte2:
     case Z80::fixup_byte3:
       return {"fixup_byte", 0, 8, 0};
+    case Z80::fixup_rst:
+      return {"fixup_rst", 0, 8, 0};
     case Z80::fixup_word0:
     case Z80::fixup_word1:
       return {"fixup_word", 0, 16, 0};
@@ -112,6 +114,12 @@ public:
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
     if (mc::isRelocation(Fixup.getKind()))
       return;
+    if (Fixup.getKind() == Z80::fixup_rst) {
+      if (IsResolved && (Value & ~uint64_t(0x38)))
+        getContext().reportError(Fixup.getLoc(), "invalid Z80 restart address");
+      *Data = 0xc7 | (Value & 0x38);
+      return;
+    }
     unsigned Bits = getFixupKindInfo(Fixup.getKind()).TargetSize;
     if (Fixup.getKind() >= Z80::fixup_byte0 &&
         Fixup.getKind() <= Z80::fixup_word1) {

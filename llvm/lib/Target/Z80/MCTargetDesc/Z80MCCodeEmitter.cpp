@@ -226,6 +226,8 @@ void Z80MCCodeEmitter::encodeInstruction(const MCInst &MI,
     }
     case Z80::RST16:
     case Z80::RST24: {
+      if (MI.getOperand(0).isExpr())
+        break;
       int64_t Target = MI.getOperand(0).getImm();
       if (Target < 0 || Target > 0x38 || (Target & 7)) {
         Ctx.reportError(MI.getLoc(), "invalid Z80 restart address");
@@ -322,6 +324,10 @@ void Z80MCCodeEmitter::encodeInstruction(const MCInst &MI,
   };
   if (CBPrefix && HasOffset)
     EmitOffset();
+  if ((MI.getOpcode() == Z80::RST16 || MI.getOpcode() == Z80::RST24) &&
+      MI.getOperand(0).isExpr())
+    Fixups.push_back(MCFixup::create(CB.size(), MI.getOperand(0).getExpr(),
+                                     Z80::fixup_rst));
   CB.push_back(Opcode);
   if (!CBPrefix && HasOffset)
     EmitOffset();

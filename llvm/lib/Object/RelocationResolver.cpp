@@ -37,7 +37,7 @@ static int64_t getELFAddend(RelocationRef R) {
 }
 
 static bool supportsZ80(uint64_t Type) {
-  return Type <= ELF::R_Z80_16_BE;
+  return Type <= ELF::R_Z80_RST;
 }
 
 static uint64_t resolveZ80(uint64_t Type, uint64_t Offset, uint64_t S,
@@ -46,6 +46,8 @@ static uint64_t resolveZ80(uint64_t Type, uint64_t Offset, uint64_t S,
   switch (Type) {
   case ELF::R_Z80_NONE:
     return LocData;
+  case ELF::R_Z80_RST:
+    return 0xc7 | (Value & 0x38);
   case ELF::R_Z80_8_PCREL:
     return (Value - Offset) & 0xff;
   case ELF::R_Z80_8:

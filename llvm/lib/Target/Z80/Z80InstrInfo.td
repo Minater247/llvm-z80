@@ -208,7 +208,6 @@ let OperandType = "OPERAND_IMMEDIATE" in {
   def bitimm : Operand<i8>, PatLeaf<(i8 imm), [{
     return isUInt<3>(N->getZExtValue());
   }]>;
-  let ParserMatchClass = Z80Constant in
   def rsttarget : Operand<i8>, PatLeaf<(i8 imm), [{
     return N->getZExtValue() == (N->getZExtValue() & 070);
   }]>;

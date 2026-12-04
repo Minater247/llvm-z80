@@ -80,6 +80,7 @@ RelExpr Z80::getRelExpr(RelType type, const Symbol &s,
   case R_Z80_BYTE3:
   case R_Z80_WORD0:
   case R_Z80_WORD1:
+  case R_Z80_RST:
   case R_Z80_16_BE:
     return R_ABS;
   default:
@@ -130,6 +131,12 @@ void Z80::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
   case R_Z80_WORD0:
   case R_Z80_WORD1:
     write16le(loc, val >> (16 * (rel.type - R_Z80_WORD0)));
+    break;
+  case R_Z80_RST:
+    if (val & ~uint64_t(0x38))
+      Err(ctx) << getErrorLoc(ctx, loc) << "invalid Z80 restart address "
+               << utohexstr(val) << " for " << rel.sym;
+    *loc = 0xc7 | (val & 0x38);
     break;
   case R_Z80_16_BE:
     checkIntUInt(ctx, loc, val, 16, rel);
