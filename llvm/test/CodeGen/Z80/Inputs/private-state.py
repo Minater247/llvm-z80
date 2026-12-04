@@ -105,7 +105,7 @@ for allocator in ('z80', 'greedy'):
                     [llc, '-z80-promote-private-state', '-mattr=+alternate-regs',
                      '-stop-before=ir-translator', str(ir), '-o', '-'], text=True)
                 root = prepared.split('define void @run()', 1)[1]
-                calls = list(re.finditer(r'call fastcc inreg i16 @group', root))
+                calls = list(re.finditer(r'call cc211 inreg i16 @group', root))
                 between = root[calls[0].end():calls[1].start()]
                 assert '@private_word' not in between, between
             promoted = bank and variant not in ('disabled', 'volatile', 'escaped', 'unsupported', 'optnone-caller')

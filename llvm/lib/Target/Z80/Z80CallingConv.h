@@ -20,6 +20,12 @@
 
 namespace llvm {
 
+/// Return the alternate pairs in private argument order. Functions with a
+/// public interface can carry the same layout for their internal calls.
+SmallVector<MCPhysReg, 3> getZ80BankLayout(const Function &F);
+MCPhysReg getZ80BankPair(StringRef Name);
+StringRef getZ80BankName(MCPhysReg R);
+
 bool RetCC_Z80(unsigned ValNo, MVT ValVT, MVT LocVT,
                CCValAssign::LocInfo LocInfo, ISD::ArgFlagsTy ArgFlags,
                Type *OrigTy, CCState &State);

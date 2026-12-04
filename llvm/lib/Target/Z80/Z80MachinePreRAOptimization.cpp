@@ -13,6 +13,7 @@
 
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
+#include "Z80CallingConv.h"
 #include "Z80InstrInfo.h"
 #include "Z80MachineFunctionInfo.h"
 #include "Z80Subtarget.h"
@@ -280,7 +281,11 @@ static bool selectBankInstructions(MachineFunction &MF) {
                     .getValueAsString();
     SmallVector<StringRef, 2> Addresses;
     Text.split(Addresses, ',');
-    for (unsigned I = 0; I != Addresses.size() && I != 2; ++I) {
+    auto Regs = getZ80BankLayout(MF.getFunction());
+    unsigned First =
+        MF.getFunction().hasFnAttribute("z80-address-arguments") ? 0 : 1;
+    for (unsigned I = 0; I != Addresses.size() && First + I < Regs.size();
+         ++I) {
       uint64_t Value = 0;
       if (Addresses[I].getAsInteger(10, Value))
         continue;
@@ -288,7 +293,7 @@ static bool selectBankInstructions(MachineFunction &MF) {
         if (MI.isCopy() && MI.getOperand(0).getReg().isVirtual() &&
             !MI.getOperand(0).getSubReg() && !MI.getOperand(1).getSubReg()) {
           Register Src = MI.getOperand(1).getReg();
-          if (Src == (I ? Z80::DE_ALT : Z80::HL_ALT)) {
+          if (Src == Regs[First + I]) {
             MI.setDesc(TII->get(Z80::BANK_KNOWN16));
             MI.addOperand(MF, MachineOperand::CreateImm(Value));
             // Return the incoming addresses explicitly. This gives allocation
@@ -314,15 +319,7 @@ static bool selectBankInstructions(MachineFunction &MF) {
   // Carry the state channel through helpers that leave it unchanged. These
   // physical uses also keep late bank-region scratch out of the channel.
   if (MF.getFunction().hasFnAttribute("z80-preserve-state-bank")) {
-    for (MCRegister R : {Z80::HL_ALT, Z80::BC_ALT, Z80::DE_ALT}) {
-      if (R != Z80::HL_ALT &&
-          !MF.getFunction().hasFnAttribute("z80-bank-addresses"))
-        continue;
-      if (R == Z80::DE_ALT && !MF.getFunction()
-                                   .getFnAttribute("z80-bank-addresses")
-                                   .getValueAsString()
-                                   .contains(','))
-        continue;
+    for (MCRegister R : getZ80BankLayout(MF.getFunction())) {
       MRI.addLiveIn(R);
       for (auto &MBB : MF) {
         MBB.addLiveIn(R);
@@ -985,8 +982,10 @@ static bool retainBankConstants(MachineFunction &MF) {
 /// barriers retain their positions. Calls, stack accesses and primary operands
 /// retain the ordinary regional allocation costs.
 static void identifySingleBankRegion(MachineFunction &MF) {
-  if (!MF.getFunction().hasFnAttribute("z80-bank-addresses") &&
-      !MF.getFunction().hasFnAttribute("z80-address-arguments"))
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  if (!ST.useAlternateRegs() || !ST.is16Bit() || ST.hasEZ80Ops() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked) ||
+      MF.getFunction().getCallingConv() == CallingConv::PreserveAll)
     return;
   auto &MRI = MF.getRegInfo();
   const auto &TRI = *MF.getSubtarget().getRegisterInfo();

@@ -13,6 +13,7 @@
 
 #include "Z80RegisterInfo.h"
 #include "MCTargetDesc/Z80MCTargetDesc.h"
+#include "Z80CallingConv.h"
 #include "Z80FrameLowering.h"
 #include "Z80MachineFunctionInfo.h"
 #include "Z80Subtarget.h"
@@ -117,6 +118,47 @@ unsigned Z80RegisterInfo::getRegPressureLimit(const TargetRegisterClass *RC,
   return getAllocatableSet(MF, RC).count();
 }
 
+static constexpr struct {
+  const MCPhysReg *Saved;
+  const uint32_t *Mask;
+} BankPreservation[] = {{CSR_Z80_C_SaveList, CSR_Z80_C_RegMask},
+                        {CSR_Z80_Address_SaveList, CSR_Z80_Address_RegMask},
+                        {CSR_Z80_Region_SaveList, CSR_Z80_Region_RegMask},
+                        {CSR_Z80_Addresses_SaveList, CSR_Z80_Addresses_RegMask},
+                        {CSR_Z80_BCAlt_SaveList, CSR_Z80_BCAlt_RegMask},
+                        {CSR_Z80_HLBCAlt_SaveList, CSR_Z80_HLBCAlt_RegMask},
+                        {CSR_Z80_DEBCAlt_SaveList, CSR_Z80_DEBCAlt_RegMask},
+                        {CSR_Z80_PairsAlt_SaveList, CSR_Z80_PairsAlt_RegMask}};
+
+static unsigned savedBankPairs(const Function &F) {
+  auto Bit = [](MCPhysReg R) {
+    return R == Z80::HL_ALT ? 1u : R == Z80::DE_ALT ? 2u : 4u;
+  };
+  if (F.hasFnAttribute("z80-save-region-bank")) {
+    StringRef Name =
+        F.getFnAttribute("z80-save-region-bank").getValueAsString();
+    MCPhysReg R = Name.empty() ? MCPhysReg(Z80::DE_ALT) : getZ80BankPair(Name);
+    if (!R)
+      report_fatal_error("invalid Z80 regional save register");
+    return Bit(R);
+  }
+  unsigned Mask = 0;
+  if (F.hasFnAttribute("z80-address-arguments"))
+    for (MCPhysReg R : getZ80BankLayout(F))
+      Mask |= Bit(R);
+  return Mask;
+}
+
+const uint32_t *
+Z80RegisterInfo::getCalleePreservedMask(const MachineFunction &MF,
+                                        CallingConv::ID CC,
+                                        const Function *Callee) const {
+  if (!Is24Bit && Callee && Callee->getCallingConv() == CC)
+    if (unsigned Saved = savedBankPairs(*Callee))
+      return BankPreservation[Saved].Mask;
+  return getCallPreservedMask(MF, CC);
+}
+
 const MCPhysReg *
 Z80RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
   if (MF->getFunction().hasFnAttribute("interrupt")) {
@@ -125,15 +167,9 @@ Z80RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
     return Is24Bit ? CSR_EZ80_AllRegsAndFlags_SaveList
                    : CSR_Z80_AllRegsAndFlags_SaveList;
   }
-  if (!Is24Bit && MF->getFunction().hasFnAttribute("z80-address-arguments"))
-    return MF->getFunction()
-                   .getFnAttribute("z80-address-arguments")
-                   .getValueAsString()
-                   .contains(',')
-               ? CSR_Z80_Addresses_SaveList
-               : CSR_Z80_Address_SaveList;
-  if (!Is24Bit && MF->getFunction().hasFnAttribute("z80-save-region-bank"))
-    return CSR_Z80_Region_SaveList;
+  if (!Is24Bit)
+    if (unsigned Saved = savedBankPairs(MF->getFunction()))
+      return BankPreservation[Saved].Saved;
   switch (MF->getFunction().getCallingConv()) {
   default:
     llvm_unreachable("Unsupported calling convention");
@@ -192,15 +228,9 @@ const uint32_t *Z80RegisterInfo::getNoPreservedMask() const {
 BitVector Z80RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());
   if (MF.getFunction().hasFnAttribute("z80-preserve-state-bank"))
-    for (MCRegister R : {Z80::UHL_ALT, Z80::UBC_ALT, Z80::UDE_ALT}) {
-      if (R != Z80::UHL_ALT &&
-          !MF.getFunction().hasFnAttribute("z80-bank-addresses"))
-        continue;
-      if (R == Z80::UDE_ALT && !MF.getFunction()
-                                    .getFnAttribute("z80-bank-addresses")
-                                    .getValueAsString()
-                                    .contains(','))
-        continue;
+    for (MCRegister Pair : getZ80BankLayout(MF.getFunction())) {
+      MCRegister R =
+          getMatchingSuperReg(Pair, Z80::sub_short, &Z80::ALT24RegClass);
       for (MCRegAliasIterator A(R, this, true); A.isValid(); ++A)
         Reserved.set(*A);
     }

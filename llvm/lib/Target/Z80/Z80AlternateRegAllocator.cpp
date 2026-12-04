@@ -162,21 +162,15 @@ bool Z80AlternateRegAllocator::runOnMachineFunction(MachineFunction &MF) {
   auto &MBFI = getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI();
   const auto &TII = *ST.getInstrInfo();
   SmallVector<Slot, 16> Slots(N);
-  if (MF.getFunction().hasFnAttribute("z80-state-bank") ||
-      MF.getFunction().hasFnAttribute("z80-preserve-state-bank"))
-    for (auto &S : Slots) {
-      bool Addresses = MF.getFunction().hasFnAttribute("z80-bank-addresses");
-      S.UnavailableBanks |= bankMask(Addresses ? Z80::BC_ALT : Z80::HL_ALT);
-      if (Addresses &&
-          MF.getFunction().hasFnAttribute("z80-preserve-state-bank")) {
-        S.UnavailableBanks |= bankMask(Z80::HL_ALT);
-        if (MF.getFunction()
-                .getFnAttribute("z80-bank-addresses")
-                .getValueAsString()
-                .contains(','))
-          S.UnavailableBanks |= bankMask(Z80::DE_ALT);
-      }
-    }
+  if (MF.getFunction().hasFnAttribute("z80-preserve-state-bank")) {
+    BitVector Reserved = ST.getRegisterInfo()->getReservedRegs(MF);
+    unsigned Mask = 0;
+    for (MCRegister R : {Z80::HL_ALT, Z80::DE_ALT, Z80::BC_ALT})
+      if (Reserved.test(R))
+        Mask |= bankMask(R);
+    for (auto &S : Slots)
+      S.UnavailableBanks |= Mask;
+  }
   SmallVector<Access, 32> Accesses;
   DenseMap<const MachineInstr *, unsigned> AccessIndex;
   bool HasCopiedStep = false;

@@ -43,4 +43,16 @@ for low in range(256):
         assert all(cpu.get(r) == v for r,v in saved.items())
         assert cpu.sp == sp+2
         assert cpu.writes <= set(range(sp-256,sp))|{8192}
-print('1536 bank constant and byte-observation executions passed')
+for name in ('reuse_pair', 'live_pair'):
+    for _ in range(64):
+        cpu = execution.CPU(rng)
+        saved = (cpu.alt['h'], cpu.alt['l'])
+        sp = cpu.sp
+        value = rng.randrange(65536)
+        cpu.mem[1024:1026] = value.to_bytes(2, 'little')
+        cpu.run(program, entry=name)
+        assert int.from_bytes(cpu.mem[1026:1028], 'little') == value
+        assert cpu.sp == sp + 2
+        if name == 'live_pair':
+            assert (cpu.alt['h'], cpu.alt['l']) == saved
+print('1664 bank allocation executions passed')

@@ -41,6 +41,39 @@ Z80CallLowering::Z80CallLowering(const Z80TargetLowering &TLI)
 
 namespace {
 
+struct BankValueAssigner : CallLowering::OutgoingValueAssigner {
+  SmallVector<MCPhysReg, 3> Regs;
+
+  BankValueAssigner(CCAssignFn *Fn, const Function *F)
+      : OutgoingValueAssigner(Fn) {
+    if (F && F->hasFnAttribute("z80-bank-layout") &&
+        (F->getCallingConv() == CallingConv::Z80_BankState ||
+         (F->getCallingConv() == CallingConv::Fast &&
+          F->hasFnAttribute("z80-address-arguments"))))
+      Regs = getZ80BankLayout(*F);
+  }
+
+  bool assignArg(unsigned ValNo, EVT OrigVT, MVT ValVT, MVT LocVT,
+                 CCValAssign::LocInfo LocInfo,
+                 const CallLowering::ArgInfo &Info, ISD::ArgFlagsTy Flags,
+                 CCState &State) override {
+    if (Regs.empty() || !Flags.isInReg() || ValVT != MVT::i16)
+      return OutgoingValueAssigner::assignArg(ValNo, OrigVT, ValVT, LocVT,
+                                              LocInfo, Info, Flags, State);
+    MCRegister R = State.AllocateReg(Regs);
+    if (!R)
+      return true;
+    State.addLoc(CCValAssign::getReg(ValNo, ValVT, R, LocVT, LocInfo));
+    return false;
+  }
+};
+
+static const Function *
+calledFunction(const CallLowering::CallLoweringInfo &Info) {
+  return Info.Callee.isGlobal() ? dyn_cast<Function>(Info.Callee.getGlobal())
+                                : nullptr;
+}
+
 struct Z80OutgoingValueHandler : public CallLowering::OutgoingValueHandler {
   Z80OutgoingValueHandler(MachineIRBuilder &MIRBuilder,
                           MachineRegisterInfo &MRI, MachineInstrBuilder &MIB)
@@ -340,7 +373,7 @@ bool Z80CallLowering::areCalleeOutgoingArgsTailCallable(
   SmallVector<CCValAssign, 16> OutLocs;
   CCState OutInfo(CalleeCC, false, MF, OutLocs, CallerF.getContext());
 
-  OutgoingValueAssigner CalleeAssigner(CC_Z80);
+  BankValueAssigner CalleeAssigner(CC_Z80, calledFunction(Info));
   if (!determineAssignments(CalleeAssigner, OutArgs, OutInfo)) {
     LLVM_DEBUG(dbgs() << "... Could not analyze call operands.\n");
     return false;
@@ -435,6 +468,14 @@ bool Z80CallLowering::isEligibleForTailCallOptimization(
 
   LLVM_DEBUG(dbgs() << "Attempting to lower call as tail call\n");
 
+  if (CalleeF && CalleeF->hasFnAttribute("z80-bank-layout") &&
+      CalleeF->getAttributes().hasRetAttr(Attribute::InReg)) {
+    LLVM_DEBUG(
+        dbgs()
+        << "... Callee returns its private state in an alternate register.\n");
+    return false;
+  }
+
   if (CallerF.hasFnAttribute("interrupt") ||
       (CalleeF && CalleeF->hasFnAttribute("interrupt"))) {
     LLVM_DEBUG(dbgs() << "... Cannot tail call interrupt handlers.\n");
@@ -522,8 +563,10 @@ bool Z80CallLowering::lowerTailCall(MachineIRBuilder &MIRBuilder,
   unsigned TCRetOpc = Info.Callee.isReg()
                           ? Is24Bit ? Z80::TCRETURN24r : Z80::TCRETURN16r
                           : Is24Bit ? Z80::TCRETURN24 : Z80::TCRETURN16;
-  auto MIB = MIRBuilder.buildInstrNoInsert(TCRetOpc).add(Info.Callee)
-                 .addRegMask(TRI.getCallPreservedMask(MF, Info.CallConv));
+  auto MIB = MIRBuilder.buildInstrNoInsert(TCRetOpc)
+                 .add(Info.Callee)
+                 .addRegMask(TRI.getCalleePreservedMask(MF, Info.CallConv,
+                                                        calledFunction(Info)));
 
   // FPDiff is the byte offset of the call's argument area from the callee's.
   // Stores to callee stack arguments will be placed in FixedStackSlots offset
@@ -536,7 +579,7 @@ bool Z80CallLowering::lowerTailCall(MachineIRBuilder &MIRBuilder,
   // by -tailcallopt. For sibcalls, the memory operands for the call are
   // already available in the caller's incoming argument space.
   unsigned NumBytes = 0;
-  OutgoingValueAssigner CalleeAssigner(CC_Z80);
+  BankValueAssigner CalleeAssigner(CC_Z80, calledFunction(Info));
   if (!IsSibCall) {
     // We aren't sibcalling, so we need to compute FPDiff. We need to do this
     // before handling assignments, because FPDiff must be known for memory
@@ -656,9 +699,10 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
 
   auto MIB = MIRBuilder.buildInstrNoInsert(CallOpc)
                  .add(Info.Callee)
-                 .addRegMask(TRI.getCallPreservedMask(MF, Info.CallConv));
+                 .addRegMask(TRI.getCalleePreservedMask(MF, Info.CallConv,
+                                                        calledFunction(Info)));
 
-  OutgoingValueAssigner Assigner(CC_Z80);
+  BankValueAssigner Assigner(CC_Z80, calledFunction(Info));
   CallArgHandler Handler(MIRBuilder, MRI, MIB);
   if (!determineAndHandleAssignments(Handler, Assigner, OutArgs, MIRBuilder,
                                      Info.CallConv, Info.IsVarArg))
@@ -681,7 +725,7 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
   // implicit-define of the call instruction.
 
   if (!InArgs.empty()) {
-    OutgoingValueAssigner Assigner(RetCC_Z80);
+    BankValueAssigner Assigner(RetCC_Z80, calledFunction(Info));
     CallReturnHandler Handler(MIRBuilder, MRI, MIB);
     if (!determineAndHandleAssignments(Handler, Assigner, InArgs, MIRBuilder,
                                        Info.CallConv, Info.IsVarArg))
@@ -789,7 +833,7 @@ bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
   if (!MBB.empty())
     MIRBuilder.setInstr(*MBB.begin());
 
-  OutgoingValueAssigner Assigner(CC_Z80);
+  BankValueAssigner Assigner(CC_Z80, &F);
   FormalArgHandler Handler(MIRBuilder, MRI);
   if (!determineAndHandleAssignments(Handler, Assigner, SplitArgs, MIRBuilder,
                                      F.getCallingConv(), F.isVarArg()))
@@ -862,7 +906,7 @@ bool Z80CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
       splitToValueTypes(CurArgInfo, SplitArgs, DL, F.getCallingConv());
     }
 
-    OutgoingValueAssigner Assigner(RetCC_Z80);
+    BankValueAssigner Assigner(RetCC_Z80, &F);
     Z80OutgoingValueHandler Handler(MIRBuilder, MRI, MIB);
     if (!determineAndHandleAssignments(Handler, Assigner, SplitArgs, MIRBuilder,
                                        F.getCallingConv(), F.isVarArg()))

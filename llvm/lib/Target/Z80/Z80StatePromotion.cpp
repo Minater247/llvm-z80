@@ -7,20 +7,29 @@
 //===----------------------------------------------------------------------===//
 
 #include "Z80.h"
+#include "Z80CallingConv.h"
 #include "Z80Subtarget.h"
 #include "Z80TargetMachine.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/BlockFrequencyInfo.h"
+#include "llvm/Analysis/BranchProbabilityInfo.h"
+#include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
+#include <algorithm>
+#include <array>
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -37,10 +46,8 @@ static cl::opt<bool> CacheBankAddresses(
     "z80-cache-bank-addresses", cl::Hidden, cl::init(true),
     cl::desc("Carry repeated constant byte addresses with private state"));
 
-// Keep a spare pair for unrelated values. A second invariant address needs
-// regional placement to repay the spills it introduces in larger callers.
 static cl::opt<unsigned> BankAddressCount(
-    "z80-bank-address-count", cl::Hidden, cl::init(1),
+    "z80-bank-address-count", cl::Hidden, cl::init(2),
     cl::desc("Maximum invariant addresses carried with private state"));
 
 static cl::opt<bool> RegionalBankAddresses(
@@ -67,6 +74,142 @@ static ConstantInt *absoluteByteAddress(Instruction &I) {
     return nullptr;
   auto *Address = dyn_cast<ConstantInt>(C->getOperand(0));
   return Address && Address->getType()->isIntegerTy(16) ? Address : nullptr;
+}
+
+// BC and DE admit indirect byte accesses through A. HL also admits memory
+// operands for arithmetic, bit tests and immediate stores.
+static unsigned indirectHLSaving(const Instruction &I) {
+  if (auto *S = dyn_cast<StoreInst>(&I))
+    return isa<ConstantInt>(S->getValueOperand()) ? 4 : 0;
+  return llvm::any_of(
+             I.users(),
+             [](const User *U) { return isa<BinaryOperator, ICmpInst>(U); })
+             ? 4
+             : 0;
+}
+
+// Relative block frequencies put repeated accesses and one-time setup costs
+// on the same scale. Size estimates count each instruction once.
+class BankFrequencies {
+  DenseMap<const BasicBlock *, double> Frequencies;
+
+public:
+  double relative(BasicBlock &BB) {
+    Function &F = *BB.getParent();
+    if (F.hasOptSize() || llvm::hasSingleElement(F))
+      return 1;
+    auto It = Frequencies.find(&BB);
+    if (It != Frequencies.end())
+      return It->second;
+    CycleInfo CI;
+    CI.compute(F);
+    BranchProbabilityInfo BPI(F, CI);
+    BlockFrequencyInfo BFI(F, BPI, CI);
+    double Entry = BFI.getEntryFreq().getFrequency();
+    for (BasicBlock &B : F)
+      Frequencies[&B] = BFI.getBlockFreq(&B).getFrequency() / Entry;
+    return Frequencies.lookup(&BB);
+  }
+};
+
+using BankScores = std::array<double, 3>;
+static constexpr MCPhysReg BankPairs[] = {Z80::HL_ALT, Z80::DE_ALT,
+                                          Z80::BC_ALT};
+
+static std::string encodeLayout(ArrayRef<MCPhysReg> Regs) {
+  std::string Text;
+  for (auto R : Regs) {
+    if (!Text.empty())
+      Text += ',';
+    Text += getZ80BankName(R);
+  }
+  return Text;
+}
+
+static unsigned fixedBankOperands(const Function &F, const Z80Subtarget &ST) {
+  unsigned Mask = 0;
+  for (const Instruction &I : instructions(F)) {
+    auto *C = dyn_cast<CallBase>(&I);
+    if (!C || !C->isInlineAsm())
+      continue;
+    auto *Asm = cast<InlineAsm>(C->getCalledOperand());
+    const auto *TRI = ST.getRegisterInfo();
+    for (const auto &Constraint : Asm->ParseConstraints()) {
+      auto Add = [&](StringRef Code) {
+        if (!Code.starts_with("{") || Code == "{memory}" || Code == "{cc}")
+          return;
+        const TargetLowering &TLI = *ST.getTargetLowering();
+        auto Reg =
+            TLI.getRegForInlineAsmConstraint(TRI, Code, MVT::Other).first;
+        if (Reg)
+          for (auto [Index, Pair] : llvm::enumerate(BankPairs))
+            if (TRI->regsOverlap(Reg, Pair))
+              Mask |= 1u << Index;
+      };
+      for (const auto &Code : Constraint.Codes)
+        Add(Code);
+      for (const auto &Alt : Constraint.multipleAlternatives)
+        for (const auto &Code : Alt.Codes)
+          Add(Code);
+    }
+  }
+  return Mask;
+}
+
+// At most six assignments exist. BC and DE have equal indirect access costs,
+// so retain the incoming preference order when two assignments tie.
+static SmallVector<MCPhysReg, 3> chooseLayout(ArrayRef<BankScores> Scores,
+                                              std::array<unsigned, 3> Order,
+                                              unsigned Unavailable = 0) {
+  SmallVector<MCPhysReg, 3> Best;
+  double BestScore = -1;
+  std::array<unsigned, 3> Permutation = {0, 1, 2};
+  do {
+    double Score = 0;
+    SmallVector<MCPhysReg, 3> Layout;
+    for (auto [I, Row] : llvm::enumerate(Scores)) {
+      unsigned Pair = Order[Permutation[I]];
+      if (Unavailable & (1u << Pair))
+        break;
+      Score += Row[Pair];
+      Layout.push_back(BankPairs[Pair]);
+    }
+    if (Layout.size() == Scores.size() && Score > BestScore) {
+      BestScore = Score;
+      Best = std::move(Layout);
+    }
+  } while (std::next_permutation(Permutation.begin(), Permutation.end()));
+  return Best;
+}
+
+// A local pair can use the last alternate register across a call. Count call
+// sites with a competing word live across them before occupying that pair for
+// the entire region. Successor uses extend a value through the block exit.
+static unsigned wordPressureAtCalls(BasicBlock &BB, const GlobalVariable &G) {
+  if (llvm::none_of(BB, [](const Instruction &I) { return isa<CallBase>(I); }))
+    return 0;
+  auto IsWord = [&](const Value *V) {
+    if (isa<Constant>(V) ||
+        (!V->getType()->isPointerTy() && !V->getType()->isIntegerTy(16)))
+      return false;
+    auto *L = dyn_cast<LoadInst>(V);
+    return !L || L->getPointerOperand() != &G;
+  };
+  SmallPtrSet<const Value *, 16> Live;
+  for (Instruction &I : BB)
+    if (IsWord(&I) && I.isUsedOutsideOfBlock(&BB))
+      Live.insert(&I);
+  unsigned Calls = 0;
+  for (Instruction &I : llvm::reverse(BB)) {
+    Live.erase(&I);
+    if (isa<CallBase>(I) && !Live.empty())
+      ++Calls;
+    if (!isa<PHINode>(I))
+      for (const Value *V : I.operand_values())
+        if (IsWord(V))
+          Live.insert(V);
+  }
+  return Calls;
 }
 
 /// Recognize updates whose arithmetic can execute on an alternate pair.
@@ -103,7 +246,7 @@ bool isBankUpdate(Value *V, GlobalVariable &G) {
 /// containing caller establishes it locally and preserves the borrowed pair,
 /// keeping its incoming interface and its callers' register lifetimes intact.
 /// Other callers continue to use the original leaf and register convention.
-static bool specializeAddressRegions(Module &M) {
+static bool specializeAddressRegions(Module &M, const Functions &Bodies) {
   if (!RegionalBankAddresses)
     return false;
   struct Region {
@@ -112,7 +255,8 @@ static bool specializeAddressRegions(Module &M) {
     ConstantInt *Address;
   };
   SmallVector<Region, 8> Regions;
-  for (Function &F : M) {
+  for (Function *Body : Bodies) {
+    Function &F = *Body;
     if (F.getCallingConv() != CallingConv::Z80_BankState ||
         !F.hasLocalLinkage() || F.getInstructionCount() > 256)
       continue;
@@ -159,7 +303,7 @@ static bool specializeAddressRegions(Module &M) {
         Address = A;
         Best = Uses;
       }
-    // Each indirect byte access saves six T states. Establishing DE' takes
+    // Each indirect byte access saves six T states. Establishing the pair takes
     // 18, and preserving it across this region takes another 37. Charge
     // those once per caller invocation before specializing its leaf calls.
     // Calls in mutually exclusive handlers cannot repay a shared setup.
@@ -180,15 +324,18 @@ static bool specializeAddressRegions(Module &M) {
               return DT.dominates(C, Ret);
             }))
           ++MandatoryCalls;
-    if (MandatoryCalls * Best * 6 > 55) {
+    if (MandatoryCalls * Best * 6 > 55)
       Regions.push_back({&F, Leaf, Address});
-      if (Regions.size() == 8)
-        break;
-    }
   }
   DenseMap<Function *, Function *> Versions;
   for (auto [Caller, Leaf, Address] : Regions) {
-    Caller->addFnAttr("z80-save-region-bank");
+    auto Layout = getZ80BankLayout(*Leaf);
+    for (MCPhysReg R : BankPairs)
+      if (!llvm::is_contained(Layout, R)) {
+        Layout.push_back(R);
+        break;
+      }
+    Caller->addFnAttr("z80-save-region-bank", getZ80BankName(Layout.back()));
     Function *Version = Versions.lookup(Leaf);
     if (!Version) {
       auto *Ty = Address->getType();
@@ -210,6 +357,7 @@ static bool specializeAddressRegions(Module &M) {
       CloneFunctionInto(Version, Leaf, Map,
                         CloneFunctionChangeType::LocalChangesOnly, Returns);
       Version->addParamAttr(2, Attribute::InReg);
+      Version->addFnAttr("z80-bank-layout", encodeLayout(Layout));
       Version->addFnAttr(
           "z80-bank-addresses",
           Leaf->getFnAttribute("z80-bank-addresses").getValueAsString().str() +
@@ -312,7 +460,9 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
     InlineFunctionInfo IFI;
     Inlined |= InlineFunction(*Call, IFI).isSuccess();
   }
-  SmallVector<Function *, 8> Leaves;
+  BankFrequencies Frequencies;
+  using AddressCounts = SmallVector<std::pair<ConstantInt *, double>, 4>;
+  MapVector<Function *, AddressCounts> Leaves;
   for (Function &F : M) {
     if (!F.hasLocalLinkage() || F.isDeclaration() || F.isVarArg() ||
         F.getCallingConv() != CallingConv::Fast || !Eligible(F) ||
@@ -323,63 +473,123 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
         F.getAttributes().hasRetAttr(Attribute::InReg) ||
         llvm::any_of(F.args(), [](Argument &A) { return A.hasInRegAttr(); }))
       continue;
-    bool Safe = llvm::all_of(F.users(), [&](User *U) {
-      auto *C = dyn_cast<CallInst>(U);
-      return C && C->getCalledFunction() == &F && !C->isMustTailCall() &&
-             !C->hasOperandBundles() && Eligible(*C->getFunction());
-    });
-    for (Instruction &I : instructions(F))
-      if (auto *C = dyn_cast<CallBase>(&I))
-        Safe &= C->isInlineAsm();
-    if (Safe)
-      Leaves.push_back(&F);
-    if (Leaves.size() == 8)
-      break;
+    MapVector<ConstantInt *, double> Counts;
+    bool Leaf = true;
+    for (Instruction &I : instructions(F)) {
+      if (auto *C = dyn_cast<CallBase>(&I)) {
+        if (!C->isInlineAsm()) {
+          Leaf = false;
+          break;
+        }
+      } else if (auto *A = absoluteByteAddress(I)) {
+        Counts[A] += Frequencies.relative(*I.getParent());
+      }
+    }
+    if (Leaf && !Counts.empty() && llvm::all_of(F.users(), [&](User *U) {
+          auto *C = dyn_cast<CallInst>(U);
+          return C && C->getCalledFunction() == &F && !C->isMustTailCall() &&
+                 !C->hasOperandBundles() && Eligible(*C->getFunction());
+        })) {
+      auto &Ranked = Leaves[&F];
+      Ranked.assign(Counts.begin(), Counts.end());
+      llvm::stable_sort(Ranked, [](const auto &L, const auto &R) {
+        return L.second > R.second;
+      });
+    }
   }
   bool Changed = Inlined;
-  DenseMap<Function *, SmallVector<ConstantInt *, 4>> AvailableAddresses[2];
-  DenseMap<Function *, MapVector<ConstantInt *, unsigned>> LeafCounts;
-  for (Function *F : Leaves) {
-    auto &Counts = LeafCounts[F];
-    for (Instruction &I : instructions(F))
-      if (auto *A = absoluteByteAddress(I))
-        ++Counts[A];
-    unsigned Slot = 0;
+  struct LeafPlan {
+    SmallVector<ConstantInt *, 3> Addresses;
+    SmallVector<BankScores, 3> Scores;
+    SmallVector<MCPhysReg, 3> Layout;
+    unsigned Unavailable = 0;
+  };
+  MapVector<Function *, LeafPlan> Plans;
+  DenseMap<Function *, SmallPtrSet<ConstantInt *, 4>> Available;
+  for (auto &[F, Counts] : Leaves) {
+    auto &Plan = Plans[F];
+    Plan.Unavailable = fixedBankOperands(*F, *TM.getSubtargetImpl(*F));
+    unsigned Capacity = 3u - llvm::popcount(Plan.Unavailable);
     for (auto [A, Count] : Counts) {
-      if (Count < 2)
-        continue;
-      for (User *U : F->users()) {
-        auto *Caller = cast<CallInst>(U)->getFunction();
-        auto &Available = AvailableAddresses[Slot][Caller];
-        if (!llvm::is_contained(Available, A))
-          Available.push_back(A);
-      }
-      if (++Slot == 2)
+      if (Count < 2 || Plan.Addresses.size() == Capacity)
         break;
+      Plan.Addresses.push_back(A);
+      for (User *U : F->users())
+        Available[cast<CallInst>(U)->getFunction()].insert(A);
     }
   }
-  for (Function *F : Leaves) {
-    SmallVector<ConstantInt *, 2> Addresses;
-    for (auto [A, Count] : LeafCounts[F])
-      if (Count >= 2 && Addresses.size() < 2)
-        Addresses.push_back(A);
-    for (auto [A, Count] : LeafCounts[F]) {
-      if (Addresses.size() == 2)
+  for (auto &[F, Plan] : Plans) {
+    for (auto &Entry : Leaves[F]) {
+      if (Plan.Addresses.size() == 3u - llvm::popcount(Plan.Unavailable))
         break;
-      if (Count >= 2)
-        continue;
-      // A caller already passing this address to another leaf can share its
-      // setup. Use the same bank-argument slot so the helpers agree on the
-      // resident pair. Require a shared setup at every call site to justify
-      // replacing isolated absolute accesses.
-      if (llvm::all_of(F->users(), [&](User *U) {
-            auto *Caller = cast<CallInst>(U)->getFunction();
-            auto Found = AvailableAddresses[Addresses.size()].find(Caller);
-            return Found != AvailableAddresses[Addresses.size()].end() &&
-                   llvm::is_contained(Found->second, A);
-          }))
-        Addresses.push_back(A);
+      ConstantInt *A = Entry.first;
+      if (Entry.second < 2 &&
+          llvm::all_of(
+              F->users(),
+              [&](User *U) {
+                return Available[cast<CallInst>(U)->getFunction()].contains(A);
+              }))
+        Plan.Addresses.push_back(A);
     }
+    Plan.Scores.resize(Plan.Addresses.size(), BankScores{});
+    for (Instruction &I : instructions(F)) {
+      auto It = llvm::find(Plan.Addresses, absoluteByteAddress(I));
+      if (It != Plan.Addresses.end())
+        Plan.Scores[It - Plan.Addresses.begin()][0] +=
+            Frequencies.relative(*I.getParent()) * indirectHLSaving(I);
+    }
+    Plan.Layout = chooseLayout(Plan.Scores, {0, 1, 2}, Plan.Unavailable);
+  }
+  // Adjacent calls can reuse the same preserved address without another
+  // immediate load and bank exchange.
+  DenseMap<Function *, MapVector<Function *, double>> Neighbors;
+  for (const auto &Entry : Available)
+    for (BasicBlock &BB : *Entry.first) {
+      Function *Prev = nullptr;
+      for (Instruction &I : BB)
+        if (auto *C = dyn_cast<CallBase>(&I)) {
+          Function *Next = C->getCalledFunction();
+          if (Next && Plans.contains(Next)) {
+            if (Prev && Prev != Next) {
+              double Weight = Frequencies.relative(BB);
+              Neighbors[Prev][Next] += Weight;
+              Neighbors[Next][Prev] += Weight;
+            }
+            Prev = Next;
+          } else {
+            Prev = nullptr;
+          }
+        }
+    }
+  for (unsigned Round = 0; Round != 3; ++Round) {
+    bool Moved = false;
+    for (auto &[F, Plan] : Plans) {
+      auto It = Neighbors.find(F);
+      if (It == Neighbors.end())
+        continue;
+      auto Scores = Plan.Scores;
+      for (auto &Row : Scores)
+        for (auto &Value : Row)
+          Value = F->hasOptSize() ? Value / 4 : Value * F->getNumUses();
+      for (auto [Other, Weight] : It->second) {
+        const auto &N = Plans[Other];
+        for (auto [A, R] : llvm::zip(N.Addresses, N.Layout)) {
+          auto J = llvm::find(Plan.Addresses, A);
+          if (J != Plan.Addresses.end())
+            Scores[J - Plan.Addresses.begin()]
+                  [llvm::find(BankPairs, R) - BankPairs] +=
+                (F->hasOptSize() ? 5 : 18) * Weight;
+        }
+      }
+      auto Layout = chooseLayout(Scores, {0, 1, 2}, Plan.Unavailable);
+      Moved |= Layout != Plan.Layout;
+      Plan.Layout = std::move(Layout);
+    }
+    if (!Moved)
+      break;
+  }
+  for (auto &[F, Plan] : Plans) {
+    auto &Addresses = Plan.Addresses;
     if (Addresses.empty())
       continue;
     SmallVector<Type *> Params(F->getFunctionType()->params());
@@ -410,9 +620,7 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
         Text += ',';
       Text += std::to_string(Addresses[I]->getZExtValue());
     }
-    // This private contract supplies HL'/DE' and restores them on every
-    // return. All callers pass the recorded constants explicitly. Keeping
-    // the constants known also permits rematerialization under pressure.
+    N->addFnAttr("z80-bank-layout", encodeLayout(Plan.Layout));
     N->addFnAttr("z80-address-arguments", Text);
     for (Instruction &I : instructions(N))
       if (auto *A = absoluteByteAddress(I)) {
@@ -443,6 +651,12 @@ static bool specializeAddressArguments(Module &M, const Z80TargetMachine &TM) {
   return Changed;
 }
 
+struct StateCallGraph {
+  DenseMap<Function *, SmallVector<Function *, 8>> Calls, Callers;
+  Functions Barriers, Unsupported, Claimed;
+  BankFrequencies Frequencies;
+};
+
 /// Specialize internal call chains to carry private state and constant
 /// addresses in alternate registers.
 class Z80StatePromotion : public ModulePass {
@@ -472,6 +686,8 @@ public:
   }
   bool runOnModule(Module &M) override;
   bool promoteState(Module &M);
+  bool promoteWord(GlobalVariable &G, const Functions &Touched,
+                   StateCallGraph &Graph);
 };
 } // namespace
 
@@ -499,9 +715,11 @@ bool Z80StatePromotion::promoteState(Module &M) {
       llvm::none_of(M, [&](Function &F) { return eligible(F); }))
     return false;
 
-  DenseMap<Function *, SmallVector<Function *, 8>> Calls;
-  DenseMap<Function *, SmallVector<Function *, 8>> Callers;
-  Functions Barriers, Unsupported;
+  StateCallGraph Graph;
+  auto &Calls = Graph.Calls;
+  auto &Callers = Graph.Callers;
+  auto &Barriers = Graph.Barriers;
+  auto &Unsupported = Graph.Unsupported;
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
@@ -527,15 +745,19 @@ bool Z80StatePromotion::promoteState(Module &M) {
   };
   Propagate(Barriers);
 
-  GlobalVariable *Selected = nullptr;
-  Functions SelectedTouched;
-  unsigned BestScore = 0;
+  struct Candidate {
+    GlobalVariable *Word;
+    Functions Touched;
+    double AccessBenefit;
+  };
+  SmallVector<Candidate> Words;
   for (GlobalVariable &G : M.globals()) {
     if (!G.hasLocalLinkage() || G.isConstant() || G.isThreadLocal() ||
         G.getAddressSpace() || !G.getValueType()->isIntegerTy(16))
       continue;
     Functions Touched;
-    unsigned Loads = 0, Stores = 0, Score = 0;
+    unsigned Loads = 0, Stores = 0;
+    double AccessBenefit = 0;
     bool Valid = true;
     for (User *U : G.users()) {
       auto *I = dyn_cast<Instruction>(U);
@@ -559,25 +781,42 @@ bool Z80StatePromotion::promoteState(Module &M) {
         Valid = false;
         break;
       }
+      Function &F = *I->getFunction();
+      if (canSpecialize(F) && F.getReturnType()->isVoidTy())
+        AccessBenefit += Graph.Frequencies.relative(*I->getParent()) *
+                         (F.hasOptSize() ? 1 : F.getNumUses());
       Loads += L != nullptr;
       Stores += S != nullptr;
     }
     if (!Valid || !Loads || !Stores)
       continue;
     Propagate(Touched);
+    unsigned Score = 0;
     for (Function *F : Touched)
       if (canSpecialize(*F) && F->getReturnType()->isVoidTy())
         Score += F->getNumUses();
     // Amortize the entry/exit transfers over a repeatedly called helper chain.
-    if (Score >= 4 && Score > BestScore) {
-      Selected = &G;
-      BestScore = Score;
-      SelectedTouched = Touched;
-    }
+    if (Score >= 4)
+      Words.push_back({&G, std::move(Touched), AccessBenefit});
   }
-  if (!Selected)
-    return false;
-  auto &G = *Selected;
+  llvm::stable_sort(Words, [](const Candidate &A, const Candidate &B) {
+    return A.AccessBenefit > B.AccessBenefit;
+  });
+  bool Changed = false;
+  for (const Candidate &Word : Words)
+    if (llvm::none_of(Word.Touched,
+                      [&](Function *F) { return Graph.Claimed.contains(F); }))
+      Changed |= promoteWord(*Word.Word, Word.Touched, Graph);
+  return Changed;
+}
+
+bool Z80StatePromotion::promoteWord(GlobalVariable &G,
+                                    const Functions &SelectedTouched,
+                                    StateCallGraph &Graph) {
+  Module &M = *G.getParent();
+  auto &Calls = Graph.Calls;
+  auto &Unsupported = Graph.Unsupported;
+  auto &Barriers = Graph.Barriers;
   Type *Ty = G.getValueType();
   Functions Candidates, Roots;
   for (Function *F : SelectedTouched) {
@@ -632,11 +871,19 @@ bool Z80StatePromotion::promoteState(Module &M) {
   for (unsigned I = 0; I < Protected.size(); ++I)
     for (Function *C : Calls[Protected[I]]) {
       // A foreign subtarget or escaping helper cannot promise the state bank.
-      if (!eligible(*C) || !C->hasLocalLinkage())
+      if (Graph.Claimed.contains(C) || !eligible(*C) || !C->hasLocalLinkage())
         return false;
       Protected.insert(C);
     }
 
+  unsigned Unavailable = 0;
+  for (Function *F : Protected)
+    if (!Cached.contains(F) && Barriers.contains(F))
+      Unavailable |= fixedBankOperands(*F, *TM.getSubtargetImpl(*F));
+  unsigned NumPairs = 3u - llvm::popcount(Unavailable);
+  if (!NumPairs)
+    return false;
+  Graph.Claimed.insert(Protected.begin(), Protected.end());
   Functions Versions;
   for (Function *F : Candidates)
     if (Calls[F].empty() && F->getInstructionCount() <= 32 &&
@@ -649,40 +896,76 @@ bool Z80StatePromotion::promoteState(Module &M) {
         }))
       Versions.insert(F);
 
-  SmallVector<ConstantInt *, 2> Addresses;
-  if (CacheBankAddresses && BankAddressCount) {
-    MapVector<ConstantInt *, unsigned> Counts, ByteCounts;
-    for (Function *F : Candidates)
-      for (Instruction &I : instructions(F))
-        if (auto *A = absoluteByteAddress(I)) {
-          unsigned Weight = F->getNumUses();
-          ByteCounts[A] += Weight;
-          Counts[A] +=
-              Weight * (isa<LoadInst>(I) ? 4
-                        : isa<ConstantInt>(cast<StoreInst>(I).getValueOperand())
-                            ? 2
-                            : 0);
-        }
-    ConstantInt *HL = nullptr;
-    unsigned HLScore = 7;
-    for (auto [A, U] : Counts)
-      if (U > HLScore) {
-        HL = A;
-        HLScore = U;
-      }
-    if (HL) {
-      Addresses = {HL};
-      ConstantInt *DE = nullptr;
-      unsigned DEScore = 7;
-      for (auto [A, U] : ByteCounts)
-        if (A != HL && U > DEScore) {
-          DE = A;
-          DEScore = U;
-        }
-      if (DE && BankAddressCount > 1)
-        Addresses.push_back(DE);
+  bool Bytes =
+      llvm::all_of(Candidates, [](Function *F) { return F->hasOptSize(); });
+  BankScores StateScore{};
+  // Loading and synchronizing a word through HL saves an opcode prefix.
+  StateScore[0] = 4 * (Roots.size() + Versions.size());
+  for (User *U : G.users()) {
+    auto *L = dyn_cast<LoadInst>(U);
+    if (!L || !Candidates.contains(L->getFunction()))
+      continue;
+    for (User *Use : L->users()) {
+      auto *Ptr = dyn_cast<IntToPtrInst>(Use);
+      if (!Ptr)
+        continue;
+      for (User *Access : Ptr->users())
+        if (auto *I = dyn_cast<Instruction>(Access))
+          StateScore[0] += Graph.Frequencies.relative(*I->getParent()) *
+                           (Bytes ? 1 : L->getFunction()->getNumUses()) *
+                           indirectHLSaving(*I);
     }
   }
+  SmallVector<BankScores, 3> Scores = {StateScore};
+  SmallVector<ConstantInt *, 2> Addresses;
+  if (CacheBankAddresses && BankAddressCount) {
+    struct Uses {
+      double Accesses = 0, HLSaving = 0;
+    };
+    MapVector<ConstantInt *, Uses> Counts;
+    double Pressure = 0;
+    for (Function *F : Candidates) {
+      unsigned Uses = Bytes ? 1 : F->getNumUses();
+      for (BasicBlock &BB : *F) {
+        double Weight = Uses * Graph.Frequencies.relative(BB);
+        Pressure += Weight * wordPressureAtCalls(BB, G);
+        for (Instruction &I : BB) {
+          if (auto *A = absoluteByteAddress(I)) {
+            Counts[A].Accesses += Weight;
+            Counts[A].HLSaving += Weight * indirectHLSaving(I);
+          }
+        }
+      }
+    }
+    double HLSaving = StateScore[0];
+    for (unsigned Slot = 0;
+         Slot < std::min(NumPairs - 1, unsigned(BankAddressCount)); ++Slot) {
+      ConstantInt *Best = nullptr;
+      double BestSaving = 0;
+      for (auto [Address, Cost] : Counts) {
+        if (llvm::is_contained(Addresses, Address))
+          continue;
+        double Saving = Cost.Accesses * (Bytes ? 2 : 6);
+        if (!(Unavailable & 1) && Cost.HLSaving > HLSaving)
+          Saving += (Cost.HLSaving - HLSaving) / (Bytes ? 4 : 1);
+        if (Saving > BestSaving) {
+          Best = Address;
+          BestSaving = Saving;
+        }
+      }
+      // A constant needs one load and two exchanges. Occupying the last pair
+      // also exposes local words to a spill and reload in nested callers.
+      if (!Best ||
+          BestSaving <=
+              (Bytes ? 5u : 18u) + (Slot ? (Bytes ? 12u : 76u) * Pressure : 0))
+        break;
+      Addresses.push_back(Best);
+      HLSaving = std::max(HLSaving, Counts[Best].HLSaving);
+      Scores.push_back({Counts[Best].HLSaving, 0, 0});
+    }
+  }
+  auto Layout = chooseLayout(Scores, {2, 0, 1}, Unavailable);
+  auto LayoutText = encodeLayout(Layout);
   std::string AddressText;
   for (auto *A : Addresses) {
     if (!AddressText.empty())
@@ -711,8 +994,7 @@ bool Z80StatePromotion::promoteState(Module &M) {
     SmallVector<ReturnInst *, 8> Returns;
     CloneFunctionInto(N, F, Map, CloneFunctionChangeType::LocalChangesOnly,
                       Returns);
-    if (!Addresses.empty())
-      N->setCallingConv(CallingConv::Z80_BankState);
+    N->setCallingConv(CallingConv::Z80_BankState);
     N->addRetAttr(Attribute::InReg);
     for (unsigned I = F->arg_size(); I != Params.size(); ++I)
       N->addParamAttr(I, Attribute::InReg);
@@ -748,7 +1030,8 @@ bool Z80StatePromotion::promoteState(Module &M) {
         } else
           Exit.CreateStore(Result, &G);
       }
-    N->addFnAttr("z80-state-bank", Addresses.empty() ? "hl" : "bc");
+    N->addFnAttr("z80-state-bank", getZ80BankName(Layout.front()));
+    N->addFnAttr("z80-bank-layout", LayoutText);
     if (!Addresses.empty()) {
       N->addFnAttr("z80-bank-addresses", AddressText);
       auto &Values = AddressValues[N];
@@ -780,14 +1063,19 @@ bool Z80StatePromotion::promoteState(Module &M) {
   }
   for (Function *F : Protected)
     if (!Cached.contains(F)) {
-      F->addFnAttr("z80-preserve-state-bank", Addresses.empty() ? "hl" : "bc");
+      F->addFnAttr("z80-preserve-state-bank", getZ80BankName(Layout.front()));
+      F->addFnAttr("z80-bank-layout", LayoutText);
       if (!Addresses.empty())
         F->addFnAttr("z80-bank-addresses", AddressText);
     }
 
-  for (Function &F : M) {
-    if (Candidates.contains(&F))
-      continue;
+  Functions CallSites = Bodies;
+  for (Function *Callee : Candidates)
+    for (Function *Caller : Graph.Callers[Callee])
+      if (!Candidates.contains(Caller))
+        CallSites.insert(Caller);
+  for (Function *Caller : CallSites) {
+    Function &F = *Caller;
     auto *Slot = Slots.lookup(&F);
     for (Instruction &I : make_early_inc_range(instructions(F))) {
       auto *C = dyn_cast<CallInst>(&I);
@@ -849,7 +1137,7 @@ bool Z80StatePromotion::promoteState(Module &M) {
     if (InlineFunction(*C, IFI).isSuccess() && F->use_empty())
       F->eraseFromParent();
   }
-  specializeAddressRegions(M);
+  specializeAddressRegions(M, Bodies);
   return true;
 }
 

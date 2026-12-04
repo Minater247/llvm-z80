@@ -297,9 +297,6 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   // Retain equally cheap placements when spilling shortens an assigned range.
   DenseMap<Register, MCRegister> PreviousAssignments;
   SmallDenseSet<Register, 8> LoopCaches;
-  SmallDenseSet<Register, 16> StateValues;
-  bool HasStateBank = false;
-  bool HasBankAddresses = false;
   std::priority_queue<std::tuple<unsigned, double, Register>> Queue;
   unsigned RemainingStates = 0;
   bool OptSize = false;
@@ -348,10 +345,6 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
       enqueue(&LI);
     }
   }
-  void LRE_DidCloneVirtReg(Register New, Register Old) override {
-    if (StateValues.contains(Old))
-      StateValues.insert(New);
-  }
   Spiller &spiller() override { return *SpillerInstance; }
   void enqueueImpl(const LiveInterval *LI) override;
   const LiveInterval *dequeue() override {
@@ -372,12 +365,6 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
       Register R, const TargetRegisterClass *RC = nullptr) const {
     SmallVector<MCRegister, 12> Result;
     for (MCRegister P : RegClassInfo->getOrder(RC ? RC : MRI->getRegClass(R))) {
-      // Reserve the coordinated channel for state lifetimes. An unrelated
-      // local placement can otherwise force transfers at every nested call.
-      if (HasStateBank && !StateValues.contains(R) &&
-          (TRI->regsOverlap(P, HasBankAddresses ? Z80::BC_ALT : Z80::HL_ALT) ||
-           (HasBankAddresses && TRI->regsOverlap(P, Z80::HL_ALT))))
-        continue;
       if (!ST->hasIndexHalfRegs()) {
         if (Z80::I8RegClass.contains(P))
           continue;
@@ -2885,38 +2872,6 @@ bool Z80RegisterAllocator::runOnMachineFunction(MachineFunction &Func) {
       getAnalysis<LiveIntervalsWrapperPass>().getLIS(),
       getAnalysis<LiveRegMatrixWrapperLegacy>().getLRM(),
       getAnalysis<MachineRegisterClassInfoWrapperPass>().getRCI());
-  StateValues.clear();
-  HasStateBank = MF->getFunction().hasFnAttribute("z80-state-bank");
-  HasBankAddresses = MF->getFunction().hasFnAttribute("z80-bank-addresses");
-  if (HasStateBank) {
-    SmallVector<Register, 16> Work;
-    auto Add = [&](Register R) {
-      if (R.isVirtual() && StateValues.insert(R).second)
-        Work.push_back(R);
-    };
-    for (const auto &MBB : *MF)
-      for (const auto &MI : MBB)
-        if ((MI.isCopy() || MI.getOpcode() == Z80::BANK_KNOWN16) &&
-            !MI.getOperand(0).getSubReg() && !MI.getOperand(1).getSubReg()) {
-          if (MI.getOperand(0).getReg() == Z80::HL_ALT ||
-              (HasBankAddresses &&
-               Z80::ALT16RegClass.contains(MI.getOperand(0).getReg())))
-            Add(MI.getOperand(1).getReg());
-          if (MI.getOperand(1).getReg() == Z80::HL_ALT ||
-              (HasBankAddresses &&
-               Z80::ALT16RegClass.contains(MI.getOperand(1).getReg())))
-            Add(MI.getOperand(0).getReg());
-        }
-    while (!Work.empty()) {
-      Register R = Work.pop_back_val();
-      for (const auto &MO : MRI->reg_nodbg_operands(R)) {
-        const auto &MI = *MO.getParent();
-        if ((MI.isCopy() || MI.getOpcode() == Z80::BANK_KNOWN16) &&
-            !MI.getOperand(0).getSubReg() && !MI.getOperand(1).getSubReg())
-          Add(MI.getOperand(MO.isDef() ? 1 : 0).getReg());
-      }
-    }
-  }
   VirtRegAuxInfo VRAI(*MF, *LIS, *VRM, Loops, *MBFI,
                       &getAnalysis<ProfileSummaryInfoWrapperPass>().getPSI());
   VRAI.calculateSpillWeightsAndHints();

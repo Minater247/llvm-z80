@@ -55,6 +55,10 @@ public:
   const MCPhysReg *getCalleeSavedRegs(const MachineFunction *MF) const override;
   const uint32_t *getCallPreservedMask(const MachineFunction &MF,
                                        CallingConv::ID CC) const override;
+  /// Include the pairs preserved by a private callee's register layout.
+  const uint32_t *getCalleePreservedMask(const MachineFunction &MF,
+                                         CallingConv::ID CC,
+                                         const Function *Callee) const;
   const uint32_t *getNoPreservedMask() const override;
   ArrayRef<MCPhysReg>
   getIntraCallClobberedRegs(const MachineFunction *MF) const override;

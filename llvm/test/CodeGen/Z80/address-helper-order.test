@@ -1,0 +1,1 @@
+# RUN: %python %S/Inputs/address-helper-order.py llc %S/bank-addresses.ll
