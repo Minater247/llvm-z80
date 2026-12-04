@@ -1,0 +1,143 @@
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  define void @test_low() { ret void }
+  define void @test_high() { ret void }
+  define void @keep_a() { ret void }
+  define void @keep_pointer() { ret void }
+  define void @single_entry() { ret void }
+...
+---
+name: test_low
+tracksRegLiveness: true
+# CHECK-LABEL: name: test_low
+# CHECK: LD8am 12345, implicit-def $a
+# CHECK-NEXT: RRCA
+# CHECK-NEXT: JQCC %bb.2, 2
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $hl_alt
+    $hl_alt = BANK_LD16ri 12345
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2
+    liveins: $hl_alt
+    JQ %bb.2
+  bb.2:
+    successors: %bb.2, %bb.3
+    liveins: $hl_alt
+    BANK_BIT8pb $hl_alt, 0, implicit-def $f :: (volatile load (s8) from `ptr inttoptr (i16 12345 to ptr)`)
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.3
+  bb.3:
+
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: test_high
+tracksRegLiveness: true
+# CHECK-LABEL: name: test_high
+# CHECK: LD8am 12345, implicit-def $a
+# CHECK-NEXT: RLCA
+# CHECK-NEXT: JQCC %bb.2, 3
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $hl_alt
+    $hl_alt = BANK_LD16ri 12345
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2
+    liveins: $hl_alt
+    JQ %bb.2
+  bb.2:
+    successors: %bb.2, %bb.3
+    liveins: $hl_alt
+    BANK_BIT8pb $hl_alt, 7, implicit-def $f :: (volatile load (s8) from `ptr inttoptr (i16 12345 to ptr)`)
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.3
+  bb.3:
+
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: keep_a
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_a
+# CHECK: BIT8pb $hl
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $hl_alt
+    $hl_alt = BANK_LD16ri 12345
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2
+    liveins: $a, $hl_alt
+    JQ %bb.2
+  bb.2:
+    successors: %bb.2, %bb.3
+    liveins: $a, $hl_alt
+    BANK_BIT8pb $hl_alt, 0, implicit-def $f :: (volatile load (s8) from `ptr inttoptr (i16 12345 to ptr)`)
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.3
+  bb.3:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: keep_pointer
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_pointer
+# CHECK: BIT8pb $hl
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $hl_alt
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2
+    liveins: $hl_alt
+    JQ %bb.2
+  bb.2:
+    successors: %bb.2, %bb.3
+    liveins: $hl_alt
+    BANK_BIT8pb $hl_alt, 0, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.3
+  bb.3:
+
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: single_entry
+tracksRegLiveness: true
+# CHECK-LABEL: name: single_entry
+# CHECK: EXX16
+# CHECK: bb.1:
+# CHECK: BIT8pb $hl, 0
+# CHECK-NEXT: JQCC %bb.1, 1
+body: |
+  bb.0:
+    successors: %bb.1
+    $hl_alt = BANK_LD16ri 12345
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    liveins: $hl_alt
+    BANK_BIT8pb $hl_alt, 0, implicit-def $f :: (volatile load (s8) from `ptr inttoptr (i16 12345 to ptr)`)
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...

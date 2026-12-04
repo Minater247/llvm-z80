@@ -27,6 +27,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/MCDwarf.h"
@@ -72,6 +73,52 @@ MCRegister mainReg(MCRegister Alt) {
 bool switched(MCRegister R, const TargetRegisterInfo &TRI) {
   return TRI.regsOverlap(R, Z80::UBC) || TRI.regsOverlap(R, Z80::UDE) ||
          TRI.regsOverlap(R, Z80::UHL);
+}
+
+// A polling loop with several incoming edges cannot hoist a bank exchange
+// onto a single entry edge. An absolute load and rotate take 17 T-states
+// instead of 20 for BIT between two exchanges. Only carry describes the test.
+static bool lowerAbsolutePoll(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
+                              const TargetRegisterInfo &TRI) {
+  if (MBB.succ_size() != 2 || MBB.pred_size() < 3 || !MBB.isSuccessor(&MBB))
+    return false;
+  auto Test = MBB.getFirstNonDebugInstr();
+  if (Test == MBB.end() || Test->getOpcode() != Z80::BANK_BIT8pb ||
+      Test->getOperand(0).getReg() != Z80::HL_ALT || Test->isBundled())
+    return false;
+  int64_t Bit = Test->getOperand(1).getImm();
+  auto Br = std::next(Test);
+  if ((Bit != 0 && Bit != 7) || Br == MBB.end() ||
+      Br->getOpcode() != Z80::JQCC || Br->isBundled())
+    return false;
+  int64_t CC = Br->getOperand(1).getImm();
+  if (CC != Z80::COND_NZ && CC != Z80::COND_Z)
+    return false;
+  if (!llvm::all_of(make_range(std::next(Br), MBB.end()), [](const auto &MI) {
+        return MI.isDebugInstr() || MI.getOpcode() == Z80::JQ;
+      }))
+    return false;
+  LiveRegUnits Out(TRI);
+  Out.addLiveOuts(MBB);
+  if (!Out.available(Z80::A) || !Out.available(Z80::F))
+    return false;
+  if (!Test->hasOneMemOperand())
+    return false;
+  const MachineMemOperand &MMO = **Test->memoperands_begin();
+  auto *Ptr = dyn_cast_if_present<ConstantExpr>(MMO.getValue());
+  if (!Ptr || Ptr->getOpcode() != Instruction::IntToPtr ||
+      MMO.getAddrSpace() != 0 || MMO.getSize() != 1 || MMO.getOffset() != 0)
+    return false;
+  auto *Address = dyn_cast<ConstantInt>(Ptr->getOperand(0));
+  if (!Address || !Address->getType()->isIntegerTy(16))
+    return false;
+  BuildMI(MBB, Test, Test->getDebugLoc(), TII.get(Z80::LD8am))
+      .addImm(Address->getZExtValue())
+      .cloneMemRefs(*Test);
+  BuildMI(MBB, Test, Test->getDebugLoc(), TII.get(Bit ? Z80::RLCA : Z80::RRCA));
+  Br->getOperand(1).setImm(CC == Z80::COND_Z ? Z80::COND_NC : Z80::COND_C);
+  Test->eraseFromParent();
+  return true;
 }
 
 /// Group alternate-bank accesses and arithmetic into shared activations
@@ -125,6 +172,10 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
       }
   }
   bool Changed = false;
+  if (!Wide && !ST.hasEZ80Ops() &&
+      !MF.getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion())
+    for (auto &MBB : MF)
+      Changed |= lowerAbsolutePoll(MBB, TII, TRI);
   SmallPtrSet<MachineInstr *, 8> Entries, Exits;
   // Adjacent operations allocated to the alternate bank can share one
   // activation. Their operands already express residency, so grouping them
