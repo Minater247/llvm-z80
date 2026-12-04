@@ -1,4 +1,5 @@
 # RUN: llc -run-pass=z80-machine-late-opt -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=post-ra-pseudos -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=EXPAND
 --- |
   target triple = "z80"
   define void @zero_carry() { ret void }
@@ -20,6 +21,9 @@ body: |
 ...
 ---
 name: keep_flags
+# EXPAND-LABEL: name: keep_flags
+# EXPAND: $a = LD8ri 0
+# EXPAND-NEXT: ADC8ar
 tracksRegLiveness: true
 # CHECK-LABEL: name: keep_flags
 # CHECK: $a = LD8ri 0

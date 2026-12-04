@@ -1,9 +1,11 @@
 # RUN: llc -run-pass=z80-machine-late-opt -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=post-ra-pseudos -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=EXPAND
 --- |
   target triple = "ez80"
   define void @zero_dead_flags() { ret void }
   define void @ones_dead_flags() { ret void }
   define void @ones_live_flags() { ret void }
+  define void @zero_then_sub() { ret void }
 ...
 ---
 name: zero_dead_flags
@@ -33,14 +35,30 @@ body: |
 ...
 ---
 name: ones_live_flags
+# EXPAND-LABEL: name: ones_live_flags
+# EXPAND: $uhl = LD24ri -1
+# EXPAND-NEXT: RET24
 tracksRegLiveness: true
 # CHECK-LABEL: name: ones_live_flags
 # CHECK: SCF implicit-def $f
-# CHECK-NEXT: $uhl = LD24r_1
+# CHECK-NEXT: $uhl = LD24ri -1
 # CHECK-NEXT: RET24
 body: |
   bb.0:
     SCF implicit-def $f
     $uhl = LD24r_1
     RET24 implicit-def $spl, implicit $spl, implicit $uhl, implicit $f
+...
+---
+name: zero_then_sub
+tracksRegLiveness: true
+# CHECK-LABEL: name: zero_then_sub
+# CHECK: $uhl = LD24r0 implicit-def $f
+# CHECK: SBC24ao {{.*}}implicit killed $f
+body: |
+  bb.0:
+    liveins: $ubc
+    $uhl = LD24r0
+    Sub24ao $ubc, implicit-def $uhl, implicit-def dead $f, implicit $uhl
+    RET24 implicit-def $spl, implicit $spl, implicit $uhl
 ...

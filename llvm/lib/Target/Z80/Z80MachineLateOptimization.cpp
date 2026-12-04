@@ -791,10 +791,22 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
       }
       case Z80::LD24r0:
       case Z80::LD24r_1:
-        if (DstReg != Z80::UHL || !LiveUnits.available(Z80::F) ||
-            !(KnownFlagsMask & CarryFlag) ||
-            ((Opc == Z80::LD24r0) ^ !(KnownFlagsVal & CarryFlag)))
+        if (DstReg != Z80::UHL)
           break;
+        if (!LiveUnits.available(Z80::F)) {
+          MIB->setDesc(TII.get(Z80::LD24ri));
+          MIB.addImm(Opc == Z80::LD24r0 ? 0 : -1);
+          Changed = true;
+          break;
+        }
+        if (!(KnownFlagsMask & CarryFlag) ||
+            ((Opc == Z80::LD24r0) ^ !(KnownFlagsVal & CarryFlag))) {
+          // Expansion sets carry before subtracting UHL from itself. A later
+          // subtraction can reuse the resulting carry definition.
+          MIB.addReg(Z80::F, RegState::ImplicitDefine | RegState::Dead);
+          Changed = true;
+          break;
+        }
         LLVM_DEBUG(dbgs() << "Replacing: "; MIB->dump();
                    dbgs() << "     With: ");
         MIB->setDesc(TII.get(Z80::SBC24aa));

@@ -1746,7 +1746,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     MIB.addReg(Z80::A, RegState::Implicit | RegState::Undef);
     break;
   case Z80::LD8r0:
-    if (MI.getOperand(0).getReg() == Z80::A) {
+    if (MI.getOperand(0).getReg() == Z80::A &&
+        MI.definesRegister(Z80::F, &TRI)) {
       MI.setDesc(get(Z80::XOR8ar));
       MI.getOperand(0).setIsUse();
       MI.getOperand(0).setIsUndef();
@@ -1760,7 +1761,8 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     break;
   case Z80::LD24r0:
   case Z80::LD24r_1:
-    if (MI.getOperand(0).getReg() == Z80::UHL) {
+    if (MI.getOperand(0).getReg() == Z80::UHL &&
+        MI.definesRegister(Z80::F, &TRI)) {
       if (Opc == Z80::LD24r0)
         expandPostRAPseudo(*BuildMI(MBB, MI, DL, get(Z80::RCF)));
       else
