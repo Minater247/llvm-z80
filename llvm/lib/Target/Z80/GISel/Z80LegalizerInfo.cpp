@@ -106,6 +106,7 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
       .legalFor(LegalTypesWithOne);
 
   getActionDefinitionsBuilder(G_MERGE_VALUES)
+      .lowerFor({{s8, s1}})
       .legalForCartesianProduct(NotMin, NotMax)
       .clampScalar(0, *NotMin.begin(), *std::prev(NotMin.end()))
       .clampScalar(1, *NotMax.begin(), *std::prev(NotMax.end()));

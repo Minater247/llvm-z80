@@ -1,0 +1,21 @@
+# RUN: llc -mtriple=z80 -run-pass=legalizer -verify-machineinstrs %s -o - | FileCheck %s
+
+---
+name: pack_bits
+body: |
+  bb.0:
+    liveins: $a, $b
+    %0:_(s8) = COPY $a
+    %1:_(s8) = COPY $b
+    %2:_(s1) = G_TRUNC %0
+    %3:_(s1) = G_TRUNC %1
+    ; CHECK-LABEL: name: pack_bits
+    ; CHECK: G_AND
+    ; CHECK: G_SHL
+    ; CHECK: G_OR
+    ; CHECK-NOT: G_MERGE_VALUES
+    ; CHECK: RET16
+    %4:_(s8) = G_MERGE_VALUES %2, %3, %2, %3, %2, %3, %2, %3
+    $a = COPY %4
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
