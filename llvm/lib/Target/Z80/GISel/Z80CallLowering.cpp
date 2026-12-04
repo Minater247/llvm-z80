@@ -649,6 +649,9 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
     if (MachineInstr *MI = MRI.getVRegDef(Info.Callee.getReg())) {
       switch (MI->getOpcode()) {
       case TargetOpcode::COPY:
+        if (!MI->getOperand(1).getReg().isVirtual())
+          break;
+        [[fallthrough]];
       case TargetOpcode::G_GLOBAL_VALUE:
       case TargetOpcode::G_INTTOPTR:
       case TargetOpcode::G_CONSTANT:
