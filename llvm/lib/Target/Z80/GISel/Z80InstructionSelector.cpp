@@ -3534,7 +3534,13 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
   }
 
   if (CC == Z80::COND_INVALID) {
-    // Fallback to rotate/bit test
+    // BIT and the accumulator rotates test the low byte of a wider condition.
+    if (MRI.getType(CondReg).getSizeInBits() > 8) {
+      Register Byte = createGenericVirtualRegister(MRI, s8);
+      if (!selectTrunc(*MIB.buildTrunc(Byte, CondReg), MRI))
+        return Z80::COND_INVALID;
+      CondReg = Byte;
+    }
     const TargetRegisterClass *CondRC;
     switch (PreferredCC) {
     default:
@@ -3544,9 +3550,7 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
     case Z80::COND_P: {
       Register RegA = Z80::A;
       CondRC = selectRRegClass(CondReg, MRI);
-      auto CopyI = MIB.buildCopy(RegA, CondReg);
-      if (CondRC != &Z80::R8RegClass)
-        CopyI->getOperand(1).setSubReg(Z80::sub_low);
+      MIB.buildCopy(RegA, CondReg);
       MIB.buildInstr(Z80::CPL);
       if (!RBI.constrainGenericRegister(CondReg, *CondRC, MRI))
         return Z80::COND_INVALID;
@@ -3563,8 +3567,6 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
     case Z80::COND_PE: {
       CondRC = selectGRegClass(CondReg, MRI);
       auto BitI = MIB.buildInstr(Z80::BIT8gb, {}, {CondReg, int64_t(0)});
-      if (CondRC != &Z80::G8RegClass)
-        BitI->getOperand(0).setSubReg(Z80::sub_low);
       constrainSelectedInstRegOperands(*BitI, TII, TRI, RBI);
       CC = PreferredCC != Z80::COND_PE ? Z80::COND_NZ : Z80::COND_PE;
       break;
@@ -3574,8 +3576,6 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
     case Z80::COND_M: {
       CondRC = selectRRegClass(CondReg, MRI);
       auto RotateI = MIB.buildInstr(Z80::RRC8g, {s1}, {CondReg});
-      if (CondRC != &Z80::R8RegClass)
-        RotateI->getOperand(1).setSubReg(Z80::sub_low);
       constrainSelectedInstRegOperands(*RotateI, TII, TRI, RBI);
       CC = PreferredCC != Z80::COND_M ? Z80::COND_C : Z80::COND_M;
       break;
