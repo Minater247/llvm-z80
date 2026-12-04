@@ -124,7 +124,11 @@ static void getRegistersForValue(MachineFunction &MF,
 
   // Initialize NumRegs.
   unsigned NumRegs = 1;
-  if (OpInfo.ConstraintVT != MVT::Other)
+  // A target-specific physical output names the register carrying the result.
+  // The target converts its contents to the requested IR type after the asm.
+  bool CustomOutput = AssignedReg && OpInfo.Type == InlineAsm::isOutput &&
+                      OpInfo.ConstraintType == TargetLowering::C_Other;
+  if (OpInfo.ConstraintVT != MVT::Other && !CustomOutput)
     NumRegs =
         TLI.getNumRegisters(MF.getFunction().getContext(), OpInfo.ConstraintVT);
 
@@ -658,10 +662,9 @@ bool InlineAsmLowering::lowerInlineAsm(
 
       break;
     }
-    case TargetLowering::C_Immediate:
     case TargetLowering::C_Other:
-      LLVM_DEBUG(
-          dbgs() << "Cannot lower target specific output constraints yet\n");
+      break;
+    case TargetLowering::C_Immediate:
       return false;
     case TargetLowering::C_Memory:
       break; // Already handled.
@@ -672,6 +675,11 @@ bool InlineAsmLowering::lowerInlineAsm(
       return false;
     }
   }
+
+  for (auto [Op, Dst] : zip_equal(OutputOperands, ResRegs))
+    if (Op.ConstraintType == TargetLowering::C_Other &&
+        !lowerAsmOutputForConstraint(Op.ConstraintCode, Dst, MIRBuilder))
+      return false;
 
   return true;
 }
@@ -710,4 +718,9 @@ bool InlineAsmLowering::lowerAsmOperandForConstraint(
     }
     return false;
   }
+}
+
+bool InlineAsmLowering::lowerAsmOutputForConstraint(StringRef, Register,
+                                                    MachineIRBuilder &) const {
+  return false;
 }

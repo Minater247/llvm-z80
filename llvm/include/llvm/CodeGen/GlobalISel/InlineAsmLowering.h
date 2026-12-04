@@ -22,6 +22,7 @@ class CallBase;
 class MachineIRBuilder;
 class MachineOperand;
 class Register;
+class StringRef;
 class TargetLowering;
 class Value;
 
@@ -49,6 +50,11 @@ public:
                                             MachineIRBuilder &MIRBuilder) const;
 
 protected:
+  /// Emit the value of a target-specific output after the ordinary register
+  /// outputs have been copied. Return false for an unsupported constraint.
+  virtual bool lowerAsmOutputForConstraint(StringRef Constraint, Register Dst,
+                                           MachineIRBuilder &B) const;
+
   /// Getter for generic TargetLowering class.
   const TargetLowering *getTLI() const { return TLI; }
 

@@ -287,13 +287,13 @@ Z80TargetLowering::EmitLoweredSelect(MachineInstr &MI,
   int CCIdx;
   if (MI.getOpcode() == Z80::SetCC) {
     FalseReg = MRI.createVirtualRegister(&Z80::R8RegClass);
-    BuildMI(BB, DL, TII->get(Z80::LD8ri), FalseReg).addImm(0);
+    BuildMI(*BB, MI, DL, TII->get(Z80::LD8ri), FalseReg).addImm(0);
     TrueReg = MRI.createVirtualRegister(&Z80::R8RegClass);
-    BuildMI(BB, DL, TII->get(Z80::LD8ri), TrueReg).addImm(1);
+    BuildMI(*BB, MI, DL, TII->get(Z80::LD8ri), TrueReg).addImm(1);
     CCIdx = 1;
   } else {
-    FalseReg = MI.getOperand(1).getReg();
-    TrueReg = MI.getOperand(2).getReg();
+    TrueReg = MI.getOperand(1).getReg();
+    FalseReg = MI.getOperand(2).getReg();
     CCIdx = 3;
   }
 
@@ -322,6 +322,16 @@ Z80TargetLowering::EmitLoweredSelect(MachineInstr &MI,
   copy1MBB->splice(copy1MBB->begin(), BB,
                    std::next(MachineBasicBlock::iterator(MI)), BB->end());
   copy1MBB->transferSuccessorsAndUpdatePHIs(BB);
+  // The select consumes flags without changing them. A later select can
+  // therefore read the same comparison on either path through the diamond.
+  if (copy1MBB->computeRegisterLiveness(Subtarget.getRegisterInfo(), Z80::F,
+                                        copy1MBB->begin(), UINT_MAX) ==
+      MachineBasicBlock::LQR_Live) {
+    Register Flags = MRI.createVirtualRegister(&Z80::F8RegClass);
+    BuildMI(BB, DL, TII->get(TargetOpcode::COPY), Flags).addReg(Z80::F);
+    BuildMI(*copy1MBB, copy1MBB->begin(), DL, TII->get(TargetOpcode::COPY),
+            Z80::F).addReg(Flags);
+  }
   // Next, add the true and fallthrough blocks as its successors.
   BB->addSuccessor(copy0MBB);
   BB->addSuccessor(copy1MBB);
@@ -337,11 +347,11 @@ Z80TargetLowering::EmitLoweredSelect(MachineInstr &MI,
   BB->addSuccessor(copy1MBB);
 
   //  copy1MBB:
-  //   %Result = phi [ %FalseValue, copy0MBB ], [ %TrueValue, thisMBB ]
+  //   %Result = phi [ %TrueValue, thisMBB ], [ %FalseValue, copy0MBB ]
   //  ...
   BB = copy1MBB;
   BuildMI(*BB, BB->begin(), DL, TII->get(Z80::PHI), MI.getOperand(0).getReg())
-      .addReg(FalseReg).addMBB(thisMBB).addReg(TrueReg).addMBB(copy0MBB);
+      .addReg(TrueReg).addMBB(thisMBB).addReg(FalseReg).addMBB(copy0MBB);
 
   MI.eraseFromParent();   // The pseudo instruction is gone now.
   LLVM_DEBUG(F->dump());

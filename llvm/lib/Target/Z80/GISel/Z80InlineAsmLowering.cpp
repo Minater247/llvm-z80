@@ -70,3 +70,21 @@ bool Z80InlineAsmLowering::lowerAsmOperandForConstraint(
   return InlineAsmLowering::lowerAsmOperandForConstraint(Val, Constraint, Ops,
                                                          MIRBuilder);
 }
+
+bool Z80InlineAsmLowering::lowerAsmOutputForConstraint(
+    StringRef Constraint, Register Dst, MachineIRBuilder &B) const {
+  Z80::CondCode CC = Z80::parseConstraintCode(Constraint);
+  if (CC == Z80::COND_INVALID)
+    return false;
+  LLT Ty = B.getMRI()->getType(Dst);
+  if (!Ty.isScalar())
+    return false;
+  Register Bit = Ty == LLT::scalar(1)
+                     ? Dst
+                     : B.getMRI()->createGenericVirtualRegister(LLT::scalar(1));
+  B.buildInstr(Z80::SetCC, {Bit}, {int64_t(CC)});
+  B.getMRI()->setRegClass(Bit, &Z80::R8RegClass);
+  if (Bit != Dst)
+    B.buildZExt(Dst, Bit);
+  return true;
+}

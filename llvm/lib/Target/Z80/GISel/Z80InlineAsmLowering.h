@@ -25,11 +25,13 @@ class Z80TargetLowering;
 
 class Z80InlineAsmLowering : public InlineAsmLowering {
 public:
-    Z80InlineAsmLowering(const Z80TargetLowering &TLI);
+  Z80InlineAsmLowering(const Z80TargetLowering &TLI);
 
-    bool lowerAsmOperandForConstraint(Value *Val, StringRef Constraint,
-                                                                        std::vector<MachineOperand> &Ops,
-                                                                        MachineIRBuilder &MIRBuilder) const override;
+  bool lowerAsmOperandForConstraint(Value *Val, StringRef Constraint,
+                                    std::vector<MachineOperand> &Ops,
+                                    MachineIRBuilder &MIRBuilder) const override;
+  bool lowerAsmOutputForConstraint(StringRef Constraint, Register Dst,
+                                   MachineIRBuilder &B) const override;
 };
 
 } // end namespace llvm

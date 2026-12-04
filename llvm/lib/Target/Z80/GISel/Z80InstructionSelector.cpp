@@ -3449,12 +3449,20 @@ Z80InstructionSelector::foldSetCC(MachineInstr &I, MachineIRBuilder &MIB,
   if (MIB.getInsertPt()->getParent() != &MBB)
     return Z80::COND_INVALID;
 
-  for (MachineBasicBlock::iterator II = I, EI = MIB.getInsertPt(); II != EI; ++II) {
+  for (MachineBasicBlock::iterator II = I, EI = MIB.getInsertPt();
+       II != EI; ++II) {
     if (II == MBB.end())
       return Z80::COND_INVALID;
     switch (II->getOpcode()) {
     case Z80::SetCC:
       continue;
+    case TargetOpcode::G_ZEXT:
+      // A byte extends to a word with a zero high byte and two register
+      // copies. All three operations preserve the incoming flags.
+      if (MRI.getType(II->getOperand(1).getReg()) == LLT::scalar(8) &&
+          MRI.getType(II->getOperand(0).getReg()) == LLT::scalar(16))
+        continue;
+      break;
     }
     return Z80::COND_INVALID;
   }
@@ -4031,7 +4039,14 @@ bool Z80InstructionSelector::selectSetCond(unsigned ExtOpc, Register DstReg,
   MachineIRBuilder MIB(I);
   Z80::CondCode DirectCC =
       ExtOpc == TargetOpcode::G_ZEXT ? Z80::COND_NC : Z80::COND_C;
-  Z80::CondCode CC = foldCond(CondReg, MIB, MRI, DirectCC);
+  // Another output of the same instruction may still need the original
+  // carry. Both complementing carry and forming a mask with SBC change it.
+  auto After = std::next(MachineBasicBlock::iterator(I));
+  bool PreserveFlags =
+      I.getParent()->computeRegisterLiveness(&TRI, Z80::F, After) !=
+      MachineBasicBlock::LQR_Dead;
+  Z80::CondCode CC =
+      foldCond(CondReg, MIB, MRI, PreserveFlags ? Z80::COND_INVALID : DirectCC);
   if (CC == Z80::COND_INVALID)
     return false;
 
@@ -4040,7 +4055,7 @@ bool Z80InstructionSelector::selectSetCond(unsigned ExtOpc, Register DstReg,
     return true;
   }
 
-  if (CC != DirectCC) {
+  if (CC != DirectCC || PreserveFlags) {
     auto TrueI = MIB.buildInstr(
         SetOpc, {DstTy}, {int64_t(ExtOpc == TargetOpcode::G_ZEXT ? 1 : -1)});
     auto FalseI = MIB.buildInstr(SetOpc, {DstTy}, {int64_t(0)});
