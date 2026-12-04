@@ -1,0 +1,174 @@
+# RUN: llc -mtriple=z80 -run-pass=z80-branch-select -verify-machineinstrs %s -o - | FileCheck %s
+---
+name: nonzero
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $b
+    $b = DEC8r $b, implicit-def $f
+    JQCC %bb.0, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: nonzero
+# CHECK: DJNZ %bb.0, implicit-def $b, implicit $b
+...
+---
+name: inverted
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $b, $d
+    $b = DEC8r $b, implicit-def dead $f
+    $a = LD8gg $d
+    ADD8ai 7, implicit-def $a, implicit-def dead $f, implicit $a
+    $d = LD8gg $a
+    $a = LD8gg $b
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.0
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: inverted
+# CHECK: $d = LD8gg $a
+# CHECK-NEXT: DJNZ %bb.0
+# CHECK-NOT: JR %bb.1
+...
+---
+name: used_flags
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $b
+    $b = DEC8r $b, implicit-def $f
+    JQCC %bb.0, 0, implicit $f
+  bb.1:
+    liveins: $f
+    RET16 implicit-def $sps, implicit $sps, implicit $f
+# CHECK-LABEL: name: used_flags
+# CHECK: DEC8r
+# CHECK: JRCC
+...
+---
+name: used_accumulator
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $b
+    $b = DEC8r $b, implicit-def dead $f
+    $a = LD8gg $b
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.0, 0, implicit $f
+  bb.1:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+# CHECK-LABEL: name: used_accumulator
+# CHECK: DEC8r
+# CHECK: OR8aa
+# CHECK: JRCC
+...
+---
+name: intervening_counter_use
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $b
+    $b = DEC8r $b, implicit-def dead $f
+    $e = LD8gg $b
+    $a = LD8gg $b
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.0, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: intervening_counter_use
+# CHECK: DEC8r
+# CHECK: OR8aa
+# CHECK: JRCC
+...
+---
+name: other_counter
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $c
+    $c = DEC8r $c, implicit-def $f
+    JQCC %bb.0, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: other_counter
+# CHECK: DEC8r
+# CHECK: JRCC
+...
+---
+name: absolute_target
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $b
+    $b = DEC8r $b, implicit-def $f
+    JP16CC %bb.0, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: absolute_target
+# CHECK: DEC8r
+# CHECK: JP16CC
+...
+---
+name: aligned_target
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $b
+    $b = DEC8r $b, implicit-def $f
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+  bb.2 (align 256):
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: aligned_target
+# CHECK: DEC8r
+# CHECK-NEXT: JP16CC %bb.2
+...
+---
+name: split_exit
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    liveins: $b
+    $b = DEC8r $b, implicit-def $f
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.0
+  bb.1 (bbsections 1):
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: split_exit
+# CHECK: DJNZ %bb.0
+# CHECK-NEXT: JP16 %bb.1
+...
+---
+name: split_backedge
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $b
+    JQ %bb.1
+  bb.1 (bbsections 1):
+    successors: %bb.0, %bb.2
+    liveins: $b
+    $b = DEC8r $b, implicit-def $f
+    JQCC %bb.0, 0, implicit $f
+  bb.2 (bbsections 1):
+    RET16 implicit-def $sps, implicit $sps
+# CHECK-LABEL: name: split_backedge
+# CHECK: JP16 %bb.1
+# CHECK: DEC8r
+# CHECK-NEXT: JP16CC %bb.0
+...

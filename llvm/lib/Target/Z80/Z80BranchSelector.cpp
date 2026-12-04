@@ -23,6 +23,8 @@
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/LiveRegUnits.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 using namespace llvm;
 
 #define DEBUG_TYPE "z80-branch-select"
@@ -381,6 +383,92 @@ void Z80BranchSelector::getAnalysisUsage(AnalysisUsage &AU) const {
   MachineFunctionPass::getAnalysisUsage(AU);
 }
 
+// DJNZ leaves A and the flags untouched. Select it after branch relaxation
+// so its signed displacement is already known to fit.
+static bool foldCountedBranch(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
+                              const TargetRegisterInfo &TRI) {
+  auto Branch = MBB.getFirstTerminator();
+  if (Branch == MBB.end() || Branch == MBB.begin() || Branch->isBundled() ||
+      (Branch->getOpcode() != Z80::JRCC && Branch->getOpcode() != Z80::JP16CC &&
+       Branch->getOpcode() != Z80::JP24CC) ||
+      Branch->getNumOperands() != 3)
+    return false;
+  auto Cond = Branch->getOperand(1).getImm();
+  MachineInstr *Back = nullptr;
+  if (Cond == Z80::COND_Z) {
+    auto Next = std::next(Branch);
+    if (Next == MBB.end() || Next->isBundled() ||
+        Next->getOpcode() != Z80::JR || !Next->getOperand(0).isMBB() ||
+        Next->getOperand(0).getMBB()->getNumber() > MBB.getNumber() ||
+        !Branch->getOperand(0).isMBB() ||
+        (Branch->getOpcode() == Z80::JRCC &&
+         Branch->getOperand(0).getMBB()->getNumber() <= MBB.getNumber()))
+      return false;
+    // Moving the backedge earlier shortens a backward jump. A relative exit
+    // moves later and must still reach its destination.
+    Back = &*Next;
+  } else if (Cond != Z80::COND_NZ || Branch->getOpcode() != Z80::JRCC ||
+             !Branch->getOperand(0).isMBB()) {
+    return false;
+  }
+  for (const auto &Tail : make_range(std::next(Branch), MBB.end()))
+    if (!Tail.isDebugInstr() &&
+        ((Tail.getOpcode() != Z80::JR && Tail.getOpcode() != Z80::JP16 &&
+          Tail.getOpcode() != Z80::JP24) ||
+         Tail.isBundled() || Tail.getNumOperands() != 1))
+      return false;
+  auto I = std::prev(Branch);
+  MachineInstr *Test = nullptr, *Copy = nullptr;
+  if (I->getOpcode() == Z80::OR8aa && I->getNumOperands() == 2 &&
+      !I->isBundled() && I != MBB.begin()) {
+    Test = &*I--;
+    if (I->getOpcode() != Z80::LD8gg || I->isBundled() ||
+        I->getNumOperands() != 2 || I->getOperand(0).getReg() != Z80::A ||
+        I->getOperand(1).getReg() != Z80::B || I == MBB.begin())
+      return false;
+    Copy = &*I--;
+    // An independent update between the decrement and the zero test can
+    // overwrite the flags. Delay the decrement only across instructions
+    // that cannot observe the counter or consume its flags.
+    while (I->getOpcode() != Z80::DEC8r) {
+      if (I == MBB.begin() || I->isBundled() || I->isPosition() ||
+          I->isCall() || I->isInlineAsm() || I->hasUnmodeledSideEffects() ||
+          I->readsRegister(Z80::F, &TRI) || I->readsRegister(Z80::B, &TRI) ||
+          I->modifiesRegister(Z80::B, &TRI))
+        return false;
+      --I;
+    }
+  }
+  if (I->getOpcode() != Z80::DEC8r || I->isBundled() ||
+      I->getOperand(0).getReg() != Z80::B ||
+      I->getOperand(1).getReg() != Z80::B || I->getNumOperands() != 3)
+    return false;
+  LiveRegUnits Live(TRI);
+  Live.addLiveOuts(MBB);
+  if (!Live.available(Z80::F) || (Copy && !Live.available(Z80::A)))
+    return false;
+  BuildMI(MBB, Branch, Branch->getDebugLoc(), TII.get(Z80::DJNZ))
+      .add((Back ? Back : &*Branch)->getOperand(0));
+  if (Back) {
+    auto *Exit = Branch->getOperand(0).getMBB();
+    if (!MBB.isLayoutSuccessor(Exit) || !MBB.sameSection(Exit)) {
+      unsigned Opc = Branch->getOpcode() == Z80::JRCC     ? Z80::JR
+                     : Branch->getOpcode() == Z80::JP16CC ? Z80::JP16
+                                                          : Z80::JP24;
+      BuildMI(MBB, Branch, Branch->getDebugLoc(), TII.get(Opc))
+          .add(Branch->getOperand(0));
+    }
+    Back->eraseFromParent();
+  }
+  Branch->eraseFromParent();
+  I->eraseFromParent();
+  if (Test) {
+    Test->eraseFromParent();
+    Copy->eraseFromParent();
+  }
+  return true;
+}
+
 bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   auto &STI = MF.getSubtarget<Z80Subtarget>();
@@ -421,7 +509,8 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
         }
         LLVM_FALLTHROUGH;
       case Z80::JQ:
-        if (!MI.getOperand(0).isMBB()) {
+        if (!MI.getOperand(0).isMBB() ||
+            !MBB.sameSection(MI.getOperand(0).getMBB())) {
           makeBranchAbsolute(MI);
           break;
         }
@@ -484,6 +573,13 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
     }
     LLVM_DEBUG(dbgs() << printMBBReference(MBB) << ":\n");
     Tracker.addTarget(MBB);
+    // Shortening earlier instructions can increase the padding before this
+    // block. Bound it independently of the tentative branch encodings.
+    uint64_t Padding = MBB.getAlignment().value() - 1;
+    if (unsigned Max = MBB.getMaxBytesForAlignment())
+      Padding = std::min<uint64_t>(Padding, Max);
+    if (Padding)
+      Tracker.advance(std::min<uint64_t>(Padding, 1u << 8));
   }
   Tracker.freeze();
   LLVM_DEBUG(dbgs() << '\n'; Tracker.dump());
@@ -535,6 +631,9 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
       makeBranchRelative(*Branch);
 
   Tracker.done();
+  if (MF.getRegInfo().tracksLiveness())
+    for (MachineBasicBlock &MBB : MF)
+      Changed |= foldCountedBranch(MBB, TII, *STI.getRegisterInfo());
   return Changed;
 }
 
