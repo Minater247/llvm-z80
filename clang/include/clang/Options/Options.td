@@ -7348,6 +7348,12 @@ def mdynamic_no_pic : Joined<["-"], "mdynamic-no-pic">, Group<m_Group>;
 
 // Z80 execution-environment policy. The alternate bank may belong to the OS.
 let Flags = [TargetSpecific] in {
+def minterrupt_abi_EQ : Joined<["-"], "minterrupt-abi=">, Group<m_Group>,
+  Flags<[TargetSpecific, LinkOption]>, Values<"default,whole-program">,
+  MetaVarName<"<value>">,
+  HelpText<"Select the Z80/eZ80 interrupt ABI at final LTO link. "
+           "The whole-program ABI permits foreground code and interrupt "
+           "handlers owned by the image to share register state.">;
 def mexpnoints : Flag<["-"], "mexpnoints">, Group<m_Group>,
   HelpText<"Promise that no interrupts occur during Z80/eZ80 code execution">;
 def mno_expnoints : Flag<["-"], "mno-expnoints">, Group<m_Group>,

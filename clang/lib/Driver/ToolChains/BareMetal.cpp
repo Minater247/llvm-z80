@@ -232,6 +232,14 @@ static void addMultilibsFilePaths(const Driver &D, const MultilibSet &Multilibs,
 BareMetal::BareMetal(const Driver &D, const llvm::Triple &Triple,
                      const ArgList &Args)
     : Generic_ELF(D, Triple, Args) {
+  if (Triple.getArch() == llvm::Triple::z80 ||
+      Triple.getArch() == llvm::Triple::ez80) {
+    if (const Arg *A = Args.getLastArg(options::OPT_minterrupt_abi_EQ)) {
+      StringRef ABI = A->getValue();
+      if (ABI != "default" && ABI != "whole-program")
+        D.Diag(diag::err_drv_invalid_value) << A->getAsString(Args) << ABI;
+    }
+  }
   IsGCCInstallationValid = initGCCInstallation(Triple, Args);
   std::string ComputedSysRoot = computeSysRoot();
   if (IsGCCInstallationValid) {
@@ -580,6 +588,11 @@ void baremetal::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     D.Diag(diag::err_target_unknown_triple) << Triple.str();
     return;
   }
+
+  if (Arch == llvm::Triple::z80 || Arch == llvm::Triple::ez80)
+    if (const Arg *A = Args.getLastArg(options::OPT_minterrupt_abi_EQ))
+      CmdArgs.push_back(
+          Args.MakeArgString(Twine("--z80-interrupt-abi=") + A->getValue()));
 
   if (Triple.isLoongArch() || Triple.isRISCV()) {
     CmdArgs.push_back("-X");

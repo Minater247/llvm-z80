@@ -30,6 +30,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/MCDwarf.h"
+#include "llvm/Target/TargetMachine.h"
 
 using namespace llvm;
 #define DEBUG_TYPE "z80-bank-regions"
@@ -284,8 +285,17 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
                   Exit.addReg(R, RegState::Implicit);
           }
       }
-      auto Enter = BuildMI(MF.front(), MF.front().begin(), DebugLoc(),
-                           TII.get(Z80::EXX16));
+      auto &Entry = MF.front();
+      auto Insert = Entry.begin();
+      // An interrupt before a leading DI must see the incoming bank. The
+      // link selects the interrupt ABI independently of function features.
+      if (MF.getTarget().getMCSubtargetInfo().hasFeature(
+              Z80::FeatureWholeProgramInterruptABI)) {
+        auto First = Entry.SkipPHIsLabelsAndDebug(Insert);
+        if (First != Entry.end() && First->getOpcode() == Z80::DI)
+          Insert = std::next(First);
+      }
+      auto Enter = BuildMI(Entry, Insert, DebugLoc(), TII.get(Z80::EXX16));
       for (auto &MO : Enter->operands())
         if (MO.isReg() && MO.isUse())
           MO.setIsUndef(true);

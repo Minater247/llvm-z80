@@ -31,6 +31,9 @@ def FeatureIdxHalf : SubtargetFeature<"idxhalf", "HasIdxHalfRegs", "true",
 // This is an environment permission, not an instruction-set capability.
 def FeatureAlternateRegs : SubtargetFeature<"alternate-regs",
     "UseAlternateRegs", "true", "Allow compiler use of the alternate register bank">;
+def FeatureWholeProgramInterruptABI : SubtargetFeature<"whole-program-interrupt-abi",
+    "WholeProgramInterruptABI", "true",
+    "Allow a private register convention between foreground and interrupt code">;
 def FeatureExpNoInts : SubtargetFeature<"expnoints", "ExpectNoInterrupts", "true",
     "Promise no interrupts, permitting SP to be used as a data cursor">;
 def FeatureSli     : SubtargetFeature<"sli", "HasSliOp", "true",

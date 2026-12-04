@@ -670,6 +670,8 @@ defm lto_validate_all_vtables_have_type_infos: BB<"lto-validate-all-vtables-have
 defm lto_whole_program_visibility: BB<"lto-whole-program-visibility",
   "Asserts that the LTO link has whole program visibility",
   "Asserts that the LTO link does not have whole program visibility">;
+def z80_interrupt_abi: JJ<"z80-interrupt-abi=">, Values<"default,whole-program">,
+  HelpText<"Select the interrupt register convention for a Z80 LTO image">;
 def disable_verify: F<"disable-verify">;
 defm mllvm: Eq<"mllvm", "Additional arguments to forward to LLVM's option processing">;
 def opt_remarks_filename: Separate<["--"], "opt-remarks-filename">,

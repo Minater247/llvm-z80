@@ -115,6 +115,8 @@ static lto::Config createConfig(Ctx &ctx) {
   c.OptLevel = ctx.arg.ltoo;
   c.CPU = getCPUStr(ctx.arg.libraryOptions);
   c.MAttrs = getMAttrs(ctx.arg.libraryOptions);
+  if (ctx.arg.z80InterruptABI == "whole-program")
+    c.MAttrs.emplace_back("+whole-program-interrupt-abi");
   c.CGOptLevel = ctx.arg.ltoCgo;
 
   c.PTO.LoopVectorization = c.OptLevel > 1;

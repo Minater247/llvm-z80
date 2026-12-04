@@ -65,6 +65,7 @@ class Z80Subtarget final : public Z80GenSubtargetInfo {
 
 	/// Alternate registers are OS-owned unless explicitly made available.
 	bool UseAlternateRegs = false;
+	bool WholeProgramInterruptABI = false;
 
 	/// The environment guarantees that maskable interrupts and NMI cannot occur.
 	bool ExpectNoInterrupts = false;

@@ -310,6 +310,13 @@ static void initLLVM() {
 // Some command line options or some combinations of them are not allowed.
 // This function checks for such errors.
 static void checkOptions(Ctx &ctx) {
+  if (!ctx.arg.z80InterruptABI.empty() && ctx.arg.emachine != EM_Z80)
+    ErrAlways(ctx) << "--z80-interrupt-abi is only supported on Z80 targets";
+  if (ctx.arg.z80InterruptABI == "whole-program" &&
+      (ctx.arg.relocatable || ctx.arg.shared))
+    ErrAlways(ctx) << "--z80-interrupt-abi=whole-program requires a final "
+                      "executable link";
+
   // The MIPS ABI as of 2016 does not support the GNU-style symbol lookup
   // table which is a relatively new feature.
   if (ctx.arg.emachine == EM_MIPS && ctx.arg.gnuHash)
@@ -1849,6 +1856,13 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
       ErrAlways(ctx) << errPrefix << pat.takeError() << ": " << kv.first;
   }
 
+  if (auto *arg = args.getLastArg(OPT_z80_interrupt_abi)) {
+    ctx.arg.z80InterruptABI = arg->getValue();
+    if (ctx.arg.z80InterruptABI != "default" &&
+        ctx.arg.z80InterruptABI != "whole-program")
+      ErrAlways(ctx) << "unknown Z80 interrupt ABI: " << arg->getValue();
+  }
+
   // Parse LTO options.
   if (auto *arg = args.getLastArg(OPT_plugin_opt_mcpu_eq))
     parseClangOption(ctx, ctx.saver.save("-mcpu=" + StringRef(arg->getValue())),
@@ -2790,6 +2804,11 @@ void elf::markBuffersAsDontNeed(Ctx &ctx, bool skipLinkedOutput) {
 template <class ELFT>
 void LinkerDriver::compileBitcodeFiles(bool skipLinkedOutput) {
   llvm::TimeTraceScope timeScope("LTO");
+
+  if (ctx.arg.z80InterruptABI == "whole-program" && ctx.bitcodeFiles.empty()) {
+    ErrAlways(ctx) << "--z80-interrupt-abi=whole-program requires an LTO input";
+    return;
+  }
 
   // Collect the bitcode library functions that are not safe to call because
   // they were not yet brought in the link. (Such symbols are lazy.)
