@@ -900,6 +900,24 @@ Z80LegalizerInfo::legalizeCompare(LegalizerHelper &Helper,
   assert(MRI.getType(DstReg) == LLT::scalar(1) && !OpTy.isVector() &&
          MRI.getType(RHSReg) == OpTy && "Unexpected type");
 
+  if (MI.getOpcode() == G_ICMP && (OpSize == 32 || OpSize == 64)) {
+    auto RHS = getIConstantVRegValWithLookThrough(RHSReg, MRI);
+    if (RHS && ((RHS->Value.isZero() &&
+                 (Pred == CmpInst::ICMP_SLT || Pred == CmpInst::ICMP_SGE)) ||
+                (RHS->Value.isAllOnes() &&
+                 (Pred == CmpInst::ICMP_SGT || Pred == CmpInst::ICMP_SLE)))) {
+      LLT Byte = LLT::scalar(8);
+      auto Bytes = MIRBuilder.buildUnmerge(Byte, LHSReg);
+      auto BytePred = Pred == CmpInst::ICMP_SLT || Pred == CmpInst::ICMP_SLE
+                          ? CmpInst::ICMP_SLT
+                          : CmpInst::ICMP_SGE;
+      MIRBuilder.buildICmp(BytePred, DstReg, Bytes.getReg(OpSize / 8 - 1),
+                           MIRBuilder.buildConstant(Byte, 0));
+      MI.eraseFromParent();
+      return LegalizerHelper::Legalized;
+    }
+  }
+
   if (MI.getOpcode() == G_ICMP && OpSize == 32 &&
       (Pred == CmpInst::ICMP_EQ || Pred == CmpInst::ICMP_NE) &&
       getIConstantVRegVal(RHSReg, MRI)) {
