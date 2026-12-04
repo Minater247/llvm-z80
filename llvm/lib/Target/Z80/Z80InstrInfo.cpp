@@ -19,6 +19,7 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineInstrBundle.h"
+#include "llvm/CodeGen/MachineOutliner.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
@@ -2896,4 +2897,93 @@ Z80InstrInfo::foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
   auto MOs = LoadMI.explicit_uses();
   return foldMemoryOperandImpl(MF, MI, Ops[0], {MOs.begin(), MOs.end()},
                                InsertPt);
+}
+
+bool Z80InstrInfo::shouldOutlineFromFunctionByDefault(MachineFunction &MF) const {
+  return MF.getFunction().hasMinSize();
+}
+
+bool Z80InstrInfo::isFunctionSafeToOutlineFrom(
+    MachineFunction &MF, bool OutlineFromLinkOnceODRs) const {
+  // A call or jump after EI would consume the one-instruction delay before
+  // maskable interrupts can be accepted, even across a fallthrough boundary.
+  for (const MachineBasicBlock &MBB : MF)
+    if (llvm::any_of(MBB, [](const MachineInstr &MI) {
+          return MI.getOpcode() == Z80::EI;
+        }))
+      return false;
+  const Function &F = MF.getFunction();
+  return !F.hasFnAttribute(Attribute::Naked) &&
+         !F.hasFnAttribute("interrupt") && !MF.needsFrameMoves() &&
+         !MF.getFrameInfo().hasOpaqueSPAdjustment() &&
+         TargetInstrInfo::isFunctionSafeToOutlineFrom(MF,
+                                                      OutlineFromLinkOnceODRs);
+}
+
+outliner::InstrType
+Z80InstrInfo::getOutliningTypeImpl(const MachineModuleInfo &,
+                                   MachineBasicBlock::iterator &It,
+                                   unsigned) const {
+  const MachineInstr &MI = *It;
+  if (MI.isBundled() || MI.getFlag(MachineInstr::FrameSetup))
+    return outliner::InstrType::Illegal;
+  if (MI.getOpcode() == (Subtarget.is24Bit() ? Z80::RET24 : Z80::RET16))
+    return outliner::InstrType::LegalTerminator;
+  if (MI.isPseudo() || MI.isTerminator() || MI.isCall() ||
+      MI.hasUnmodeledSideEffects())
+    return outliner::InstrType::Illegal;
+  return outliner::InstrType::Legal;
+}
+
+std::optional<std::unique_ptr<outliner::OutlinedFunction>>
+Z80InstrInfo::getOutliningCandidateInfo(
+    const MachineModuleInfo &, std::vector<outliner::Candidate> &Candidates,
+    unsigned MinRepeats) const {
+  auto &ST = Candidates.front().getMF()->getSubtarget<Z80Subtarget>();
+  llvm::erase_if(Candidates, [&](outliner::Candidate &C) {
+    return &C.getMF()->getSubtarget() != &ST;
+  });
+  if (Candidates.size() < MinRepeats)
+    return std::nullopt;
+  auto &Sequence = Candidates.front();
+  bool Tail = Sequence.back().isReturn();
+  unsigned Bytes = 0;
+  for (const auto &MI : Sequence) {
+    if (MI.isMetaInstruction())
+      continue;
+    // A jump into a shared epilogue preserves the caller's stack layout.
+    // A call puts its own return address on top of that stack.
+    if (!Tail &&
+        (MI.getFlag(MachineInstr::FrameDestroy) ||
+         MI.readsRegister(Z80::SPS, &RI) ||
+         MI.modifiesRegister(Z80::SPS, &RI) ||
+         MI.readsRegister(Z80::SPL, &RI) || MI.modifiesRegister(Z80::SPL, &RI)))
+      return std::nullopt;
+    Bytes += getInstSizeInBytes(MI);
+  }
+  for (auto &C : Candidates)
+    C.setCallInfo(Tail, ST.is24Bit() ? 4 : 3);
+  return std::make_unique<outliner::OutlinedFunction>(Candidates, Bytes,
+                                                      Tail ? 0 : 1, Tail);
+}
+
+void Z80InstrInfo::buildOutlinedFrame(
+    MachineBasicBlock &MBB, MachineFunction &MF,
+    const outliner::OutlinedFunction &OF) const {
+  if (OF.FrameConstructionID)
+    return;
+  bool Is24 = MF.getSubtarget<Z80Subtarget>().is24Bit();
+  BuildMI(MBB, MBB.end(), DebugLoc(), get(Is24 ? Z80::RET24 : Z80::RET16));
+}
+
+MachineBasicBlock::iterator Z80InstrInfo::insertOutlinedCall(
+    Module &, MachineBasicBlock &MBB, MachineBasicBlock::iterator &It,
+    MachineFunction &MF, outliner::Candidate &C) const {
+  bool Is24 = MF.getSubtarget<Z80Subtarget>().is24Bit();
+  unsigned Opc = C.CallConstructionID ? (Is24 ? Z80::JP24 : Z80::JP16)
+                                      : (Is24 ? Z80::CALL24 : Z80::CALL16);
+  It = BuildMI(MBB, It, DebugLoc(), get(Opc))
+           .addGlobalAddress(&MF.getFunction())
+           .getInstr();
+  return It;
 }

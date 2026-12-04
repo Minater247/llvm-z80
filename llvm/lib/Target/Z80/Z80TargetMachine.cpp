@@ -140,6 +140,7 @@ Z80TargetMachine::Z80TargetMachine(const Target &T, const Triple &TT,
                                getEffectiveCodeModel(CM, CodeModel::Small), OL),
       TLOF(std::make_unique<Z80ELFTargetObjectFile>()) {
   initAsmInfo();
+  setMachineOutliner(true);
 
   setGlobalISel(true);
   setGlobalISelAbort(GlobalISelAbortMode::Enable);
@@ -200,6 +201,7 @@ public:
   FunctionPass *createTargetRegisterAllocator(bool Optimized) override;
   void addRegAssignAndRewriteOptimized() override;
   void addMachineLateOptimization() override;
+  void addPreEmitPass() override;
   void addPreEmitPass2() override;
   void addPostRewrite() override;
 
@@ -306,12 +308,16 @@ void Z80PassConfig::addMachineLateOptimization() {
   addPass(createZ80IncrementalLoadingPass());
 }
 
-void Z80PassConfig::addPreEmitPass2() {
-  TargetPassConfig::addPreEmitPass2();
+void Z80PassConfig::addPreEmitPass() {
+  TargetPassConfig::addPreEmitPass();
   addPass(createZ80DanglingRegPass());
   addPass(createZ80ExIncOptPass());
   addPass(createZ80BankRegionAllocator());
   addPass(createZ80LateCopyPropagation());
+}
+
+void Z80PassConfig::addPreEmitPass2() {
+  TargetPassConfig::addPreEmitPass2();
   addPass(createZ80StackStream());
   addPass(createZ80BranchSelectorPass());
 }
