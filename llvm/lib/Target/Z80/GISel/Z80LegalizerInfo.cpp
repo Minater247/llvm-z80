@@ -15,6 +15,7 @@
 #include "Z80MachineFunctionInfo.h"
 #include "Z80Subtarget.h"
 #include "Z80TargetMachine.h"
+#include "llvm/Analysis/LibcallLoweringInfo.h"
 #include "llvm/CodeGen/GlobalISel/CallLowering.h"
 #include "llvm/CodeGen/GlobalISel/GenericMachineInstrs.h"
 #include "llvm/CodeGen/GlobalISel/LegalizerHelper.h"
@@ -555,13 +556,18 @@ Z80LegalizerInfo::legalizeAddSub(LegalizerHelper &Helper, MachineInstr &MI,
     default:
       llvm_unreachable("Unexpected type");
     }
+    const auto *Libcalls = Helper.getLibcallLoweringInfo();
+    if (LegalSize &&
+        (!Libcalls || Libcalls->getLibcallImpl(Libcall) == RTLIB::Unsupported))
+      return LegalizerHelper::Legalized;
     Type *Ty = IntegerType::get(Ctx, Size);
     CallLowering::ArgInfo ResultInfo({DstReg}, Ty, 0);
     SmallVector<CallLowering::ArgInfo, 1> ArgInfos;
     ArgInfos.emplace_back(ArrayRef<Register>{LHSReg}, Ty, 0);
     auto Result =
         Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
-    MI.eraseFromParent();
+    if (Result == LegalizerHelper::Legalized)
+      MI.eraseFromParent();
     return Result;
   }
   if (LegalSize)
@@ -645,7 +651,8 @@ Z80LegalizerInfo::legalizeBitwise(LegalizerHelper &Helper, MachineInstr &MI,
     ArgInfos.emplace_back(ArrayRef<Register>{LHSReg}, Ty, 0);
     auto Result =
         Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
-    MI.eraseFromParent();
+    if (Result == LegalizerHelper::Legalized)
+      MI.eraseFromParent();
     return Result;
   }
   if (MI.getOpcode() == G_PTRMASK) {
@@ -667,7 +674,8 @@ Z80LegalizerInfo::legalizeBitwise(LegalizerHelper &Helper, MachineInstr &MI,
                 1);
     auto Result =
         Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
-    MI.eraseFromParent();
+    if (Result == LegalizerHelper::Legalized)
+      MI.eraseFromParent();
     return Result;
   }
   return Helper.libcall(MI, LocObserver);
@@ -1242,7 +1250,8 @@ Z80LegalizerInfo::legalizeCtlz(LegalizerHelper &Helper, MachineInstr &MI,
                         IntegerType::get(Ctx, SrcSize), 0);
   auto Result =
       Helper.createLibcall(Libcall, ResultInfo, ArgInfos, LocObserver, &MI);
-  MI.eraseFromParent();
+  if (Result == LegalizerHelper::Legalized)
+    MI.eraseFromParent();
   return Result;
 }
 
@@ -1529,7 +1538,8 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
   }
   MOI->setReg(LenReg);
   auto Result = Helper.createMemLibcall(MRI, MI, LocObserver);
-  MI.eraseFromParent();
+  if (Result == LegalizerHelper::Legalized)
+    MI.eraseFromParent();
   return Result;
 }
 
