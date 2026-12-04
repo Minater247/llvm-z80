@@ -15,6 +15,7 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80InstrInfo.h"
 #include "Z80Subtarget.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/CodeGen/GlobalISel/CSEInfo.h"
 #include "llvm/CodeGen/GlobalISel/Combiner.h"
 #include "llvm/CodeGen/GlobalISel/CombinerHelper.h"
@@ -77,7 +78,7 @@ static void applyFlipSetCCCond(MachineInstr &MI, MachineIRBuilder &Builder,
                                MachineInstr &SetCCMI);
 
 static bool matchCombineLoadStore(MachineInstr &LoadMI,
-                                  MachineRegisterInfo &MRI);
+                                  MachineRegisterInfo &MRI, AAResults &AA);
 static void applyCombineLoadStore(MachineInstr &LoadMI,
                                   MachineRegisterInfo &MRI,
                                   MachineIRBuilder &Builder,
@@ -102,6 +103,7 @@ static bool combineByteRemainder(MachineInstr &MI, MachineIRBuilder &Builder,
 
 class Z80PreLegalizerCombinerImpl : public Combiner {
 protected:
+  AAResults &AA;
   const CombinerHelper Helper;
   const Z80PreLegalizerCombinerImplRuleConfig &RuleConfig;
   const Z80Subtarget &STI;
@@ -112,7 +114,7 @@ public:
       GISelValueTracking &VT, GISelCSEInfo *CSEInfo,
       const Z80PreLegalizerCombinerImplRuleConfig &RuleConfig,
       const Z80Subtarget &STI, MachineDominatorTree *MDT,
-      const LegalizerInfo *LI);
+      const LegalizerInfo *LI, AAResults &AA);
 
   static const char *getName() { return "Z80PreLegalizerCombiner"; }
 
@@ -134,8 +136,9 @@ Z80PreLegalizerCombinerImpl::Z80PreLegalizerCombinerImpl(
     MachineFunction &MF, CombinerInfo &CInfo, const TargetPassConfig *TPC,
     GISelValueTracking &VT, GISelCSEInfo *CSEInfo,
     const Z80PreLegalizerCombinerImplRuleConfig &RuleConfig,
-    const Z80Subtarget &STI, MachineDominatorTree *MDT, const LegalizerInfo *LI)
-    : Combiner(MF, CInfo, &VT, CSEInfo),
+    const Z80Subtarget &STI, MachineDominatorTree *MDT, const LegalizerInfo *LI,
+    AAResults &AA)
+    : Combiner(MF, CInfo, &VT, CSEInfo), AA(AA),
       Helper(Observer, B, /*IsPreLegalize*/ true, &VT, MDT, LI),
       RuleConfig(RuleConfig), STI(STI),
 #define GET_GICOMBINER_CONSTRUCTOR_INITS
@@ -697,19 +700,27 @@ static void applyFlipSetCCCond(MachineInstr &MI, MachineIRBuilder &Builder,
 }
 
 static bool matchCombineLoadStore(MachineInstr &LoadMI,
-                                  MachineRegisterInfo &MRI) {
+                                  MachineRegisterInfo &MRI, AAResults &AA) {
   MachineBasicBlock &MBB = *LoadMI.getParent();
-  auto It = LoadMI.getIterator();
+  auto It = std::next(LoadMI.getIterator());
   if (It == MBB.end())
     return false;
-  MachineInstr &StoreMI = *std::next(It);
+  MachineInstr &StoreMI = *It;
   if (StoreMI.getOpcode() != TargetOpcode::G_STORE)
     return false;
   Register Reg = LoadMI.getOperand(0).getReg();
-  if (StoreMI.getOperand(0).getReg() != Reg)
+  if (StoreMI.getOperand(0).getReg() != Reg || !MRI.hasOneNonDBGUse(Reg))
     return false;
   LLT RegTy = MRI.getType(Reg);
-  return RegTy.getSizeInBytes() >= 2;
+  if (!LoadMI.hasOneMemOperand() || !StoreMI.hasOneMemOperand())
+    return false;
+  const auto *Load = *LoadMI.memoperands_begin();
+  const auto *Store = *StoreMI.memoperands_begin();
+  // A memcpy may interleave the reads and writes of an overlapping word.
+  return RegTy.getSizeInBytes() >= 2 && Load->getMemoryType() == RegTy &&
+         Store->getMemoryType() == RegTy && Load->isUnordered() &&
+         Store->isUnordered() && !Load->isAtomic() && !Store->isAtomic() &&
+         !LoadMI.mayAlias(&AA, StoreMI, /*UseTBAA=*/false);
 }
 
 static void applyCombineLoadStore(MachineInstr &LoadMI,
@@ -754,6 +765,7 @@ private:
 
 void Z80PreLegalizerCombiner::getAnalysisUsage(AnalysisUsage &AU) const {
   AU.addRequired<TargetPassConfig>();
+  AU.addRequired<AAResultsWrapperPass>();
   AU.setPreservesCFG();
   getSelectionDAGFallbackAnalysisUsage(AU);
   AU.addRequired<GISelValueTrackingAnalysisLegacy>();
@@ -1070,9 +1082,10 @@ bool Z80PreLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
   CInfo.ObserverLvl = CombinerInfo::ObserverLevel::SinglePass;
   CInfo.EnableFullDCE = true;
 
+  auto &AA = getAnalysis<AAResultsWrapperPass>().getAAResults();
   Z80PreLegalizerCombinerImpl Impl(MF, CInfo, &TPC, *VT,
                                    /*CSEInfo*/ nullptr, RuleConfig, ST, MDT,
-                                   LI);
+                                   LI, AA);
   Changed |= Impl.combineMachineInstrs();
   // Local folding first exposes existing byte address arithmetic. Narrow the
   // remaining value graph afterwards, preserving those canonical forms and
@@ -1092,6 +1105,7 @@ INITIALIZE_PASS_BEGIN(Z80PreLegalizerCombiner, DEBUG_TYPE,
                       "Combine Z80 machine instrs before legalization", false,
                       false)
 INITIALIZE_PASS_DEPENDENCY(TargetPassConfig)
+INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(GISelValueTrackingAnalysisLegacy)
 INITIALIZE_PASS_END(Z80PreLegalizerCombiner, DEBUG_TYPE,
                     "Combine Z80 machine instrs before legalization", false,
