@@ -71,43 +71,47 @@ static void useByteAddress(MachineInstr &MI, Register Pointer) {
 /// Offer a shared pointer for repeated absolute accumulator accesses.
 /// Memory operations retain their position and metadata. Allocation can keep
 /// the pointer in either bank or rematerialize its direct-address accesses.
-static bool shareAbsoluteByteAddresses(MachineFunction &MF) {
+static bool
+shareAbsoluteByteAddresses(MachineFunction &MF,
+                           std::optional<MachineDominatorTree> &Dominators) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
-  if (!ST.useAlternateRegs() || !ST.is16Bit() || ST.hasEZ80Ops())
+  if (!ST.is16Bit() || ST.hasEZ80Ops() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked))
     return false;
-  if (MF.getFunction().getCallingConv() != CallingConv::Z80_BankState)
-    return false;
-  for (const auto &MBB : MF)
-    for (const auto &MI : MBB)
-      if (MI.isCall() || MI.isInlineAsm())
-        return false;
   MapVector<int64_t, SmallVector<MachineInstr *, 8>> Accesses;
   for (auto &MBB : MF)
-    for (auto &MI : MBB)
+    for (auto &MI : MBB) {
+      if (MI.isCall() || MI.isInlineAsm())
+        return false;
       if ((MI.getOpcode() == Z80::LD8am || MI.getOpcode() == Z80::LD8ma) &&
           !MI.isBundled() && MI.getOperand(0).isImm())
         Accesses[MI.getOperand(0).getImm()].push_back(&MI);
-  if (llvm::none_of(Accesses,
-                    [](const auto &Entry) { return Entry.second.size() >= 3; }))
-    return false;
+    }
   const auto &TII = *ST.getInstrInfo();
   auto &MRI = MF.getRegInfo();
-  MachineDominatorTree DT(MF);
   bool Changed = false;
   for (auto &[Address, Uses] : Accesses) {
     if (Uses.size() < 3)
       continue;
     MachineBasicBlock *Block = Uses.front()->getParent();
     for (auto *MI : drop_begin(Uses)) {
-      Block = DT.findNearestCommonDominator(Block, MI->getParent());
+      if (Block == MI->getParent())
+        continue;
+      if (!Dominators)
+        Dominators.emplace(MF);
+      Block = Dominators->findNearestCommonDominator(Block, MI->getParent());
       if (!Block)
         break;
     }
     if (!Block)
       continue;
+    MF.getProperties().resetNoVRegs();
     Register Pointer = MRI.createVirtualRegister(&Z80::R16RegClass);
-    BuildMI(*Block, Block->getFirstNonPHI(), DebugLoc(), TII.get(Z80::LD16ri),
-            Pointer)
+    auto First = llvm::find_if(
+        Uses, [&](MachineInstr *MI) { return MI->getParent() == Block; });
+    auto Insert = First == Uses.end() ? Block->getFirstTerminator()
+                                      : MachineBasicBlock::iterator(*First);
+    BuildMI(*Block, Insert, DebugLoc(), TII.get(Z80::LD16ri), Pointer)
         .addImm(Address);
     for (auto *MI : Uses)
       useByteAddress(*MI, Pointer);
@@ -3454,7 +3458,7 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
   Changed |= completeLowByteCopies(MF);
   Changed |= sinkIncomingCopies(MF);
   Changed |= sinkAccumulatorCaptures(MF);
-  Changed |= shareAbsoluteByteAddresses(MF);
+  Changed |= shareAbsoluteByteAddresses(MF, Dominators);
   Changed |= isolateIndexedOperands(MF);
   Changed |= retainPreservedArguments(MF);
   Changed |= selectBankInstructions(MF);
