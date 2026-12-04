@@ -2415,17 +2415,39 @@ bool Z80InstructionSelector::selectALU8(MachineInstr &I,
     }
   }
 
-  // Unit byte steps have register forms. Keep them out of the accumulator
-  // path so surrounding values can retain A and the result can stay in its
-  // own byte register. Overflow-producing operations use separate lowering.
-  if ((OpcReg == Z80::ADD8ar || OpcReg == Z80::SUB8ar) && RHSConst &&
-      (RHSConst->isOne() || RHSConst->isAllOnes())) {
-    bool Inc = RHSConst->isOne() == (OpcReg == Z80::ADD8ar);
-    I.setDesc(TII.get(Inc ? Z80::INC8r : Z80::DEC8r));
-    I.removeOperand(2);
-    I.addImplicitDefUseOperands(*I.getMF());
-    constrainSelectedInstRegOperands(I, TII, TRI, RBI);
-    return true;
+  if ((OpcReg == Z80::ADD8ar || OpcReg == Z80::SUB8ar) && RHSConst) {
+    int64_t Step = RHSConst->getSExtValue();
+    if (OpcReg == Z80::SUB8ar)
+      Step = -Step;
+    bool Single = Step == 1 || Step == -1;
+    // Two unprefixed increments occupy the same space as an immediate add.
+    // A loop-carried byte can stay in its register across the backedge.
+    bool Double = false;
+    if ((Step == 2 || Step == -2) &&
+        (!STI.hasEZ80Ops() || I.getMF()->getFunction().hasOptSize())) {
+      auto *Phi = MRI.getVRegDef(LHSReg);
+      Double =
+          Phi && Phi->isPHI() &&
+          llvm::any_of(Phi->explicit_uses(), [&](const MachineOperand &MO) {
+            return MO.isReg() && MO.getReg() == DstReg;
+          });
+    }
+    if (Single || Double) {
+      unsigned Opc = Step > 0 ? Z80::INC8r : Z80::DEC8r;
+      if (Double) {
+        Register Tmp = MRI.createVirtualRegister(&Z80::R8RegClass);
+        auto First =
+            BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opc), Tmp)
+                .addReg(LHSReg);
+        constrainSelectedInstRegOperands(*First, TII, TRI, RBI);
+        I.getOperand(1).setReg(Tmp);
+      }
+      I.setDesc(TII.get(Opc));
+      I.removeOperand(2);
+      I.addImplicitDefUseOperands(*I.getMF());
+      constrainSelectedInstRegOperands(I, TII, TRI, RBI);
+      return true;
+    }
   }
 
   unsigned RotateOpc = 0, RotateCount = 0;
