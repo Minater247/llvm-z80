@@ -828,10 +828,8 @@ private:
 void Z80PreLegalizerCombiner::getAnalysisUsage(AnalysisUsage &AU) const {
   AU.addRequired<TargetPassConfig>();
   AU.addRequired<AAResultsWrapperPass>();
-  AU.setPreservesCFG();
   getSelectionDAGFallbackAnalysisUsage(AU);
   AU.addRequired<GISelValueTrackingAnalysisLegacy>();
-  AU.addPreserved<GISelValueTrackingAnalysisLegacy>();
   if (!IsOptNone) {
     AU.addRequired<MachineDominatorTreeWrapperPass>();
     AU.addPreserved<MachineDominatorTreeWrapperPass>();
@@ -1079,6 +1077,36 @@ static bool combineByteIncrementBranch(MachineInstr &MI,
   return true;
 }
 
+// A bounded index can make a jump table's range check constant. When the
+// fallthrough also reaches the target, removing the edge leaves every block
+// reachable and only the target's PHIs need updating.
+static bool removeFalseBranches(MachineFunction &MF, MachineDominatorTree *MDT) {
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    if (MBB.succ_size() != 2 || MBB.hasEHPadSuccessor())
+      continue;
+    auto Br = MBB.getFirstTerminator();
+    if (Br == MBB.end() || Br->getOpcode() != TargetOpcode::G_BRCOND ||
+        std::next(Br) != MBB.end())
+      continue;
+    auto Cond = getIConstantVRegVal(Br->getOperand(0).getReg(), MF.getRegInfo());
+    if (!Cond || !Cond->isZero())
+      continue;
+    auto *Target = Br->getOperand(1).getMBB();
+    auto *Next = MBB.getNextNode();
+    if (!Next || Next == Target || !MBB.isSuccessor(Next) ||
+        !Next->isSuccessor(Target))
+      continue;
+    Target->removePHIsIncomingValuesForPredecessor(MBB);
+    MBB.removeSuccessor(Target, true);
+    Br->eraseFromParent();
+    if (MDT)
+      MDT->deleteEdge(&MBB, Target);
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool Z80PreLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
   if (MF.getProperties().hasFailedISel())
     return false;
@@ -1158,6 +1186,7 @@ bool Z80PreLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
     // Selecting individual instructions first can hide those facts for only
     // part of a stream and introduce conflicting address constraints.
     Changed |= preferReadModifyWriteOperands(MF);
+    Changed |= removeFalseBranches(MF, MDT);
   }
   return Changed;
 }
