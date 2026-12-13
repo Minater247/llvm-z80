@@ -232,6 +232,99 @@ static void recomputeBankLiveIns(MachineFunction &MF) {
   }
 }
 
+// A comparison leaves A intact. If only the fallthrough path needs the
+// alternate byte, exchange it back on that edge after consuming the flags.
+// The taken path can discard the byte without a scratch register.
+static bool testAlternateAccumulator(MachineBasicBlock &MBB,
+                                     const Z80InstrInfo &TII,
+                                     const TargetRegisterInfo &TRI) {
+  if (MBB.succ_size() != 2 || MBB.empty() || MBB.isEndSection())
+    return false;
+  auto &Br = MBB.back();
+  if (Br.getOpcode() != Z80::JQCC || Br.getNumOperands() != 3 ||
+      Br.isBundled() || !Br.getOperand(0).isMBB() ||
+      Br.getIterator() != MBB.getFirstTerminator() || &Br == &MBB.front())
+    return false;
+  auto Test = std::prev(Br.getIterator());
+  if (Test->getOpcode() != Z80::CP8ai || Test->isBundled() ||
+      Test->getNumOperands() != 3 || Test == MBB.begin())
+    return false;
+  auto Load = std::prev(Test);
+  if (Load->getOpcode() != Z80::ALT_LOAD8 || Load->isBundled() ||
+      Load->getOperand(0).getReg() != Z80::A ||
+      Load->getOperand(1).getReg() != Z80::A_ALT ||
+      Load->getOperand(1).isUndef())
+    return false;
+  auto *Taken = Br.getOperand(0).getMBB();
+  auto *Next = MBB.getNextNode();
+  if (!Next || Next == Taken || !MBB.isSuccessor(Taken) ||
+      !MBB.isSuccessor(Next) || !MBB.sameSection(Next) || Next->isEHPad())
+    return false;
+  LiveRegUnits Out(TRI);
+  Out.addLiveIns(*Taken);
+  if (!Out.available(Z80::AF_ALT))
+    return false;
+  Out.addLiveIns(*Next);
+  if (!Out.available(Z80::AF) || !Out.available(Z80::F_ALT) ||
+      Out.available(Z80::A_ALT))
+    return false;
+
+  auto *MF = MBB.getParent();
+  auto *Restore = MF->CreateMachineBasicBlock();
+  Restore->setSectionID(MBB.getSectionID());
+  MF->insert(Next->getIterator(), Restore);
+  MBB.replaceSuccessor(Next, Restore);
+  Restore->addSuccessor(Next);
+  BuildMI(MBB, Load, Load->getDebugLoc(), TII.get(Z80::ALT_SWAP_LOAD8), Z80::A)
+      .addReg(Z80::A_ALT);
+  BuildMI(*Restore, Restore->end(), Load->getDebugLoc(),
+          TII.get(Z80::ALT_SWAP_SAVE8), Z80::A_ALT)
+      .addReg(Z80::A);
+  Load->eraseFromParent();
+  recomputeLiveIns(*Restore);
+  return true;
+}
+
+static bool updateAlternateAccumulator(MachineInstr &Load, MachineInstr &Step,
+                                       MachineInstr &Save,
+                                       const Z80InstrInfo &TII,
+                                       const LiveRegUnits &Out) {
+  Register Tmp = Load.getOperand(0).getReg();
+  if (Load.getOperand(1).getReg() != Z80::A_ALT ||
+      Load.getOperand(1).isUndef() || Tmp == Z80::A ||
+      (Step.getOpcode() != Z80::INC8r && Step.getOpcode() != Z80::DEC8r) ||
+      Step.getOperand(0).getReg() != Tmp ||
+      Step.getOperand(1).getReg() != Tmp ||
+      Save.getOperand(0).getReg() != Z80::A_ALT ||
+      Save.getOperand(1).getReg() != Tmp || Load.isBundled() ||
+      Step.isBundled() || Save.isBundled() || Load.getNumOperands() != 2 ||
+      Step.getNumOperands() != 3 || Save.getNumOperands() != 2)
+    return false;
+
+  // The exchange restores the primary accumulator and its original flags.
+  // The update leaves its flags in F' and bypasses the temporary entirely.
+  if (!Out.available(Tmp) || !Out.available(Z80::F) ||
+      !Out.available(Z80::F_ALT))
+    return false;
+  auto Exchange = [&](MachineInstr &At, Register Input, Register Preserved) {
+    auto Swap =
+        BuildMI(*At.getParent(), At, At.getDebugLoc(), TII.get(Z80::EXAF));
+    for (auto &MO : Swap->uses())
+      MO.setIsUndef(true);
+    Swap.addReg(Input, RegState::Implicit);
+    if (!Out.available(Z80::A))
+      Swap.addReg(Preserved, RegState::Implicit);
+  };
+  Exchange(Load, Z80::A_ALT, Z80::A);
+  Step.getOperand(0).setReg(Z80::A);
+  Step.getOperand(0).setIsDead(false);
+  Step.getOperand(1).setReg(Z80::A);
+  Exchange(Save, Z80::A, Z80::A_ALT);
+  Load.eraseFromParent();
+  Save.eraseFromParent();
+  return true;
+}
+
 /// Group alternate-bank accesses and arithmetic into shared activations
 /// while preserving the assigned registers at region boundaries.
 class Z80BankRegionAllocator final : public MachineFunctionPass {
@@ -243,10 +336,6 @@ public:
   StringRef getPassName() const override { return "Z80 Bank Region Allocator"; }
   MachineFunctionProperties getRequiredProperties() const override {
     return MachineFunctionProperties().setNoVRegs();
-  }
-  void getAnalysisUsage(AnalysisUsage &AU) const override {
-    AU.setPreservesCFG();
-    MachineFunctionPass::getAnalysisUsage(AU);
   }
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
@@ -271,6 +360,14 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
       Changed |= lowerAbsolutePoll(MBB, TII, TRI);
   if (!ST.useAlternateRegs())
     return Changed;
+  bool Split = false;
+  if (MF.getRegInfo().isPhysRegUsed(Z80::A_ALT, true))
+    for (auto &MBB : MF)
+      Split |= testAlternateAccumulator(MBB, TII, TRI);
+  if (Split) {
+    MF.RenumberBlocks();
+    Changed = true;
+  }
   // If AF' has no storage users, it can hold A while the other bank executes
   // a region that neither reads nor writes flags. Calls are region boundaries.
   bool FreeAF = !MF.getRegInfo().isPhysRegUsed(Z80::AF_ALT, true);
@@ -482,7 +579,9 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
 
   for (auto &MBB : MF) {
     if (llvm::none_of(MBB, [=](const MachineInstr &MI) {
-          return MI.getOpcode() == Load;
+          return MI.getOpcode() == Load ||
+                 (MI.getOpcode() == Z80::ALT_LOAD8 &&
+                  MI.getOperand(1).getReg() == Z80::A_ALT);
         }))
       continue;
     // Materialize liveness only at potential region exits to keep the analysis
@@ -491,7 +590,7 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
     LiveRegUnits Live(TRI);
     Live.addLiveOuts(MBB);
     for (const auto &MI : reverse(MBB)) {
-      if (MI.getOpcode() == Save ||
+      if (MI.getOpcode() == Save || MI.getOpcode() == Z80::ALT_SAVE8 ||
           ((MI.getOpcode() == Z80::LD8ap || MI.getOpcode() == Z80::LD8gp) &&
            MI.getIterator() != MBB.begin() &&
            std::prev(MI.getIterator())->getOpcode() == Load))
@@ -500,6 +599,18 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
     }
     for (auto It = MBB.begin(); It != MBB.end();) {
       auto &Entry = *It++;
+      if (Entry.getOpcode() == Z80::ALT_LOAD8 && It != MBB.end()) {
+        auto End = std::next(It);
+        if (End != MBB.end() && End->getOpcode() == Z80::ALT_SAVE8) {
+          LiveRegUnits Out(TRI);
+          Out.addUnits(LiveAfter.find(&*End)->second);
+          if (updateAlternateAccumulator(Entry, *It, *End, TII, Out)) {
+            ++NumBankRegions;
+            Changed = true;
+          }
+        }
+        continue;
+      }
       if (Entry.getOpcode() != Load)
         continue;
       MCRegister Main = Entry.getOperand(0).getReg();

@@ -1,0 +1,82 @@
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @preserve_a() { ret void }
+  define void @decrement() { ret void }
+  define void @keep_flags() { ret void }
+  define void @keep_alt_flags() { ret void }
+  define void @keep_result() { ret void }
+...
+---
+name: preserve_a
+tracksRegLiveness: true
+# CHECK-LABEL: name: preserve_a
+# CHECK: EXAF {{.*}}implicit $a_alt, implicit $a
+# CHECK-NEXT: $a = INC8r $a
+# CHECK-NEXT: EXAF {{.*}}implicit $a, implicit $a_alt
+# CHECK-NEXT: RET16
+body: |
+  bb.0:
+    liveins: $a_alt, $a
+    $l = ALT_LOAD8 $a_alt
+    $l = INC8r $l, implicit-def $f
+    $a_alt = ALT_SAVE8 $l
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt, implicit $a
+...
+---
+name: decrement
+tracksRegLiveness: true
+# CHECK-LABEL: name: decrement
+# CHECK: EXAF
+# CHECK-NEXT: $a = DEC8r $a
+# CHECK-NEXT: EXAF
+body: |
+  bb.0:
+    liveins: $a_alt
+    $e = ALT_LOAD8 $a_alt
+    $e = DEC8r $e, implicit-def $f
+    $a_alt = ALT_SAVE8 $e
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt
+...
+---
+name: keep_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_flags
+# CHECK: $c = INC8r $c
+# CHECK-NEXT: $a_alt = ALT_SAVE8 $c
+body: |
+  bb.0:
+    liveins: $a_alt
+    $c = ALT_LOAD8 $a_alt
+    $c = INC8r $c, implicit-def $f
+    $a_alt = ALT_SAVE8 $c
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt, implicit $f
+...
+---
+name: keep_alt_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_alt_flags
+# CHECK: $c = INC8r $c
+# CHECK-NEXT: $a_alt = ALT_SAVE8 $c
+body: |
+  bb.0:
+    liveins: $a_alt, $f_alt
+    $c = ALT_LOAD8 $a_alt
+    $c = INC8r $c, implicit-def $f
+    $a_alt = ALT_SAVE8 $c
+    RET16 implicit-def $sps, implicit $sps, implicit $af_alt
+...
+---
+name: keep_result
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_result
+# CHECK: $c = INC8r $c
+# CHECK-NEXT: $a_alt = ALT_SAVE8 $c
+body: |
+  bb.0:
+    liveins: $a_alt, $b
+    $c = ALT_LOAD8 $a_alt
+    $c = INC8r $c, implicit-def $f
+    $a_alt = ALT_SAVE8 $c
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt, implicit $bc
+...

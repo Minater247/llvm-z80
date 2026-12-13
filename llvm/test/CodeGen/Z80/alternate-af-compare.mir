@@ -1,0 +1,61 @@
+# RUN: llc -mtriple=z80 -mattr=+alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+---
+name: only_fallthrough
+tracksRegLiveness: true
+# CHECK-LABEL: name: only_fallthrough
+# CHECK: $a = ALT_SWAP_LOAD8 $a_alt
+# CHECK-NEXT: CP8ai 16
+# CHECK-NEXT: JQCC %bb.3
+# CHECK: bb.1:
+# CHECK: $a_alt = ALT_SWAP_SAVE8 $a
+# CHECK: bb.2:
+# CHECK: RET16
+body: |
+  bb.0:
+    liveins: $a_alt
+    $a = ALT_LOAD8 $a_alt, implicit-def dead $d
+    CP8ai 16, implicit-def $f, implicit $a
+    JQCC %bb.2, 3, implicit $f
+  bb.1:
+    liveins: $a_alt
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: both_edges
+tracksRegLiveness: true
+# CHECK-LABEL: name: both_edges
+# CHECK: $a = ALT_LOAD8 $a_alt
+# CHECK-NOT: ALT_SWAP
+body: |
+  bb.0:
+    liveins: $a_alt
+    $a = ALT_LOAD8 $a_alt, implicit-def dead $d
+    CP8ai 16, implicit-def $f, implicit $a
+    JQCC %bb.2, 3, implicit $f
+  bb.1:
+    liveins: $a_alt
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt
+  bb.2:
+    liveins: $a_alt
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt
+...
+---
+name: live_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_flags
+# CHECK: $a = ALT_LOAD8 $a_alt
+# CHECK-NOT: ALT_SWAP
+body: |
+  bb.0:
+    liveins: $a_alt
+    $a = ALT_LOAD8 $a_alt, implicit-def dead $d
+    CP8ai 16, implicit-def $f, implicit $a
+    JQCC %bb.2, 3, implicit $f
+  bb.1:
+    liveins: $a_alt, $f
+    RET16 implicit-def $sps, implicit $sps, implicit $a_alt, implicit $f
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
