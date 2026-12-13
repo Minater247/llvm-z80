@@ -82,7 +82,8 @@ static bool lowerAbsolutePoll(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
   if (MBB.succ_size() != 2 || !MBB.isSuccessor(&MBB))
     return false;
   auto Test = MBB.getFirstNonDebugInstr();
-  if (Test == MBB.end() || Test->isBundled())
+  if (Test == MBB.end() || Test->isBundled() ||
+      !MBB.getParent()->getRegInfo().isPhysRegModified(Z80::A))
     return false;
   MachineInstr *Setup = nullptr;
   if (Test->getOpcode() == Z80::LD16ri &&
@@ -90,12 +91,19 @@ static bool lowerAbsolutePoll(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
     Setup = &*Test++;
     if (Test == MBB.end() || Test->isBundled() ||
         Test->getOpcode() != Z80::BIT8pb ||
-        Test->getOperand(0).getReg() != Z80::HL ||
-        !MBB.getParent()->getRegInfo().isPhysRegModified(Z80::A))
+        Test->getOperand(0).getReg() != Z80::HL)
       return false;
-  } else if (Test->getOpcode() != Z80::BANK_BIT8pb ||
-             Test->getOperand(0).getReg() != Z80::HL_ALT || MBB.pred_size() < 3)
-    return false;
+  } else {
+    if (Test->getOpcode() != Z80::BANK_BIT8pb ||
+        Test->getOperand(0).getReg() != Z80::HL_ALT)
+      return false;
+    // A dedicated predecessor lets the loop move its bank activation off
+    // the backedge. A branch into the loop must pay for both exchanges.
+    if (MBB.pred_size() == 2 && llvm::any_of(MBB.predecessors(), [&](auto *P) {
+          return P != &MBB && P->succ_size() == 1;
+        }))
+      return false;
+  }
   int64_t Bit = Test->getOperand(1).getImm();
   auto Br = std::next(Test);
   if ((Bit != 0 && Bit != 7) || Br == MBB.end() ||
@@ -135,6 +143,76 @@ static bool lowerAbsolutePoll(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
   Br->getOperand(1).setImm(CC == Z80::COND_Z ? Z80::COND_NC : Z80::COND_C);
   Test->eraseFromParent();
   return true;
+}
+
+// A shared exit may lead back into the alternate bank through operations
+// that use only unbanked registers. Keep the loop in that bank and move
+// the next activation onto the other incoming paths.
+static bool joinBankedLoop(MachineBasicBlock &Before, MachineBasicBlock &Loop,
+                           MachineBasicBlock &After, MachineInstr &Exit,
+                           SmallPtrSetImpl<MachineInstr *> &Entries,
+                           SmallPtrSetImpl<MachineInstr *> &Exits,
+                           const TargetRegisterInfo &TRI) {
+  auto Branch = Before.getFirstTerminator();
+  if (Branch == Before.begin() || !Exits.contains(&*std::prev(Branch)) ||
+      (Branch != Before.end() &&
+       (Branch->getOpcode() != Z80::JQ || Branch->isBundled() ||
+        std::next(Branch) != Before.end())))
+    return false;
+  SmallVector<MachineBasicBlock *, 4> Incoming;
+  SmallPtrSet<MachineBasicBlock *, 4> Seen;
+  auto *Prev = &Loop;
+  auto *BB = &After;
+  while (Seen.insert(BB).second) {
+    if (BB == &Before || BB == &Loop || BB->isEntryBlock() || BB->isEHPad() ||
+        BB->hasAddressTaken() || BB->isInlineAsmBrIndirectTarget())
+      return false;
+    for (auto *Pred : BB->predecessors()) {
+      if (Pred == Prev)
+        continue;
+      // The two adjacent regions and the loop together lose four EXXs.
+      if (Incoming.size() == 4 || Pred->succ_size() != 1 ||
+          Seen.contains(Pred) ||
+          llvm::any_of(Pred->terminators(), [](auto &MI) {
+            return MI.getOpcode() != Z80::JQ || MI.isBundled();
+          }))
+        return false;
+      Incoming.push_back(Pred);
+    }
+    for (auto &MI : *BB) {
+      if (Entries.contains(&MI)) {
+        if (llvm::any_of(Incoming, [&](auto *P) { return Seen.contains(P); }))
+          return false;
+        auto &MF = *Loop.getParent();
+        for (auto *Pred : Incoming) {
+          auto *Enter = MF.CloneMachineInstr(&MI);
+          Pred->insert(Pred->getFirstTerminator(), Enter);
+          Entries.insert(Enter);
+        }
+        Entries.erase(&MI);
+        MI.eraseFromParent();
+        Exits.erase(&Exit);
+        Exit.eraseFromParent();
+        Before.splice(Branch, &Loop, Loop.begin());
+        return true;
+      }
+      if (MI.getOpcode() == Z80::JQ && !MI.isBundled() && &MI == &BB->back())
+        continue;
+      if (MI.isPseudo() || MI.isTerminator() || MI.isCall() ||
+          MI.isInlineAsm() || MI.isBundled() || MI.hasUnmodeledSideEffects() ||
+          llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+            return MO.isRegMask() ||
+                   (MO.isReg() && MO.getReg() &&
+                    (switched(MO.getReg(), TRI) || mainReg(MO.getReg())));
+          }))
+        return false;
+    }
+    if (BB->succ_size() != 1)
+      return false;
+    Prev = BB;
+    BB = *BB->succ_begin();
+  }
+  return false;
 }
 
 /// Group alternate-bank accesses and arithmetic into shared activations
@@ -804,7 +882,8 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
                                     [&](auto *B) { return B != &MBB; });
       auto *After =
           *llvm::find_if(MBB.successors(), [&](auto *B) { return B != &MBB; });
-      if (Before->succ_size() != 1 || After->pred_size() != 1)
+      if (Before->succ_size() != 1 || MBB.hasAddressTaken() || MBB.isEHPad() ||
+          MBB.isInlineAsmBrIndirectTarget())
         continue;
       auto Branch = MBB.getFirstTerminator();
       if (Branch == MBB.begin())
@@ -831,6 +910,11 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
             });
       if (!Legal)
         continue;
+      if (After->pred_size() != 1) {
+        if (joinBankedLoop(*Before, MBB, *After, *Exit, Entries, Exits, TRI))
+          MovedAcrossBlocks = Changed = true;
+        continue;
+      }
       // A single-entry polling loop can retain the active bank across its
       // backedge. Dedicated incoming and outgoing blocks allow activation
       // before the loop and restoration after it without changing the bank on

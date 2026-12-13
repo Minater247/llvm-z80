@@ -1,0 +1,107 @@
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @join() { ret void }
+  define void @primary() { ret void }
+  define void @branch_in() { ret void }
+...
+---
+name: join
+tracksRegLiveness: true
+# CHECK-LABEL: name: join
+# CHECK: bb.1:
+# CHECK: EXX16
+# CHECK-NEXT: LD8pi $hl, 5
+# CHECK-NOT: EXX16
+# CHECK: bb.2:
+# CHECK-NOT: EXX16
+# CHECK: BIT8pb $hl, 6
+# CHECK-NEXT: JQCC %bb.2
+# CHECK: bb.3:
+# CHECK: EXX16
+# CHECK: bb.4:
+# CHECK: OR8ai
+# CHECK-NOT: EXX16
+# CHECK: LD8pa $de, $a
+# CHECK-NEXT: EXX16
+body: |
+  bb.0:
+    liveins: $a, $hl_alt, $de_alt
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.3, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    liveins: $a, $hl_alt, $de_alt
+    BANK_LD8pi $hl_alt, 5 :: (volatile store (s8))
+    JQ %bb.2
+  bb.2:
+    liveins: $a, $hl_alt, $de_alt
+    BANK_BIT8pb $hl_alt, 6, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.4
+  bb.3:
+    liveins: $a, $de_alt
+    JQ %bb.4
+  bb.4:
+    liveins: $a, $de_alt
+    OR8ai 16, implicit-def $a, implicit-def $f, implicit $a
+    BANK_LD8pa $de_alt, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: primary
+tracksRegLiveness: true
+# CHECK-LABEL: name: primary
+# CHECK: bb.2:
+# CHECK: EXX16
+# CHECK-NEXT: BIT8pb $hl, 6
+# CHECK-NEXT: EXX16
+# CHECK: bb.4:
+# CHECK: $a = LD8gg $c
+# CHECK-NEXT: EXX16
+body: |
+  bb.0:
+    liveins: $a, $c, $hl_alt, $de_alt
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.3, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    liveins: $c, $hl_alt, $de_alt
+    BANK_LD8pi $hl_alt, 5 :: (volatile store (s8))
+    JQ %bb.2
+  bb.2:
+    liveins: $c, $hl_alt, $de_alt
+    BANK_BIT8pb $hl_alt, 6, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.4
+  bb.3:
+    liveins: $c, $de_alt
+    JQ %bb.4
+  bb.4:
+    liveins: $c, $de_alt
+    $a = LD8gg $c
+    BANK_LD8pa $de_alt, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: branch_in
+tracksRegLiveness: true
+# CHECK-LABEL: name: branch_in
+# CHECK: bb.1:
+# CHECK: LD8am 12345
+# CHECK-NEXT: RLCA
+# CHECK-NEXT: JQCC %bb.1, 3
+body: |
+  bb.0:
+    liveins: $a, $hl_alt
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    liveins: $hl_alt
+    BANK_BIT8pb $hl_alt, 7, implicit-def $f :: (volatile load (s8) from `ptr inttoptr (i16 12345 to ptr)`)
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
