@@ -398,6 +398,46 @@ static bool sinkBankReloads(MachineFunction &MF) {
   return Changed;
 }
 
+// A spill that remains on the stack after bank allocation can be updated in
+// place when the store consumes the last use of the updated register.
+static bool foldSpilledByteUpdate(MachineInstr &Store,
+                                  const TargetInstrInfo &TII,
+                                  const MachineFrameInfo &MFI) {
+  auto &MBB = *Store.getParent();
+  auto It = Store.getIterator();
+  if (It == MBB.begin() || !Store.getOperand(2).isKill() ||
+      Store.getOperand(2).isUndef())
+    return false;
+  auto &Step = *--It;
+  if (It == MBB.begin() ||
+      (Step.getOpcode() != Z80::INC8r && Step.getOpcode() != Z80::DEC8r))
+    return false;
+  auto &Load = *--It;
+  int FI, OtherFI;
+  Register R = TII.isStoreToStackSlot(Store, FI);
+  if (!R || FI < 0 || !MFI.isSpillSlotObjectIndex(FI) ||
+      MFI.getObjectSize(FI) != 1 ||
+      TII.isLoadFromStackSlot(Load, OtherFI) != R || FI != OtherFI ||
+      Step.getOperand(0).getReg() != R || Step.getOperand(1).getReg() != R ||
+      Step.getOperand(1).isUndef())
+    return false;
+  for (auto *MI : {&Load, &Step, &Store})
+    if (MI->isBundled() || MI->getNumOperands() != 3 ||
+        (!MI->memoperands_empty() && MI->hasOrderedMemoryRef()))
+      return false;
+
+  unsigned Opc = Step.getOpcode() == Z80::INC8r ? Z80::INC8o : Z80::DEC8o;
+  auto Update = BuildMI(MBB, Step, Step.getDebugLoc(), TII.get(Opc))
+                    .addFrameIndex(FI)
+                    .addImm(0)
+                    .cloneMergedMemRefs({&Load, &Store});
+  Update->getOperand(2).setIsDead(Step.getOperand(2).isDead());
+  Load.eraseFromParent();
+  Step.eraseFromParent();
+  Store.eraseFromParent();
+  return true;
+}
+
 bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
   bool changed = false;
 
@@ -445,6 +485,11 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
   for (auto &MBB : MF) {
     for (auto I = MBB.begin(); I != MBB.end();) {
       auto &MI = *I++;
+      if (MI.getOpcode() == Z80::LD8or || MI.getOpcode() == Z80::LD8og) {
+        if (MF.getProperties().hasTracksLiveness())
+          changed |= foldSpilledByteUpdate(MI, TII, MFI);
+        continue;
+      }
       if (MI.getIterator() == MBB.begin() ||
           (MI.getOpcode() != Z80::LD8ro && MI.getOpcode() != Z80::LD8go) ||
           !MI.getOperand(1).isFI())

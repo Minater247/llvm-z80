@@ -1,0 +1,62 @@
+# RUN: llc -run-pass=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -start-before=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=ASM
+--- |
+  target triple = "z80"
+  define void @counter() { ret void }
+  define i8 @keep_result() { ret i8 0 }
+  define void @ordered() { ret void }
+...
+---
+name: counter
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+  - { id: 1, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: counter
+# CHECK: INC8o %stack.0, 0, implicit-def dead $f
+# CHECK-NEXT: DEC8o %stack.1, 0, implicit-def $f
+# CHECK-SAME: load (s8) from %stack.1
+# CHECK-SAME: store (s8) into %stack.1
+# ASM-LABEL: counter:
+# ASM: inc (i{{[xy]}}
+# ASM-NEXT: dec (i{{[xy]}}
+body: |
+  bb.0:
+    $b = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    $b = INC8r killed $b, implicit-def dead $f
+    LD8or %stack.0, 0, killed $b :: (store (s8) into %stack.0)
+    $a = LD8ro %stack.1, 0 :: (load (s8) from %stack.1)
+    $a = DEC8r killed $a, implicit-def $f
+    LD8or %stack.1, 0, killed $a :: (store (s8) into %stack.1)
+    RET16 implicit-def $sps, implicit $sps, implicit $f
+...
+---
+name: keep_result
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: keep_result
+# CHECK: $a = INC8r
+# CHECK-NEXT: LD8or %stack.0, 0, $a
+body: |
+  bb.0:
+    $a = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    $a = INC8r killed $a, implicit-def dead $f
+    LD8or %stack.0, 0, $a :: (store (s8) into %stack.0)
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: ordered
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: ordered
+# CHECK: $a = DEC8r
+# CHECK-NEXT: LD8or %stack.0, 0, killed $a
+body: |
+  bb.0:
+    $a = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    $a = DEC8r killed $a, implicit-def dead $f
+    LD8or %stack.0, 0, killed $a :: (volatile store (s8) into %stack.0)
+    RET16 implicit-def $sps, implicit $sps
+...
