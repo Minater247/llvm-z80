@@ -1097,6 +1097,8 @@ bool Z80RegisterAllocator::rematBankCopies(const LiveInterval &LI) {
   return true;
 }
 
+static constexpr unsigned MaxLoopScan = 256;
+
 bool Z80RegisterAllocator::split(const LiveInterval &LI,
                                  SmallVectorImpl<Register> &NewRegs,
                                  bool MainBank, MCRegister IndexCandidate,
@@ -1116,7 +1118,8 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
     for (const auto &BI : SA->getUseBlocks()) {
       auto *Loop = SA->Loops.getLoopFor(BI.MBB);
       if (!Loop || !Seen.insert(Loop).second ||
-          Loop->getNumBlocks() > 16 || LoopGroups.size() == 4)
+          Loop->getNumBlocks() > (IndexCandidate ? MaxLoopScan : 16) ||
+          LoopGroups.size() == 4)
         continue;
       if (Seen.size() > 8)
         break;
@@ -1177,7 +1180,7 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
         };
         llvm::erase_if(Choices, [&](MCRegister P) { return Interferes(P); });
         for (const auto &MI : *MBB) {
-          if (++Scanned > 256) {
+          if (++Scanned > MaxLoopScan) {
             Choices.clear();
             break;
           }
@@ -1713,6 +1716,17 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
   return true;
 }
 
+static MCRegister fixedCopyPair(const MachineInstr &MI, Register R) {
+  if (!MI.isCopy() || MI.getOperand(0).getSubReg() ||
+      MI.getOperand(1).getSubReg() || MI.getOperand(1).isUndef())
+    return MCRegister();
+  Register Other =
+      MI.getOperand(MI.getOperand(0).getReg() == R ? 1 : 0).getReg();
+  if (Other.isPhysical() && Z80::G16RegClass.contains(Other))
+    return Other.asMCReg();
+  return MCRegister();
+}
+
 MCRegister
 Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
                                     SmallVectorImpl<Register> &NewRegs) {
@@ -1875,6 +1889,22 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     NewRegs.push_back(LI.reg());
     return MCRegister();
   }
+  // A call outside the loop may leave only an occupied index pair for
+  // the whole range. Try the loop's fixed register before splitting the
+  // cursor into individual accesses and losing the cost of repeated copies.
+  if (IndexLoopRegions && Candidates.size() == 1 &&
+      isIndex(Candidates.front().second) && Stage.lookup(LI.reg()) == 0 &&
+      LI.isSpillable() &&
+      Z80::R16RegClass.hasSubClassEq(MRI->getRegClass(LI.reg())) &&
+      llvm::any_of(MRI->reg_nodbg_instructions(LI.reg()), [&](const auto &MI) {
+        return fixedCopyPair(MI, LI.reg()) &&
+               SA->Loops.getLoopFor(MI.getParent());
+      })) {
+    MCRegister Index = Candidates.front().second;
+    if (split(LI, NewRegs, false, Index) ||
+        relocateLoopBlockers(LI, Index, NewRegs))
+      return MCRegister();
+  }
   if (rematBankCopies(LI) || split(LI, NewRegs))
     return MCRegister();
 
@@ -1978,7 +2008,7 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
     if (Seen.size() > 8)
       break;
     auto *Entry = Loop->getLoopPredecessor();
-    if (!Entry || Loop->getNumBlocks() > 16 ||
+    if (!Entry || Loop->getNumBlocks() > MaxLoopScan ||
         !LI.liveAt(LIS->getMBBEndIdx(Entry).getPrevSlot()) ||
         !LI.liveAt(LIS->getMBBStartIdx(Loop->getHeader())))
       continue;
@@ -2037,7 +2067,7 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
           }
         }
         for (const auto &Inst : *MBB) {
-          if (++Scanned > 256) {
+          if (++Scanned > MaxLoopScan) {
             Legal = false;
             break;
           }
@@ -2276,13 +2306,8 @@ void Z80RegisterAllocator::refineIndexLoops() {
           if (Z80::I16RegClass.contains(VRM->getPhys(R)) ||
               Z80::ALT16RegClass.contains(VRM->getPhys(R)))
             return MI.mayLoadOrStore();
-          if (!MI.isCopy() || MI.getOperand(0).getSubReg() ||
-              MI.getOperand(1).getSubReg() || MI.getOperand(1).isUndef())
-            return false;
-          Register Other = MI.getOperand(MI.getOperand(0).getReg() == R ? 1 : 0)
-                               .getReg();
-          return Other.isPhysical() && Z80::G16RegClass.contains(Other) &&
-                 Other != VRM->getPhys(R);
+          MCRegister Other = fixedCopyPair(MI, R);
+          return Other && Other != VRM->getPhys(R);
         })) {
       double Cost = 0;
       MCRegister P = VRM->getPhys(R);

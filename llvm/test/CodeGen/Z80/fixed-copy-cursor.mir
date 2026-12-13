@@ -1,0 +1,57 @@
+# RUN: llc -start-before=z80-regalloc -verify-machineinstrs %s -o - | FileCheck %s
+
+# The first block copy clobbers all primary pairs while the indexed stores
+# need IY. The loop can still retain its source in HL by moving the other
+# address to BC before the count is loaded.
+# CHECK-LABEL: copy_blocks:
+# CHECK: [[LOOP:.LBB[0-9_]+]]:
+# CHECK-NEXT: inc hl
+# CHECK-NEXT: ld bc, 700
+# CHECK-NOT: push
+# CHECK-NOT: pop
+# CHECK: ld bc, 8
+# CHECK-NEXT: ldir
+# CHECK-NEXT: or a
+# CHECK-NEXT: jr nz, [[LOOP]]
+--- |
+  target triple = "z80"
+  define void @copy_blocks() minsize optsize { ret void }
+...
+---
+name: copy_blocks
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de, $bc
+    %0:r16 = COPY $de
+    %1:i16 = COPY $bc
+    $hl = LD16ri 400
+    $de = LD16ri 800
+    $bc = LD16ri 4
+    LDIR16 implicit-def dead $hl, implicit-def dead $de, implicit-def dead $bc, implicit-def dead $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    LD8oi %1, 0, 1 :: (store (s8))
+    LD8oi %1, 1, 2 :: (store (s8))
+    LD8oi %1, 2, 3 :: (store (s8))
+    LD8oi %1, 3, 4 :: (store (s8))
+    LD8oi %1, 4, 5 :: (store (s8))
+    %2:r16 = LD16ri 300
+    JQ %bb.1
+  bb.1:
+    $a = LD8ap %0 :: (load (s8))
+    %0 = INC16r %0
+    %3:r16 = LD16ri 700
+    $a = LD8ap %3 :: (load (s8))
+    %3 = INC16r %3
+    LD8pa %3, $a :: (store (s8))
+    $hl = COPY %0
+    $de = COPY %2
+    $bc = LD16ri 8
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def dead $bc, implicit-def dead $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    %0 = COPY $hl
+    %2 = COPY $de
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.1, 0, implicit $f
+  bb.2:
+    $hl = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
