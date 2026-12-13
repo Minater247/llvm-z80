@@ -1,0 +1,129 @@
+# RUN: llc -run-pass=z80-machine-late-opt -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  define void @poll() { ret void }
+  define void @toggle() { ret void }
+  define void @overlap() { ret void }
+  define void @flags() { ret void }
+  define void @clobber() { ret void }
+  define void @shared_exit() { ret void }
+...
+---
+name: poll
+tracksRegLiveness: true
+# CHECK-LABEL: name: poll
+# CHECK-NOT: $c = COPY
+# CHECK: disjoint OR8ai 48
+# CHECK-NEXT: LD8pa $de, $a
+# CHECK: bb.1:
+# CHECK: liveins: {{.*}}$a
+# CHECK: BIT8pb $hl
+# CHECK: bb.2:
+# CHECK: XOR8ai 48
+# CHECK-NEXT: LD8pa $de, $a
+body: |
+  bb.0:
+    liveins: $a, $de, $hl
+    $c = COPY $a
+    disjoint OR8ai 48, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa $de, killed $a :: (volatile store (s8))
+    JQ %bb.1
+  bb.1:
+    liveins: $c, $de, $hl
+    BIT8pb $hl, 5, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.2:
+    liveins: $c, $de
+    $a = COPY killed $c
+    LD8pa $de, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: toggle
+tracksRegLiveness: true
+# CHECK-LABEL: name: toggle
+# CHECK-NOT: $d = COPY
+# CHECK: XOR8ai 13
+# CHECK-NEXT: LD8pa $hl, $a
+# CHECK-NEXT: XOR8ai 13
+body: |
+  bb.0:
+    liveins: $a, $hl
+    $d = COPY $a
+    XOR8ai 13, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa $hl, killed $a :: (volatile store (s8))
+    $a = COPY killed $d
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: overlap
+tracksRegLiveness: true
+# CHECK-LABEL: name: overlap
+# CHECK: $d = COPY $a
+# CHECK: OR8ai 32
+# CHECK: $a = COPY killed $d
+body: |
+  bb.0:
+    liveins: $a, $hl
+    $d = COPY $a
+    OR8ai 32, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa $hl, killed $a :: (volatile store (s8))
+    $a = COPY killed $d
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: flags
+# CHECK: $a = COPY killed $d
+# CHECK-NEXT: ADC8ai
+body: |
+  bb.0:
+    liveins: $a, $hl
+    $d = COPY $a
+    XOR8ai 13, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa $hl, killed $a :: (volatile store (s8))
+    BIT8pb $hl, 5, implicit-def $f :: (volatile load (s8))
+    $a = COPY killed $d
+    ADC8ai 1, implicit-def $a, implicit-def $f, implicit $a, implicit $f
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: clobber
+tracksRegLiveness: true
+# CHECK-LABEL: name: clobber
+# CHECK: $a = COPY killed $d
+body: |
+  bb.0:
+    liveins: $a, $hl
+    $d = COPY $a
+    XOR8ai 13, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa $hl, killed $a :: (volatile store (s8))
+    $a = LD8ap $hl :: (volatile load (s8))
+    $a = COPY killed $d
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: shared_exit
+tracksRegLiveness: true
+# CHECK-LABEL: name: shared_exit
+# CHECK: $a = COPY killed $d
+body: |
+  bb.0:
+    liveins: $a, $hl, $d
+    BIT8pb $hl, 2, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.2, 0, implicit $f
+    JQ %bb.1
+  bb.1:
+    liveins: $a, $hl
+    $d = COPY $a
+    XOR8ai 13, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8pa $hl, killed $a :: (volatile store (s8))
+    JQ %bb.2
+  bb.2:
+    liveins: $d
+    $a = COPY killed $d
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...

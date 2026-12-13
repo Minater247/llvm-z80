@@ -16,6 +16,7 @@
 #include "Z80RegisterInfo.h"
 #include "Z80Subtarget.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineDominators.h"
@@ -665,6 +666,78 @@ static bool deferIndexFrame(MachineFunction &MF,
   return false;
 }
 
+// XOR undoes a disjoint OR because all the bits set by the mask were
+// originally clear. Restoring A this way costs seven cycles instead of
+// eight for two copies and leaves the other register bank accessible.
+static bool foldAccumulatorSave(MachineInstr &Save, const TargetInstrInfo &TII,
+                                const TargetRegisterInfo &TRI) {
+  if (!Save.isFullCopy() || Save.isBundled() || Save.getNumOperands() != 2 ||
+      Save.getOperand(1).getReg() != Z80::A || Save.getOperand(1).isUndef())
+    return false;
+  Register Tmp = Save.getOperand(0).getReg();
+  auto *BB = Save.getParent();
+  auto I = std::next(MachineBasicBlock::iterator(Save));
+  if (Tmp == Z80::A || !Z80::G8RegClass.contains(Tmp) || I == BB->end() ||
+      BB->isSuccessor(BB) || I->isBundled() || !I->getNumOperands() ||
+      !I->getOperand(0).isImm() ||
+      (I->getOpcode() != Z80::XOR8ai &&
+       !(I->getOpcode() == Z80::OR8ai && I->getFlag(MachineInstr::Disjoint))))
+    return false;
+
+  auto &Update = *I++;
+  SmallVector<MachineBasicBlock *, 4> Path;
+  SmallVector<MachineInstr *, 4> Uses;
+  for (;;) {
+    for (; I != BB->end(); ++I) {
+      auto &MI = *I;
+      if (MI.isBundled() || MI.isCall() || MI.isInlineAsm())
+        return false;
+      if (MI.isFullCopy() && MI.getNumOperands() == 2 &&
+          MI.getOperand(0).getReg() == Z80::A &&
+          MI.getOperand(1).getReg() == Tmp && !MI.getOperand(1).isUndef()) {
+        if (BB->isSuccessor(BB) ||
+            BB->computeRegisterLiveness(&TRI, Tmp, std::next(I), UINT_MAX) !=
+                MachineBasicBlock::LQR_Dead ||
+            BB->computeRegisterLiveness(&TRI, Z80::F, std::next(I), UINT_MAX) !=
+                MachineBasicBlock::LQR_Dead)
+          return false;
+        BuildMI(*BB, I, MI.getDebugLoc(), TII.get(Z80::XOR8ai))
+            .addImm(Update.getOperand(0).getImm())
+            ->addRegisterDead(Z80::F, &TRI);
+        Update.clearRegisterDeads(Z80::A);
+        for (auto *Use : Uses)
+          Use->clearRegisterKills(Z80::A, &TRI);
+        MI.eraseFromParent();
+        Save.eraseFromParent();
+        for (auto *P : Path)
+          P->clearLiveIns();
+        fullyRecomputeLiveIns(Path);
+        return true;
+      }
+      if (MI.modifiesRegister(Z80::A, &TRI) || MI.modifiesRegister(Tmp, &TRI) ||
+          MI.readsRegister(Tmp, &TRI))
+        return false;
+      if (MI.readsRegister(Z80::A, &TRI))
+        Uses.push_back(&MI);
+    }
+
+    // A self-loop can carry the updated value unchanged. The inverse must
+    // execute exactly once, after the loop and on a path with no other entry.
+    if (BB->succ_size() != 1u + BB->isSuccessor(BB))
+      return false;
+    auto *Next =
+        *llvm::find_if(BB->successors(), [&](auto *B) { return B != BB; });
+    if (Next == Save.getParent() || Next->isEntryBlock() ||
+        Next->hasAddressTaken() || Next->isEHPad() ||
+        Next->isInlineAsmBrIndirectTarget() ||
+        Next->pred_size() != 1u + Next->isPredecessor(Next))
+      return false;
+    Path.push_back(Next);
+    BB = Next;
+    I = BB->begin();
+  }
+}
+
 bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   TRI = MF.getSubtarget().getRegisterInfo();
@@ -1074,6 +1147,9 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
       debug(*MIB);
     }
   }
+  for (auto &BB : MF)
+    for (auto &MI : llvm::make_early_inc_range(BB))
+      Changed |= foldAccumulatorSave(MI, TII, *TRI);
   Changed |= shareAbsoluteStoreAddresses(MF);
   return deferIndexFrame(MF, *TRI) || Changed;
 }
