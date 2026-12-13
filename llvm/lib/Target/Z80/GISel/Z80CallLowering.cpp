@@ -776,6 +776,32 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
   return true;
 }
 
+// Repeated indirect accesses can keep the incoming address intact. BC and
+// DE also support a single byte transfer through A. A store from another
+// register needs HL, so allow its high byte to be rematerialized there.
+static bool preferAddressPair(const Argument &Arg) {
+  unsigned Accesses = 0;
+  bool UsesAccumulator = false;
+  for (auto *U : Arg.users()) {
+    if (!isa<IntToPtrInst>(U))
+      return false;
+    for (auto *Access : U->users()) {
+      if (auto *Load = dyn_cast<LoadInst>(Access)) {
+        UsesAccumulator |= Load->getType()->isIntegerTy(8);
+      } else if (auto *Store = dyn_cast<StoreInst>(Access)) {
+        if (Store->getPointerOperand() != U)
+          return false;
+        auto *Value = Store->getValueOperand();
+        UsesAccumulator |=
+            Value->getType()->isIntegerTy(8) && isa<LoadInst>(Value);
+      } else
+        return false;
+      ++Accesses;
+    }
+  }
+  return Accesses > 1 || UsesAccumulator;
+}
+
 bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
                                            const Function &F,
                                            ArrayRef<ArrayRef<Register>> VRegs,
@@ -818,7 +844,8 @@ bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
         !MF.getSubtarget<Z80Subtarget>().hasEZ80Ops()) {
       if (auto Range = Arg.getRange()) {
         KnownBits Bits = Range->toKnownBits();
-        if ((Bits.Zero | Bits.One).countLeadingOnes() >= 8) {
+        if ((Bits.Zero | Bits.One).countLeadingOnes() >= 8 &&
+            !preferAddressPair(Arg)) {
           Register Incoming = MRI.createGenericVirtualRegister(LLT::scalar(16));
           ConstantPages.push_back(
               {ArgRegs[0], Incoming, uint8_t(Bits.One.getZExtValue() >> 8)});
