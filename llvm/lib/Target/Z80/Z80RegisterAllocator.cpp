@@ -387,6 +387,7 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   SmallVector<Register, 8> blockers(const LiveInterval &LI, MCRegister P);
   bool search(SmallVector<Register, 8> Regs, unsigned Budget,
               Register Pending = Register(), bool PreservePrimaryPairs = false);
+  bool rematBankCopies(const LiveInterval &LI);
   bool split(const LiveInterval &LI, SmallVectorImpl<Register> &NewRegs,
              bool MainBank = false, MCRegister IndexCandidate = MCRegister(),
              bool Refining = false);
@@ -1044,6 +1045,55 @@ bool Z80RegisterAllocator::splitAroundCalls(
   }
   llvm::erase_if(NewRegs, [&](Register R) { return VRM->hasPhys(R); });
   ++NumSplits;
+  return true;
+}
+
+// A join can hide the fact that every path supplies the same constant.
+// Materializing it directly in each fixed destination avoids splitting the
+// interval into fragments that would need a common spill slot.
+bool Z80RegisterAllocator::rematBankCopies(const LiveInterval &LI) {
+  Register R = LI.reg();
+  if (LI.getNumValNums() < 2 || MRI->getRegClass(R) != &Z80::B16RegClass ||
+      VRM->getOriginal(R) != R)
+    return false;
+  std::optional<int64_t> Value;
+  SmallVector<MachineInstr *, 4> Defs, Uses;
+  for (auto &MI : MRI->reg_nodbg_instructions(R)) {
+    if (MI.isBundled())
+      return false;
+    if (MI.getOpcode() == Z80::BANK_LD16ri ||
+        MI.getOpcode() == Z80::BANK_KNOWN16) {
+      bool Known = MI.getOpcode() == Z80::BANK_KNOWN16;
+      if (MI.getNumOperands() != (Known ? 3u : 2u) ||
+          (Known && !Z80::ALT16RegClass.contains(MI.getOperand(1).getReg())))
+        return false;
+      const auto &Imm = MI.getOperand(Known ? 2 : 1);
+      if (MI.getOperand(0).getReg() != R || MI.getOperand(0).getSubReg() ||
+          !Imm.isImm() || (Value && *Value != Imm.getImm()))
+        return false;
+      Value = Imm.getImm();
+      Defs.push_back(&MI);
+    } else if (MI.isFullCopy() && MI.getNumOperands() == 2 &&
+               Z80::ALT16RegClass.contains(MI.getOperand(0).getReg())) {
+      Uses.push_back(&MI);
+    } else {
+      return false;
+    }
+  }
+  if (!Value || Uses.empty())
+    return false;
+  for (auto *MI : Uses) {
+    MI->setDesc(ST->getInstrInfo()->get(Z80::BANK_LD16ri));
+    MI->getOperand(1).ChangeToImmediate(*Value);
+  }
+  MRI->markUsesInDebugValueAsUndef(R);
+  for (auto *MI : Defs) {
+    if (MI->getOpcode() == Z80::BANK_KNOWN16)
+      LIS->removeAllRegUnitsForPhysReg(MI->getOperand(1).getReg());
+    LIS->RemoveMachineInstrFromMaps(*MI);
+    MI->eraseFromParent();
+  }
+  LIS->getInterval(R).clear();
   return true;
 }
 
@@ -1777,7 +1827,7 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     NewRegs.push_back(LI.reg());
     return MCRegister();
   }
-  if (split(LI, NewRegs))
+  if (rematBankCopies(LI) || split(LI, NewRegs))
     return MCRegister();
 
   // Compare the aggregate cost of displacing all aliases, not the weight of
@@ -1815,7 +1865,7 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     Matrix->assign(LI, SpillReg);
     for (Register R : Victims) {
       const auto &Other = LIS->getInterval(R);
-      if (split(Other, NewRegs))
+      if (rematBankCopies(Other) || split(Other, NewRegs))
         continue;
       LiveRangeEdit Edit(&Other, NewRegs, *MF, *LIS, VRM, this, &DeadRemats);
       spiller().spill(Edit);

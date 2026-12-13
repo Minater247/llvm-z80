@@ -920,14 +920,17 @@ static bool retainBankConstants(MachineFunction &MF) {
   auto &MRI = MF.getRegInfo();
   const auto &TRI = *ST.getRegisterInfo();
   const auto &TII = *ST.getInstrInfo();
-  SmallDenseSet<Register, 16> Constants;
+  SmallDenseMap<Register, int64_t, 16> Constants;
   for (const auto &MBB : MF)
-    for (const auto &MI : MBB)
-      if ((MI.getOpcode() == Z80::BANK_LD16ri ||
-           MI.getOpcode() == Z80::BANK_KNOWN16) &&
-          MI.getOperand(0).getReg().isVirtual() &&
-          MRI.hasOneDef(MI.getOperand(0).getReg()))
-        Constants.insert(MI.getOperand(0).getReg());
+    for (const auto &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc != Z80::BANK_LD16ri && Opc != Z80::BANK_KNOWN16)
+        continue;
+      Register R = MI.getOperand(0).getReg();
+      const auto &Imm = MI.getOperand(Opc == Z80::BANK_KNOWN16 ? 2 : 1);
+      if (R.isVirtual() && MRI.hasOneDef(R) && Imm.isImm())
+        Constants.try_emplace(R, Imm.getImm());
+    }
   if (Constants.empty())
     return false;
   bool Changed = false;
@@ -952,11 +955,13 @@ static bool retainBankConstants(MachineFunction &MF) {
           auto &MI = *--It;
           if (MI.isFullCopy() && MI.getOperand(0).getReg() == P) {
             Register R = MI.getOperand(1).getReg();
-            if (Constants.contains(R) && !MI.getOperand(1).isUndef() &&
+            auto Known = Constants.find(R);
+            if (Known != Constants.end() && !MI.getOperand(1).isUndef() &&
                 !Modified.contains(R)) {
               BuildMI(MBB, std::next(Call.getIterator()), Call.getDebugLoc(),
-                      TII.get(TargetOpcode::COPY), R)
-                  .addReg(P);
+                      TII.get(Z80::BANK_KNOWN16), R)
+                  .addReg(P)
+                  .addImm(Known->second);
               MRI.clearKillFlags(R);
               Arg.setIsKill(false);
               MRI.leaveSSA();

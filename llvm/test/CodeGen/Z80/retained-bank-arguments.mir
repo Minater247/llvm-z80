@@ -13,9 +13,9 @@ tracksRegLiveness: true
 # This includes later calls after the first one made the range non-SSA.
 # CHECK-LABEL: name: retained
 # CHECK: CALL16 @preserve
-# CHECK-NEXT: %0:b16 = COPY $de_alt
+# CHECK-NEXT: %0:b16 = BANK_KNOWN16 $de_alt, 8192
 # CHECK: CALL16 @preserve
-# CHECK-NEXT: %0:b16 = COPY $de_alt
+# CHECK-NEXT: %0:b16 = BANK_KNOWN16 $de_alt, 8192
 body: |
   bb.0:
     %0:b16 = BANK_LD16ri 8192

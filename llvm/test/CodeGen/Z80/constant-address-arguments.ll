@@ -1,5 +1,13 @@
 ; RUN: %python %S/Inputs/constant-address-arguments.py llc %s %t.dir
 ; RUN: llc -mattr=+alternate-regs -verify-machineinstrs -print-regusage %s -o %t.s 2>&1 | FileCheck %s --check-prefix=MASK
+; RUN: FileCheck %s < %t.s
+; RUN: llc -mattr=+alternate-regs -verify-machineinstrs -stop-before=z80-regalloc %s -o - | FileCheck %s --check-prefix=KNOWN
+;
+; KNOWN-LABEL: name: run
+; KNOWN: CALL16 @device
+; KNOWN-DAG: BANK_KNOWN16 $hl_alt, 8960
+; KNOWN-DAG: BANK_KNOWN16 $de_alt, 8961
+; KNOWN: CALL16 @poll
 ;
 ; Repeated internal device calls share their port addresses while memory
 ; barriers keep the cursor synchronized. The polling wrapper preserves the
@@ -8,6 +16,13 @@
 ; Only the alternate cursor pair changes.
 ; MASK-DAG: {{^}}device Clobbered Registers: $a $af $bc_alt $b_alt $c_alt $f $sps $ubc_alt {{$}}
 ; MASK-DAG: {{^}}poll Clobbered Registers: $a $af $bc_alt $b_alt $c_alt $f $sps $ubc_alt {{$}}
+; CHECK-LABEL: run:
+; CHECK-DAG: ld hl, 8960
+; CHECK-DAG: ld de, 8961
+; CHECK: call device
+; CHECK-NEXT: call poll
+; CHECK-NEXT: call fast_device
+; CHECK-NEXT: call device
 target triple = "z80"
 
 define internal fastcc void @device() nounwind {

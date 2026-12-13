@@ -1,0 +1,76 @@
+# RUN: llc -start-before=z80-regalloc -stop-after=z80-regalloc -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s
+
+# CHECK-LABEL: name: same
+# CHECK-NOT: %stack.
+# CHECK: CALL16 @external
+# CHECK-NEXT: $hl_alt = BANK_LD16ri 1234
+# CHECK-NEXT: CALL16 @external
+
+# CHECK-LABEL: name: different
+# CHECK: BANK_KNOWN16 $hl_alt, 1234
+# CHECK: BANK_LD16ri 1235
+# CHECK: CALL16 @external
+# CHECK-NEXT: $hl_alt = BANK_LD16ro %stack.0
+# CHECK-NEXT: CALL16 @external
+
+--- |
+  target triple = "z80"
+  declare void @external()
+  define void @same() minsize optsize { ret void }
+  define void @different() minsize optsize { ret void }
+...
+---
+name: same
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $f, $hl_alt
+    JQCC %bb.2, 1, implicit killed $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.3
+    liveins: $hl_alt
+    %0:b16 = BANK_KNOWN16 $hl_alt, 1234
+    JQ %bb.3
+  bb.2:
+    successors: %bb.3
+    %0:b16 = BANK_LD16ri 1234
+    JQ %bb.3
+  bb.3:
+    CALL16 @external, csr_z80_c, implicit $sps
+    $hl_alt = COPY %0
+    CALL16 @external, csr_z80_c, implicit $sps, implicit $hl_alt
+    RET16 implicit-def $sps, implicit $sps
+...
+...
+---
+name: different
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $f, $hl_alt
+    JQCC %bb.2, 1, implicit killed $f
+    JQ %bb.1
+  bb.1:
+    successors: %bb.3
+    liveins: $hl_alt
+    %0:b16 = BANK_KNOWN16 $hl_alt, 1234
+    JQ %bb.3
+  bb.2:
+    successors: %bb.3
+    %0:b16 = BANK_LD16ri 1235
+    JQ %bb.3
+  bb.3:
+    CALL16 @external, csr_z80_c, implicit $sps
+    $hl_alt = COPY %0
+    CALL16 @external, csr_z80_c, implicit $sps, implicit $hl_alt
+    RET16 implicit-def $sps, implicit $sps
+...
