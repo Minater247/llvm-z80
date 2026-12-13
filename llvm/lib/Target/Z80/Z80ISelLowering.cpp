@@ -276,6 +276,55 @@ MachineBasicBlock *Z80TargetLowering::EmitLoweredVariableShift(
   return Done;
 }
 
+// Sink a conditional accumulator update onto the fallthrough edge. The
+// unmodified value can then stay in A across a register bit test.
+static bool sinkSelectUpdate(MachineInstr &Select,
+                             MachineBasicBlock &Fallthrough,
+                             MachineBasicBlock &Join, Register Base,
+                             Register Updated, const TargetRegisterInfo &TRI) {
+  auto &MRI = Select.getMF()->getRegInfo();
+  if (!Updated.isVirtual() || !Base.isVirtual() ||
+      !MRI.hasOneNonDBGUse(Updated))
+    return false;
+  auto *Result = MRI.getVRegDef(Updated);
+  if (!Result || Result->getParent() != Select.getParent() ||
+      !Result->isCopy() || Result->getNumOperands() != 2 ||
+      Result->getOperand(1).getReg() != Z80::A ||
+      Result->getOperand(0).getSubReg())
+    return false;
+  auto *Test = Result->getNextNode();
+  if (!Test || Test->getNextNode() != &Select ||
+      Test->getOpcode() != Z80::BIT8gb || Test->readsRegister(Z80::A, &TRI))
+    return false;
+  auto *Op = Result->getPrevNode();
+  if (!Op)
+    return false;
+  switch (Op->getOpcode()) {
+  case Z80::OR8ai:
+  case Z80::AND8ai:
+  case Z80::XOR8ai:
+  case Z80::ADD8ai:
+  case Z80::SUB8ai:
+    break;
+  default:
+    return false;
+  }
+  auto *Input = Op->getPrevNode();
+  if (!Input || !Input->isCopy() || Input->getNumOperands() != 2 ||
+      Input->getOperand(0).getReg() != Z80::A ||
+      Input->getOperand(1).isUndef() || Input->getOperand(1).getReg() != Base ||
+      Input->getOperand(1).getSubReg() || Input->isBundled() ||
+      Op->isBundled() || Result->isBundled() ||
+      Join.computeRegisterLiveness(&TRI, Z80::A, Join.begin(), UINT_MAX) !=
+          MachineBasicBlock::LQR_Dead)
+    return false;
+  MRI.markUsesInDebugValueAsUndef(Updated);
+  Input->getOperand(1).setIsKill(false);
+  Fallthrough.splice(Fallthrough.end(), Select.getParent(),
+                     Input->getIterator(), Test->getIterator());
+  return true;
+}
+
 MachineBasicBlock *
 Z80TargetLowering::EmitLoweredSelect(MachineInstr &MI,
                                      MachineBasicBlock *BB) const {
@@ -336,8 +385,18 @@ Z80TargetLowering::EmitLoweredSelect(MachineInstr &MI,
   BB->addSuccessor(copy0MBB);
   BB->addSuccessor(copy1MBB);
 
-  BuildMI(BB, DL, TII->get(Z80::JQCC)).addMBB(copy1MBB)
-      .add(MI.getOperand(CCIdx));
+  auto CC = Z80::CondCode(MI.getOperand(CCIdx).getImm());
+  if (MI.getOpcode() == Z80::Select8 &&
+      (CC == Z80::COND_Z || CC == Z80::COND_NZ) &&
+      !MI.getOperand(1).getSubReg() && !MI.getOperand(2).getSubReg()) {
+    const auto &TRI = *Subtarget.getRegisterInfo();
+    if (!sinkSelectUpdate(MI, *copy0MBB, *copy1MBB, TrueReg, FalseReg, TRI) &&
+        sinkSelectUpdate(MI, *copy0MBB, *copy1MBB, FalseReg, TrueReg, TRI)) {
+      std::swap(TrueReg, FalseReg);
+      CC = Z80::GetOppositeBranchCondition(CC);
+    }
+  }
+  BuildMI(BB, DL, TII->get(Z80::JQCC)).addMBB(copy1MBB).addImm(CC);
 
   //  copy0MBB:
   //   %TrueVal = ...
