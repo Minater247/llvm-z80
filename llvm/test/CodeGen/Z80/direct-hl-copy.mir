@@ -1,0 +1,54 @@
+# RUN: llc -run-pass=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @direct() { ret void }
+  define void @keep_accumulator() { ret void }
+  define void @other_pairs() { ret void }
+...
+---
+name: direct
+tracksRegLiveness: true
+# CHECK-LABEL: name: direct
+# CHECK: $c = LD8gp $hl :: (volatile load (s8))
+# CHECK-NEXT: LD8pg $hl, $b :: (volatile store (s8))
+body: |
+  bb.0:
+    liveins: $hl, $b
+    $a = LD8ap $hl :: (volatile load (s8))
+    $c = COPY $a
+    $a = COPY $b
+    LD8pa $hl, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $c
+...
+---
+name: keep_accumulator
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_accumulator
+# CHECK: $a = LD8ap $hl
+# CHECK-NEXT: $c = COPY $a
+# CHECK-NEXT: LD8pa $hl, $a
+body: |
+  bb.0:
+    liveins: $hl
+    $a = LD8ap $hl
+    $c = COPY $a
+    LD8pa $hl, $a
+    RET16 implicit-def $sps, implicit $sps, implicit $c, implicit $a
+...
+---
+name: other_pairs
+tracksRegLiveness: true
+# CHECK-LABEL: name: other_pairs
+# CHECK: $a = LD8ap $de
+# CHECK-NEXT: $c = COPY $a
+# CHECK-NEXT: $a = COPY $b
+# CHECK-NEXT: LD8pa $de, $a
+body: |
+  bb.0:
+    liveins: $de, $b
+    $a = LD8ap $de
+    $c = COPY $a
+    $a = COPY $b
+    LD8pa $de, $a
+    RET16 implicit-def $sps, implicit $sps, implicit $c
+...

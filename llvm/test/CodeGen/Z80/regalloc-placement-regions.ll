@@ -10,13 +10,13 @@
 ; CHECK-LABEL: record:
 ; CHECK: add hl, hl
 ; CHECK-NEXT: add hl, hl
-; CHECK: ld (hl), a
+; CHECK: ld (hl), c
+; CHECK-NEXT: inc hl
+; CHECK-NEXT: ld (hl), a
 ; CHECK: inc hl
-; CHECK: ld (hl), a
-; CHECK: inc hl
-; CHECK: ld (hl), a
-; CHECK: inc hl
-; CHECK: ld (hl), a
+; CHECK-NEXT: ld (hl), e
+; CHECK-NEXT: inc hl
+; CHECK-NEXT: ld (hl), c
 ; CHECK: ret
 
 target triple = "z80"

@@ -438,6 +438,41 @@ static bool foldSpilledByteUpdate(MachineInstr &Store,
   return true;
 }
 
+// Selection allows BC and DE by routing the byte through A. Once allocation
+// chooses HL the memory instruction can name any general byte directly.
+static bool foldAccumulatorCopy(MachineInstr &Last,
+                                const TargetInstrInfo &TII) {
+  if (Last.getIterator() == Last.getParent()->begin() || Last.isBundled())
+    return false;
+  auto &First = *std::prev(Last.getIterator());
+  if (First.isBundled() || First.getNumOperands() != 2 ||
+      Last.getNumOperands() != 2)
+    return false;
+  bool Load = First.getOpcode() == Z80::LD8ap;
+  auto &Copy = Load ? Last : First;
+  auto &Mem = Load ? First : Last;
+  if (!Copy.isFullCopy() || Copy.getOperand(1).isUndef() ||
+      (!Load && Mem.getOpcode() != Z80::LD8pa))
+    return false;
+  unsigned Addr = Load ? 1 : 0;
+  auto &Byte = Mem.getOperand(1 - Addr);
+  Register Reg = Copy.getOperand(Load ? 0 : 1).getReg();
+  if (Mem.getOperand(Addr).getReg() != Z80::HL || Byte.getReg() != Z80::A ||
+      Copy.getOperand(Load ? 1 : 0).getReg() != Z80::A || Reg == Z80::A ||
+      !Z80::G8RegClass.contains(Reg))
+    return false;
+  Mem.setDesc(TII.get(Load ? Z80::LD8gp : Z80::LD8pg));
+  Byte.setReg(Reg);
+  if (Load)
+    Byte.setIsDead(Copy.getOperand(0).isDead());
+  else {
+    Byte.setIsKill(false);
+    Mem.getOperand(0).setIsKill(false);
+  }
+  Copy.eraseFromParent();
+  return true;
+}
+
 bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
   bool changed = false;
 
@@ -533,19 +568,26 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
-  // Only this copy pattern needs liveness. Avoid building a set of all live
-  // registers at every instruction merely to query BC at a few candidates.
+  SmallVector<MachineInstr *, 8> Direct;
   SmallPtrSet<const MachineInstr *, 8> BCDead, HLive, LLive;
   if (MF.getProperties().hasTracksLiveness()) {
     for (auto &MBB : MF) {
       if (llvm::none_of(MBB, [](const MachineInstr &MI) {
+            if (MI.getOpcode() == Z80::LD8ap)
+              return MI.getOperand(1).getReg() == Z80::HL;
+            if (MI.getOpcode() == Z80::LD8pa)
+              return MI.getOperand(0).getReg() == Z80::HL;
             return MI.isCopy() && MI.getOperand(0).getReg() == Z80::IY &&
                    MI.getOperand(1).getReg() == Z80::DE;
           }))
         continue;
       LiveRegUnits Live(TRI);
       Live.addLiveOuts(MBB);
-      for (const auto &MI : reverse(MBB)) {
+      for (auto &MI : reverse(MBB)) {
+        if ((MI.getOpcode() == Z80::LD8pa ||
+             (MI.isCopy() && MI.getOperand(1).getReg() == Z80::A)) &&
+            Live.available(Z80::A))
+          Direct.push_back(&MI);
         if (MI.isCopy() && MI.getOperand(0).getReg() == Z80::IY &&
             MI.getOperand(1).getReg() == Z80::DE && Live.available(Z80::BC)) {
           BCDead.insert(&MI);
@@ -558,6 +600,9 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
       }
     }
   }
+
+  for (auto *MI : Direct)
+    changed |= foldAccumulatorCopy(*MI, TII);
 
   for (auto &MBB : MF) {
     for (auto MI = MBB.begin(), End = MBB.end(); MI != End;) {
