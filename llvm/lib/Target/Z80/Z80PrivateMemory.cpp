@@ -149,7 +149,7 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
   DenseMap<Function *, std::unique_ptr<LoopInfo>> Loops;
   DenseMap<Function *, std::unique_ptr<BranchProbabilityInfo>> Probabilities;
   DenseMap<Function *, std::unique_ptr<BlockFrequencyInfo>> Frequencies;
-  for (GlobalVariable &G : M.globals()) {
+  for (GlobalVariable &G : make_early_inc_range(M.globals())) {
     if (!G.hasLocalLinkage() || G.isConstant() || G.isThreadLocal() ||
         G.getAddressSpace() || !G.getValueType()->isIntegerTy(8))
       continue;
@@ -196,6 +196,7 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
         }
       }
     } while (More);
+    SmallPtrSet<StoreInst *, 4> ExitStores;
     for (Function &F : M) {
       auto It = Accesses.find(&F);
       if (It == Accesses.end() || It->second.size() < 2 ||
@@ -392,7 +393,8 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
         for (BasicBlock &BB : F)
           if (auto *T = BB.getTerminator(); Publish.contains(T)) {
             B.SetInsertPoint(T);
-            B.CreateStore(B.CreateLoad(G.getValueType(), Slot), &G);
+            auto *Store = B.CreateStore(B.CreateLoad(G.getValueType(), Slot), &G);
+            ExitStores.insert(Store);
           }
       PromoteMemToReg({Slot}, *DT);
       F.setMemoryEffects(MemoryEffects::unknown());
@@ -400,6 +402,20 @@ bool Z80PrivateMemory::runOnModule(Module &M) {
         if (auto *C = dyn_cast<CallBase>(U))
           C->setMemoryEffects(MemoryEffects::unknown());
       Changed = true;
+    }
+
+    // A cursor initialized on every invocation can become entirely local
+    // after promotion. Keep publications at barriers and any value read by
+    // another function, including the next invocation of the same function.
+    if (!ExitStores.empty() && G.hasGlobalUnnamedAddr() && !G.hasSection() &&
+        llvm::all_of(G.users(), [&](User *U) {
+          if (auto *S = dyn_cast<StoreInst>(U))
+            return ExitStores.contains(S);
+          return isa<LoadInst>(U) && U->use_empty();
+        })) {
+      while (!G.use_empty())
+        cast<Instruction>(G.user_back())->eraseFromParent();
+      G.eraseFromParent();
     }
   }
   return Changed;
