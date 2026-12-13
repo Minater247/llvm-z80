@@ -12,6 +12,10 @@ if sys.argv[1] == '--emit':
         ir += (f'define i8 @{op}_{n}_{mask}(i8 %x) {{\n'
                f'  %s = {op} i8 %x, {n}\n  %r = and i8 %s, {mask}\n'
                '  ret i8 %r\n}\n')
+    for op, n, mask in cases:
+        ir += (f'define i8 @pre_{op}_{n}_{mask}(i8 %x) {{\n'
+               f'  %m = and i8 %x, {mask}\n  %r = {op} i8 %m, {n}\n'
+               '  ret i8 %r\n}\n')
     ir += """
 define i8 @overlap(i8 %x, ptr %out) {
   %s = lshr i8 %x, 3
@@ -41,6 +45,11 @@ b:
 }
 
 """
+    ir += 'define i8 @dispatch(i8 %x, i8 %which, ptr %p) {\n'
+    ir += '  %test = icmp eq i8 %which, 0\n  br i1 %test, label %a, label %b\n'
+    ir += 'a:\n  %t = lshr i8 %x, 4\n  %n = and i8 %t, 3\n  ret i8 %n\nb:\n'
+    ir += '  store volatile i8 %x, ptr %p\n' * 20
+    ir += '  ret i8 0\n}\n'
     Path(sys.argv[2]).write_text(ir)
     sys.exit()
 
@@ -60,6 +69,11 @@ for op, n, mask in cases:
         assert cpu.get('a') == expected, (op, n, mask, x, cpu.get('a'))
         assert cpu.sp == sp + 2 and cpu.get('ix') == ix
         assert cpu.writes <= set(range(sp - 256, sp))
+        cpu = execution.CPU(rng)
+        cpu.put('e', x)
+        cpu.run(program, entry=f'pre_{op}_{n}_{mask}')
+        expected = ((x & mask) >> n if op == 'lshr' else (x & mask) << n) & 255
+        assert cpu.get('a') == expected, (op, n, mask, x, cpu.get('a'))
 for x in range(256):
     cpu = execution.CPU(rng)
     cpu.put('e', x)
@@ -81,4 +95,4 @@ for x in range(256):
         cpu.put('d', mode)
         cpu.run(program, entry='branch_shifts')
         assert cpu.get('a') == ((x >> 2) & 1 if mode == 0 else (x >> 4) & 3)
-print(f'{256 * (len(cases) + 4)} masked shift executions passed')
+print(f'{256 * (2 * len(cases) + 4)} masked shift executions passed')

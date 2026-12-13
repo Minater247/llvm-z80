@@ -14,6 +14,14 @@
 ; CHECK: rrca
 ; CHECK-NEXT: and 120
 ; CHECK-NEXT: ret
+; CHECK-LABEL: pre_lshr_1_120:
+; CHECK: and 120
+; CHECK-NEXT: rrca
+; CHECK-NEXT: ret
+; CHECK-LABEL: pre_shl_3_15:
+; CHECK: and 15
+; CHECK-COUNT-3: rlca
+; CHECK-NEXT: ret
 ; CHECK-LABEL: overlap:
 ; CHECK: srl
 ; CHECK: srl
@@ -25,3 +33,7 @@
 ; CHECK: rrca
 ; CHECK-NOT: srl
 ; CHECK: ret
+; CHECK-LABEL: dispatch:
+; CHECK-NOT: srl
+; CHECK-COUNT-4: rrca
+; CHECK-NEXT: and 3

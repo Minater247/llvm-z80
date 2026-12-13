@@ -137,6 +137,7 @@ private:
   Z80::CondCode foldCond(Register CondReg, MachineIRBuilder &MIB,
                          MachineRegisterInfo &MRI,
                          Z80::CondCode PreferredCC = Z80::COND_INVALID) const;
+  bool selectMaskedInputShift(MachineInstr &I, MachineRegisterInfo &MRI) const;
   bool selectShift(MachineInstr &I, MachineRegisterInfo &MRI) const;
   bool selectFunnelShift(MachineInstr &I, MachineRegisterInfo &MRI) const;
   bool selectSetCond(unsigned ExtOpc, Register DstReg, Register CondReg,
@@ -507,6 +508,11 @@ bool Z80InstructionSelector::select(MachineInstr &I) const {
   }
 
   if (Opc == TargetOpcode::G_TRUNC && selectTruncInc(I, MRI))
+    return true;
+
+  if ((Opc == TargetOpcode::G_SHL || Opc == TargetOpcode::G_LSHR) &&
+      MRI.getType(I.getOperand(0).getReg()) == LLT::scalar(8) &&
+      selectMaskedInputShift(I, MRI))
     return true;
 
   if (selectImpl(I, *CoverageInfo))
@@ -2556,20 +2562,27 @@ bool Z80InstructionSelector::selectALU8(MachineInstr &I,
     // rotation cost.
     bool Shared = false;
     if (Count) {
+      auto CanShare = [&](const MachineInstr &Use) {
+        return Use.getParent() == I.getParent() && !Folded.contains(&Use) &&
+               (Use.getOpcode() == ShiftOpc ||
+                Use.getOpcode() == (ShiftOpc == TargetOpcode::G_SHL
+                                        ? Z80::SLA8g
+                                        : Z80::SRL8g));
+      };
       unsigned Budget = 16;
       for (const auto &Use : MRI.use_nodbg_instructions(Source)) {
-        if (Folded.contains(&Use))
-          continue;
-        if (!Budget--) {
+        if (CanShare(Use)) {
           Shared = true;
           break;
         }
-        if (Use.getParent() != I.getParent())
-          continue;
-        if (Use.getOpcode() == ShiftOpc ||
-            Use.getOpcode() ==
-                (ShiftOpc == TargetOpcode::G_SHL ? Z80::SLA8g : Z80::SRL8g)) {
-          Shared = true;
+        if (!--Budget) {
+          // Dispatch values can have many users outside this block. A local
+          // scan keeps the search bounded even for a large switch.
+          Budget = 32;
+          Shared = llvm::any_of(*I.getParent(), [&](const MachineInstr &MI) {
+            return !Budget-- ||
+                   (CanShare(MI) && MI.readsRegister(Source, &TRI));
+          });
           break;
         }
       }
@@ -3682,6 +3695,45 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
   }
 
   return OppositeCond ? Z80::GetOppositeBranchCondition(CC) : CC;
+}
+
+// Rotating a masked byte is exact when every bit that wraps around is
+// zero. Three accumulator rotates pay for both register copies even when
+// the value starts and ends outside A.
+bool Z80InstructionSelector::selectMaskedInputShift(
+    MachineInstr &I, MachineRegisterInfo &MRI) const {
+  Register Src = I.getOperand(1).getReg();
+  auto *Def = MRI.getVRegDef(Src);
+  if (!Def || Def->getOpcode() != TargetOpcode::G_AND)
+    return false;
+  auto Mask = getIConstantVRegVal(Def->getOperand(2).getReg(), MRI);
+  auto Amt = getIConstantVRegVal(I.getOperand(2).getReg(), MRI);
+  bool Left = I.getOpcode() == TargetOpcode::G_SHL;
+  if (!Mask || !Amt || Amt->isZero() || Amt->uge(8) ||
+      Amt->ugt(Left ? Mask->countl_zero() : Mask->countr_zero()))
+    return false;
+  unsigned Count = Amt->getZExtValue();
+  if (Count < 3) {
+    if (Left)
+      return false;
+    I.setDesc(TII.get(TargetOpcode::G_ROTR));
+    return selectFunnelShift(I, MRI);
+  }
+  Register Dst = I.getOperand(0).getReg();
+  if (!RBI.constrainGenericRegister(Src, Z80::R8RegClass, MRI) ||
+      !RBI.constrainGenericRegister(Dst, Z80::R8RegClass, MRI))
+    return false;
+  MachineIRBuilder B(I);
+  B.buildCopy(Z80::A, Src);
+  if (Count > 4) {
+    Count = 8 - Count;
+    Left = !Left;
+  }
+  for (unsigned N = 0; N != Count; ++N)
+    B.buildInstr(Left ? Z80::RLCA : Z80::RRCA);
+  B.buildCopy(Dst, Register(Z80::A));
+  I.eraseFromParent();
+  return true;
 }
 
 bool Z80InstructionSelector::selectShift(MachineInstr &I,
