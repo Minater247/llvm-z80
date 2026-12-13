@@ -117,6 +117,9 @@ static lto::Config createConfig(Ctx &ctx) {
   c.OptLevel = ctx.arg.ltoo;
   c.CPU = getCPUStr(ctx.arg.libraryOptions);
   c.MAttrs = getMAttrs(ctx.arg.libraryOptions);
+  if (ctx.arg.emachine == ELF::EM_Z80 && ctx.arg.relax && !ctx.arg.emitRelocs &&
+      !ctx.arg.relocatable && !ctx.arg.shared && !ctx.arg.pie)
+    c.MAttrs.emplace_back("+relax");
   if (ctx.arg.z80InterruptABI == "whole-program")
     c.MAttrs.emplace_back("+whole-program-interrupt-abi");
   c.CGOptLevel = ctx.arg.ltoCgo;

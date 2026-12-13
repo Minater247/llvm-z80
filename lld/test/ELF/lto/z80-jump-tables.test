@@ -1,0 +1,86 @@
+# REQUIRES: z80
+# RUN: split-file %s %t
+# RUN: %python %t/tables.py > %t/input.ll
+# RUN: llvm-as %t/input.ll -o %t/input.o
+# RUN: ld.lld --defsym=space=512 -T %t/layout.ld --enable-non-contiguous-regions %t/input.o -o %t/one
+# RUN: llvm-readelf -S -x .text %t/one | FileCheck %s --check-prefix=ONE
+# RUN: ld.lld --defsym=space=1024 -T %t/layout.ld --enable-non-contiguous-regions %t/input.o -o %t/both
+# RUN: llvm-readelf -S -x .text %t/both | FileCheck %s --check-prefix=BOTH
+# RUN: ld.lld --defsym=space=511 -T %t/layout.ld --enable-non-contiguous-regions %t/input.o -o %t/tight
+# RUN: llvm-readelf -S -x .text %t/tight | FileCheck %s --check-prefix=TIGHT
+# RUN: ld.lld --defsym=space=1024 -T %t/layout.ld %t/input.o -o %t/fixed
+# RUN: llvm-readelf -S -x .text %t/fixed | FileCheck %s --check-prefix=TIGHT
+# RUN: ld.lld --defsym=space=1024 -T %t/layout.ld --enable-non-contiguous-regions --no-relax %t/input.o -o %t/disabled
+# RUN: llvm-readelf -S %t/disabled | FileCheck %s --check-prefix=DISABLED
+# RUN: ld.lld --defsym=space=1024 -T %t/layout.ld --enable-non-contiguous-regions -mllvm -z80-align-byte-jump-tables=false %t/input.o -o %t/override
+# RUN: llvm-readelf -S %t/override | FileCheck %s --check-prefix=DISABLED
+# RUN: ld.lld -T %t/competing.ld --enable-non-contiguous-regions %t/input.o -o %t/competing
+# RUN: llvm-readelf -S -x .text %t/competing | FileCheck %s --check-prefix=ONE
+# RUN: opt -module-summary %t/input.ll -o %t/thin.o
+# RUN: ld.lld --thinlto-cache-dir=%t/cache --defsym=space=512 -T %t/layout.ld --enable-non-contiguous-regions %t/thin.o -o %t/thin
+# RUN: llvm-readelf -S -x .text %t/thin | FileCheck %s --check-prefix=ONE
+# RUN: ld.lld --thinlto-cache-dir=%t/cache --defsym=space=512 -T %t/layout.ld --enable-non-contiguous-regions --no-relax %t/thin.o -o %t/cached
+# RUN: llvm-readelf -S %t/cached | FileCheck %s --check-prefix=DISABLED
+
+# The aligned dispatch loads the page into H. The unaligned dispatch adds
+# a zero-extended index to the full address in HL. Moving the first table
+# changes the address that the second dispatch must use.
+# ONE: .pool PROGBITS 00002001 {{[0-9a-f]+}} 000200
+# ONE: .extra PROGBITS 00003000 {{[0-9a-f]+}} 000200
+# ONE: 6f 26307e24 666fe900
+# ONE: 4f 21012006 00097e24 666fe9
+
+# BOTH: .extra PROGBITS 00003000 {{[0-9a-f]+}} 000400
+# BOTH: 6f 26307e24 666fe900
+# BOTH: 6f 26327e24 666fe900
+
+# TIGHT: .pool PROGBITS 00002001 {{[0-9a-f]+}} 000400
+# TIGHT: 4f 21012006 00097e24 666fe9
+# TIGHT: 4f 21012206 00097e24 666fe9
+
+# DISABLED: .pool PROGBITS 00002001 {{[0-9a-f]+}} 000400
+
+#--- layout.ld
+ENTRY(first)
+EXTERN(second)
+MEMORY {
+  code(rx) : ORIGIN = 0x100, LENGTH = 0x1000
+  pool(r) : ORIGIN = 0x2001, LENGTH = 0x400
+  extra(r) : ORIGIN = 0x3000, LENGTH = space
+}
+SECTIONS {
+  .text : { *(.text*) } >code
+  .pool : { *(.rodata*) } >pool
+  .extra : { *(.rodata*) } >extra
+}
+
+#--- competing.ld
+ENTRY(first)
+EXTERN(second)
+MEMORY {
+  code(rx) : ORIGIN = 0x100, LENGTH = 0x1000
+  pool(r) : ORIGIN = 0x2001, LENGTH = 0x400
+  busy(r) : ORIGIN = 0x2800, LENGTH = 0x200
+  extra(r) : ORIGIN = 0x3000, LENGTH = 0x200
+}
+SECTIONS {
+  .text : { *(.text*) } >code
+  .pool : { *(.rodata*) } >pool
+  .busy : { *(.rodata*) BYTE(1) } >busy
+  .extra : { *(.rodata*) } >extra
+}
+
+#--- tables.py
+print('target triple = "z80"')
+print('target datalayout = "e-m:e-p:16:8-p2:8:8-p3:16:8-i16:8-i24:8-i32:8-i48:8-i64:8-i96:8-f32:8-f64:8-a:8-n8:16-S8"')
+for name, count in [('first', 13), ('second', 17)]:
+    print(f'define i8 @{name}(i8 %v, i8 %x) noinline minsize optsize {{')
+    print('  switch i8 %v, label %other [')
+    for v in range(-128, 127):
+        print(f'    i8 {v}, label %dest{v % count}')
+    print('  ]')
+    for i in range(count):
+        op = ["add", "xor", "or", "sub"][i % 4]
+        print(f'dest{i}: %val{i} = {op} i8 %x, {i}')
+        print(f'  ret i8 %val{i}')
+    print('other: ret i8 42\n}')
