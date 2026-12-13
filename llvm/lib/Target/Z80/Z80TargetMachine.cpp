@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Z80TargetMachine.h"
+#include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "TargetInfo/Z80TargetInfo.h"
 #include "Z80.h"
 #include "Z80Subtarget.h"
@@ -19,6 +20,7 @@
 #include "Z80MachineFunctionInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/CallGraphSCCPass.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include "llvm/CodeGen/GlobalISel/CSEInfo.h"
 #include "llvm/CodeGen/GlobalISel/CallLowering.h"
@@ -111,6 +113,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeZ80Target() {
   initializeZ80RegisterAllocatorPass(PR);
   initializeZ80AlternateRegAllocatorPass(PR);
   initializeZ80BankRegionAllocatorPass(PR);
+  initializeZ80InterruptStatePass(PR);
   initializeZ80LateCopyPropagationPass(PR);
   initializeZ80StackStreamPass(PR);
 }
@@ -319,6 +322,14 @@ void Z80PassConfig::addPreEmitPass2() {
   // IPRA needs the logical register definitions. Expanding a bank region
   // introduces paired EXX instructions that define even the untouched pairs.
   addPass(createZ80BankRegionAllocator());
+  if (getZ80TargetMachine().getMCSubtargetInfo().hasFeature(
+          Z80::FeatureWholeProgramInterruptABI)) {
+    addPass(createZ80InterruptState());
+    // The module pass ends the call graph traversal. Resume it for emission
+    // so unreachable internal functions skipped by IPRA stay uncompiled.
+    if (requiresCodeGenSCCOrder())
+      addPass(new DummyCGSCCPass);
+  }
   addPass(createZ80LateCopyPropagation());
   addPass(createZ80StackStream());
   addPass(createZ80BranchSelectorPass());

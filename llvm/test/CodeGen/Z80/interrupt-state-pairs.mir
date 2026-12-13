@@ -1,0 +1,117 @@
+# RUN: llc -mattr=+alternate-regs,+whole-program-interrupt-abi -start-before=z80-interrupt-state -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: sed 's/DEC16r .de/LD16gm @left/' %s > %t.mir
+# RUN: llc -mattr=+alternate-regs,+whole-program-interrupt-abi -start-before=z80-interrupt-state -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=RELOAD
+#
+# RUN: sed '/^    .* = LD16ri 456/d' %s > %t.live.mir
+# RUN: llc -mattr=+alternate-regs,+whole-program-interrupt-abi -start-before=z80-interrupt-state -verify-machineinstrs %t.live.mir -o - | FileCheck %s --check-prefix=LIVE
+#
+# When the store needs both bytes of the snapshot, using the resident low
+# byte for the subtraction would leave the primary HL with the wrong value.
+# LIVE-LABEL: run:
+# LIVE: ld hl, (right)
+# LIVE: di
+# LIVE-NEXT: ld hl, (left)
+# LIVE-NEXT: ei
+# LIVE-NEXT: sub l
+# LIVE-NEXT: ld (1234), a
+# LIVE-NEXT: ld (1236), hl
+#
+# The second read of left needs an up-to-date memory copy. The other word
+# remains eligible for promotion.
+# RELOAD-LABEL: irq:
+# RELOAD: push de
+# RELOAD: ld de, (left)
+# RELOAD: ld (left), de
+# RELOAD: pop de
+# RELOAD-LABEL: run:
+# RELOAD: ld hl, (right)
+# RELOAD: ei
+# RELOAD: di
+# RELOAD: ld de, (left)
+# RELOAD-NOT: (right)
+# RELOAD: ld (left), de
+#
+# Independent words can share an activation without sharing a pair.
+# CHECK-LABEL: irq:
+# CHECK-NOT: push
+# CHECK: exx
+# CHECK-NEXT: dec de
+# CHECK-NEXT: inc hl
+# CHECK-NEXT: exx
+# CHECK-NEXT: ei
+# CHECK-NEXT: reti
+# CHECK-LABEL: run:
+# CHECK: exx
+# CHECK-NEXT: ld de, (left)
+# CHECK-NEXT: ld hl, (right)
+# CHECK-NEXT: exx
+# CHECK-NEXT: ei
+# CHECK: di
+# CHECK-NEXT: exx
+# The exchange must restore the primary bank in the EI delay slot.
+# CHECK-NEXT: sub e
+# CHECK-NEXT: ei
+# CHECK-NEXT: exx
+# CHECK-NEXT: ld (1234), a
+# CHECK: di
+# CHECK-NEXT: exx
+# CHECK-NEXT: inc de
+# CHECK-NEXT: dec hl
+# CHECK-NEXT: exx
+# CHECK-NEXT: ei
+--- |
+  target triple = "z80"
+  @left = internal global i16 0
+  @right = internal global i16 0
+  define void @irq() nounwind "interrupt"="Generic" { ret void }
+  define void @run() noreturn nounwind { unreachable }
+...
+---
+name: irq
+body: |
+  bb.0:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    frame-setup BANK_PUSH16 $de_alt, implicit-def $sps, implicit $sps
+    frame-setup BANK_PUSH16 $hl_alt, implicit-def $sps, implicit $sps
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $de = LD16gm @left
+    $hl = LD16am @right
+    $de = DEC16r $de
+    $hl = INC16r $hl
+    LD16mg @left, $de
+    LD16ma @right, $hl
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $hl_alt = frame-destroy BANK_POP16 implicit-def $sps, implicit $sps
+    $de_alt = frame-destroy BANK_POP16 implicit-def $sps, implicit $sps
+    EI
+    RETI16 implicit-def $sps, implicit $sps
+...
+---
+name: run
+body: |
+  bb.0:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    EI
+    NOP
+    $a = LD8ri 9
+    DI
+    $hl = LD16am @left
+    EI
+    SUB8ar $l, implicit-def $a, implicit-def $f, implicit $a
+    LD8ma 1234, implicit $a :: (volatile store (s8))
+    $hl = LD16ri 456
+    LD16ma 1236, $hl :: (volatile store (s16))
+  bb.1:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    DI
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $de = LD16gm @left
+    $hl = LD16am @right
+    $de = INC16r $de
+    $hl = DEC16r $hl
+    LD16mg @left, $de
+    LD16ma @right, $hl
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    EI
+    JQ %bb.1
+...

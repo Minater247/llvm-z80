@@ -58,6 +58,7 @@ FunctionPass *createZ80AlternateRegAllocator();
 FunctionPass *createZ80BankRegionAllocator();
 FunctionPass *createZ80LateCopyPropagation();
 FunctionPass *createZ80StackStream();
+ModulePass *createZ80InterruptState();
 ModulePass *createZ80StatePromotion(const Z80TargetMachine &TM);
 FunctionPass *createZ80PrepareDispatch(const Z80TargetMachine &TM);
 FunctionPass *createZ80NarrowCounters(const Z80TargetMachine &TM);
@@ -78,6 +79,7 @@ void initializeZ80ExIncOptPass(PassRegistry &);
 void initializeZ80RegisterAllocatorPass(PassRegistry &);
 void initializeZ80AlternateRegAllocatorPass(PassRegistry &);
 void initializeZ80BankRegionAllocatorPass(PassRegistry &);
+void initializeZ80InterruptStatePass(PassRegistry &);
 void initializeZ80LateCopyPropagationPass(PassRegistry &);
 void initializeZ80StackStreamPass(PassRegistry &);
 
