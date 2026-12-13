@@ -15,7 +15,9 @@
 #include "Z80.h"
 #include "Z80RegisterInfo.h"
 #include "Z80Subtarget.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -553,6 +555,116 @@ static bool shareAbsoluteStoreAddresses(MachineFunction &MF) {
   return Changed;
 }
 
+// A register-only call can return through a shared epilogue even when its
+// path needs no stack storage. Once frame lowering has chosen the actual
+// saves, a private RET can bypass both halves of an IX frame.
+static bool deferIndexFrame(MachineFunction &MF,
+                            const TargetRegisterInfo &TRI) {
+  const auto &MFI = MF.getFrameInfo();
+  const auto &F = MF.getFunction();
+  auto &Entry = MF.front();
+  if (MF.size() < 4 || Entry.empty() ||
+      !Entry.front().getFlag(MachineInstr::FrameSetup) ||
+      MF.needsFrameMoves() || F.hasPersonalityFn() ||
+      F.hasFnAttribute("interrupt") || F.hasFnAttribute(Attribute::Naked) ||
+      F.hasOptNone() || MF.disableFramePointerElim() ||
+      MFI.hasVarSizedObjects() || MFI.hasOpaqueSPAdjustment() ||
+      MFI.isFrameAddressTaken() || MFI.isReturnAddressTaken() ||
+      MFI.hasStackMap() || MFI.hasPatchPoint() || !MFI.getSavePoints().empty())
+    return false;
+
+  auto End = Entry.begin();
+  for (unsigned Opc : {Z80::PUSH16r, Z80::LD16ri, Z80::ADD16as}) {
+    if (End == Entry.end() || !End->getFlag(MachineInstr::FrameSetup) ||
+        End->getOpcode() != Opc || End->getOperand(0).getReg() != Z80::IX)
+      return false;
+    ++End;
+  }
+  while (End != Entry.end() && End->getFlag(MachineInstr::FrameSetup)) {
+    if (End->getOpcode() != Z80::PUSH16r || !End->getOperand(0).isUndef())
+      return false;
+    ++End;
+  }
+
+  auto FindFrameEntry = [&](MachineBasicBlock &Fast,
+                            MachineBasicBlock &Exit) -> MachineBasicBlock * {
+    // Every edge leaving the predecessors of Fast must enter the same
+    // framed region, apart from the return we are about to split. Walking
+    // backwards also catches backedges that would execute the prologue twice.
+    SmallPtrSet<MachineBasicBlock *, 16> Prefix;
+    SmallVector<MachineBasicBlock *, 16> Work = {&Fast};
+    while (!Work.empty()) {
+      auto *BB = Work.pop_back_val();
+      if (!Prefix.insert(BB).second)
+        continue;
+      if (BB == &Exit || BB->isEHPad() || BB->hasAddressTaken())
+        return nullptr;
+      // CALL16 pushes its own return address and balances SP on return.
+      // Any stack arguments or explicit adjustments would also touch SP
+      // outside the call.
+      for (auto &MI : make_range(BB == &Entry ? End : BB->begin(), BB->end())) {
+        if (MI.isInlineAsm() || MI.isCFIInstruction() || MI.isReturn() ||
+            MI.getFlag(MachineInstr::FrameSetup) ||
+            MI.getFlag(MachineInstr::FrameDestroy) ||
+            MI.readsRegister(Z80::IX, &TRI) ||
+            MI.modifiesRegister(Z80::IX, &TRI) ||
+            (MI.getOpcode() != Z80::CALL16 &&
+             (MI.readsRegister(Z80::SPS, &TRI) ||
+              MI.modifiesRegister(Z80::SPS, &TRI))))
+          return nullptr;
+      }
+      llvm::append_range(Work, BB->predecessors());
+    }
+    if (!Prefix.contains(&Entry))
+      return nullptr;
+    MachineBasicBlock *Start = nullptr;
+    for (auto *BB : Prefix)
+      for (auto *Succ : BB->successors()) {
+        if (Prefix.contains(Succ) || (BB == &Fast && Succ == &Exit))
+          continue;
+        if (Start || Succ == &Exit || Succ->pred_size() != 1 ||
+            Succ->hasAddressTaken() || Succ->isEHPad() ||
+            Succ->computeRegisterLiveness(&TRI, Z80::F, Succ->begin(),
+                                          UINT_MAX) !=
+                MachineBasicBlock::LQR_Dead)
+          return nullptr;
+        Start = Succ;
+      }
+    return Start;
+  };
+
+  for (auto &Exit : MF) {
+    if (Exit.pred_size() < 2 || Exit.size() != 3 ||
+        Exit.front().getOpcode() != Z80::LD16sa ||
+        Exit.front().getOperand(0).getReg() != Z80::IX ||
+        !Exit.front().getFlag(MachineInstr::FrameDestroy) ||
+        Exit.back().getOpcode() != Z80::RET16 ||
+        Exit.back().readsRegister(Z80::IX, &TRI))
+      continue;
+    auto &Pop = *std::next(Exit.begin());
+    if (Pop.getOpcode() != Z80::POP16r ||
+        Pop.getOperand(0).getReg() != Z80::IX ||
+        !Pop.getFlag(MachineInstr::FrameDestroy))
+      continue;
+    for (auto *Fast : Exit.predecessors()) {
+      if (Fast->succ_size() != 1 || Fast->empty() ||
+          Fast->back().getOpcode() != Z80::JQ || Fast->back().isBundled() ||
+          Fast->getFirstTerminator() != std::prev(Fast->end()) ||
+          Fast->back().getOperand(0).getMBB() != &Exit)
+        continue;
+      auto *Start = FindFrameEntry(*Fast, Exit);
+      if (!Start)
+        continue;
+      Start->splice(Start->begin(), &Entry, Entry.begin(), End);
+      Fast->back().eraseFromParent();
+      Fast->push_back(MF.CloneMachineInstr(&Exit.back()));
+      Fast->removeSuccessor(&Exit);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   TRI = MF.getSubtarget().getRegisterInfo();
@@ -962,7 +1074,8 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
       debug(*MIB);
     }
   }
-  return shareAbsoluteStoreAddresses(MF) || Changed;
+  Changed |= shareAbsoluteStoreAddresses(MF);
+  return deferIndexFrame(MF, *TRI) || Changed;
 }
 
 char Z80MachineLateOptimization::ID = 0;
