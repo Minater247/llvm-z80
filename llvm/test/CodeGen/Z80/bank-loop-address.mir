@@ -1,0 +1,107 @@
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-late-copy -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @reuse_pair() noreturn { unreachable }
+  define void @live_pairs() noreturn { unreachable }
+  define void @exit_values() noreturn { unreachable }
+...
+---
+name: reuse_pair
+tracksRegLiveness: true
+# CHECK-LABEL: name: reuse_pair
+# CHECK: $bc = LD16ri 17152
+# CHECK-NEXT: LD8pa $bc, $a :: (volatile store (s8))
+# CHECK-NEXT: $hl = LD16ri 8320
+# CHECK: $a = LD8ap $bc :: (volatile load (s8))
+# CHECK: EXX16
+# CHECK: EXX16
+# CHECK-NOT: LD16ri
+# CHECK: INC8p $hl
+body: |
+  bb.0:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    $a = LD8ri 12
+    LD8ma 17152, implicit $a :: (volatile store (s8))
+  bb.1:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    LD8am 17152, implicit-def $a :: (volatile load (s8))
+    BIT8gb $a, 0, implicit-def $f
+    JQCC %bb.1, 1, implicit $f
+  bb.2:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $hl = INC16r $hl
+    $bc = DEC16r $bc
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $hl = LD16ri 8320
+    INC8p $hl, implicit-def $f :: (volatile store (s8)), (volatile load (s8))
+    JQ %bb.1
+...
+---
+name: live_pairs
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_pairs
+# The low bytes are still needed in the primary bank.
+# CHECK: LD8ma 17152
+# CHECK: LD8am 17152
+# CHECK: $hl = LD16ri 8320
+# CHECK-NEXT: INC8p $hl
+body: |
+  bb.0:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    $a = LD8ri 12
+    LD8ma 17152, implicit $a :: (volatile store (s8))
+  bb.1:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    LD8am 17152, implicit-def $a :: (volatile load (s8))
+    BIT8gb $a, 0, implicit-def $f
+    JQCC %bb.1, 1, implicit $f
+  bb.2:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $hl = INC16r $hl
+    $bc = DEC16r $bc
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $a = LD8gg $c
+    ADD8ar $e, implicit-def $a, implicit-def $f, implicit $a
+    ADD8ar $l, implicit-def $a, implicit-def $f, implicit $a
+    LD8ma 2048, implicit $a :: (volatile store (s8))
+    $hl = LD16ri 8320
+    INC8p $hl, implicit-def $f :: (volatile store (s8)), (volatile load (s8))
+    JQ %bb.1
+...
+---
+name: exit_values
+tracksRegLiveness: true
+# The exit needs C and E even though the loop has no primary uses of them.
+# Moving the load of HL would also change which instruction runs after EI.
+# CHECK-LABEL: name: exit_values
+# CHECK-NOT: LD16ri
+# CHECK: LD8ma 17152
+# CHECK: LD8am 17152
+# CHECK: EI
+# CHECK-NEXT: $hl = LD16ri 8320
+# CHECK-NEXT: INC8p $hl
+body: |
+  bb.0:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    $a = LD8ri 12
+    LD8ma 17152, implicit $a :: (volatile store (s8))
+  bb.1:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    LD8am 17152, implicit-def $a :: (volatile load (s8))
+    DI
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $bc = INC16r $bc
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    EI
+    $hl = LD16ri 8320
+    INC8p $hl, implicit-def $f :: (volatile store (s8)), (volatile load (s8))
+    JQCC %bb.1, 1, implicit $f
+  bb.2:
+    liveins: $c, $e
+    $a = LD8gg $c
+    ADD8ar $e, implicit-def $a, implicit-def $f, implicit $a
+    LD8ma 2048, implicit $a :: (volatile store (s8))
+    JQ %bb.2
+...

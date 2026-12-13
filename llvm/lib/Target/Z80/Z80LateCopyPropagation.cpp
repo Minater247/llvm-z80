@@ -8,7 +8,8 @@
 // Pseudo expansion and bank-region allocation can leave repeated byte moves.
 // Track value identity in physical byte registers, including exchanges, to
 // reuse copies and cheaper memory addresses. The state has fixed size and is
-// discarded at every basic-block boundary.
+// discarded at every basic-block boundary. In loops with balanced exchanges,
+// track the two banks separately to keep invariant addresses in primary pairs.
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/Z80MCTargetDesc.h"
@@ -16,7 +17,11 @@
 #include "Z80InstrInfo.h"
 #include "Z80Subtarget.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/CodeGen/RegisterUsageInfo.h"
 #include "llvm/Support/MathExtras.h"
 #include <array>
 
@@ -40,11 +45,210 @@ public:
   }
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.setPreservesCFG();
+    AU.addUsedIfAvailable<PhysicalRegisterUsageInfoWrapperLegacy>();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 } // namespace
+
+static bool emptyBarrier(const MachineInstr &MI) {
+  return MI.getOpcode() == TargetOpcode::INLINEASM &&
+         !MI.getOperand(0).getSymbolName()[0] &&
+         llvm::all_of(drop_begin(MI.operands(), 2),
+                      [](const MachineOperand &MO) { return MO.isMetadata(); });
+}
+
+static bool absoluteAccess(const MachineInstr &MI) {
+  return (MI.getOpcode() == Z80::LD8ma || MI.getOpcode() == Z80::LD8am) &&
+         MI.getOperand(0).isImm() && MI.getNumOperands() == 2 &&
+         !MI.isBundled();
+}
+
+// A balanced EXX region restores the primary pair even if the instructions
+// inside it modify the corresponding alternate pair. Check both register
+// names because a bank transfer can access the inactive pair as well.
+static bool availableInLoop(MachineLoop &L, MCRegister R,
+                            const Z80RegisterInfo &TRI,
+                            const MachineInstr *Load,
+                            SmallVectorImpl<MachineInstr *> *Accesses) {
+  MCRegister Alt = R == Z80::HL   ? Z80::HL_ALT
+                   : R == Z80::DE ? Z80::DE_ALT
+                                  : Z80::BC_ALT;
+  bool Banked = false;
+  for (auto *BB : L.blocks()) {
+    bool Swapped = false, Defined = false;
+    for (auto &MI : *BB) {
+      if (MI.isDebugInstr() || emptyBarrier(MI))
+        continue;
+      if (MI.isBundled() || MI.isCall() || MI.isReturn() || MI.isInlineAsm())
+        return false;
+      if (MI.getOpcode() == Z80::EXX16) {
+        Swapped = !Swapped;
+        Banked = true;
+        continue;
+      }
+      if (&MI == Load) {
+        if (Swapped)
+          return false;
+        Defined = true;
+        continue;
+      }
+      if (Swapped) {
+        if (MI.isTerminator() || MI.readsRegister(Alt, &TRI) ||
+            MI.modifiesRegister(Alt, &TRI))
+          return false;
+      } else {
+        if (MI.modifiesRegister(R, &TRI) ||
+            (!Defined && MI.readsRegister(R, &TRI)))
+          return false;
+        if (Accesses && absoluteAccess(MI))
+          Accesses->push_back(&MI);
+      }
+    }
+    if (Swapped)
+      return false;
+    for (auto *Succ : BB->successors())
+      if (!L.contains(Succ))
+        for (auto LI : Succ->liveins())
+          if (TRI.regsOverlap(LI.PhysReg, R))
+            return false;
+  }
+  return Banked;
+}
+
+static void keepLive(MachineLoop &L, MCRegister R, const Z80RegisterInfo &TRI) {
+  for (auto *BB : L.blocks()) {
+    if (!BB->isLiveIn(R))
+      BB->addLiveIn(R);
+    for (auto &MI : *BB)
+      MI.clearRegisterKills(R, &TRI);
+  }
+}
+
+static bool followsEnable(const MachineBasicBlock &BB,
+                          MachineBasicBlock::const_iterator At) {
+  while (At != BB.begin()) {
+    const auto &MI = *--At;
+    if (!MI.isDebugInstr() && !emptyBarrier(MI))
+      return MI.getOpcode() == Z80::EI;
+  }
+  return llvm::any_of(BB.predecessors(), [](const MachineBasicBlock *Pred) {
+    for (auto &MI : reverse(*Pred))
+      if (!MI.isDebugInstr() && !emptyBarrier(MI))
+        return MI.getOpcode() == Z80::EI;
+    return true;
+  });
+}
+
+// Two absolute byte accesses save four bytes in exchange for a three-byte
+// immediate. Leave the accesses themselves in place, including volatile I/O.
+static bool cacheAddress(MachineLoop &L, MachineBasicBlock &Pre,
+                         const Z80RegisterInfo &TRI, const Z80InstrInfo &TII,
+                         ArrayRef<uint32_t> Mask) {
+  auto &F = Pre.getParent()->getFunction();
+  if (F.hasFnAttribute("interrupt") || !llvm::any_of(Pre, absoluteAccess))
+    return false;
+  for (MCRegister R : {Z80::BC, Z80::DE, Z80::HL}) {
+    // The caller may already rely on preservation of either byte through IPRA.
+    if (!F.doesNotReturn() &&
+        (Mask.empty() ||
+         !MachineOperand::clobbersPhysReg(Mask.data(),
+                                          TRI.getSubReg(R, Z80::sub_low)) ||
+         !MachineOperand::clobbersPhysReg(Mask.data(),
+                                          TRI.getSubReg(R, Z80::sub_high))))
+      continue;
+    SmallVector<MachineInstr *> Accesses;
+    if (!availableInLoop(L, R, TRI, nullptr, &Accesses) || Accesses.empty())
+      continue;
+    for (auto &MI : reverse(Pre)) {
+      if (MI.isCall() || MI.isInlineAsm() || MI.isBundled() ||
+          MI.modifiesRegister(R, &TRI) || MI.readsRegister(R, &TRI))
+        break;
+      if (!absoluteAccess(MI) || followsEnable(Pre, MI))
+        continue;
+      int64_t Address = MI.getOperand(0).getImm();
+      if (!llvm::any_of(Accesses, [&](auto *Use) {
+            return Use->getOperand(0).getImm() == Address;
+          }))
+        continue;
+      BuildMI(Pre, MI, MI.getDebugLoc(), TII.get(Z80::LD16ri), R)
+          .addImm(Address);
+      Accesses.push_back(&MI);
+      for (auto *Use : Accesses) {
+        if (Use->getOperand(0).getImm() != Address)
+          continue;
+        auto &BB = *Use->getParent();
+        if (Use->getOpcode() == Z80::LD8am)
+          BuildMI(BB, Use, Use->getDebugLoc(), TII.get(Z80::LD8ap), Z80::A)
+              .addReg(R)
+              .cloneMemRefs(*Use);
+        else
+          BuildMI(BB, Use, Use->getDebugLoc(), TII.get(Z80::LD8pa))
+              .addReg(R)
+              .addReg(Z80::A)
+              .cloneMemRefs(*Use);
+        Use->eraseFromParent();
+      }
+      keepLive(L, R, TRI);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool hoistPairConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
+                               const Z80InstrInfo &TII,
+                               PhysicalRegisterUsageInfoWrapperLegacy *Usage) {
+  if (!MF.getRegInfo().tracksLiveness() || MF.size() < 3 ||
+      !llvm::any_of(MF, [](const MachineBasicBlock &BB) {
+        return llvm::any_of(BB, [](const MachineInstr &MI) {
+          return MI.getOpcode() == Z80::EXX16;
+        });
+      }))
+    return false;
+  MachineDominatorTree DT(MF);
+  MachineLoopInfo Loops(DT);
+  bool Changed = false;
+  ArrayRef<uint32_t> Mask;
+  if (Usage)
+    Mask = Usage->getPRUI().getRegUsageInfo(MF.getFunction());
+  for (auto *L : Loops.getLoopsInPreorder()) {
+    auto *Pre = L->getLoopPreheader();
+    if (!Pre || Pre->empty())
+      continue;
+    auto At = Pre->getFirstTerminator();
+    if ((At != Pre->end() && At->getOpcode() != Z80::JQ) ||
+        followsEnable(*Pre, At))
+      continue;
+    SmallVector<MCRegister, 3> Tried;
+    for (auto *Latch : L->getHeader()->predecessors()) {
+      if (!L->contains(Latch))
+        continue;
+      for (auto &Load : make_early_inc_range(*Latch)) {
+        if (Load.getOpcode() != Z80::LD16ri || !Load.getOperand(1).isImm() ||
+            Load.getFlag(MachineInstr::FrameSetup) ||
+            Load.getFlag(MachineInstr::FrameDestroy) || Load.isBundled() ||
+            followsEnable(*Latch, Load))
+          continue;
+        MCRegister R = Load.getOperand(0).getReg();
+        if (R != Z80::HL && R != Z80::BC && R != Z80::DE)
+          continue;
+        if (llvm::is_contained(Tried, R))
+          continue;
+        Tried.push_back(R);
+        if (!availableInLoop(*L, R, TRI, &Load, nullptr))
+          continue;
+        Pre->splice(At, Latch, Load);
+        Load.getOperand(0).setIsDead(false);
+        keepLive(*L, R, TRI);
+        Changed = true;
+      }
+    }
+    Changed |= cacheAddress(*L, *Pre, TRI, TII, Mask);
+  }
+  return Changed;
+}
 
 bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
@@ -251,6 +455,10 @@ bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
       Changed = true;
     }
   }
+  if (ST.is16Bit() && !ST.hasEZ80Ops() && ST.useAlternateRegs())
+    Changed |= hoistPairConstants(
+        MF, TRI, TII,
+        getAnalysisIfAvailable<PhysicalRegisterUsageInfoWrapperLegacy>());
   return Changed;
 }
 
