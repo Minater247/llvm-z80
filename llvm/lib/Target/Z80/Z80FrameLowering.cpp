@@ -782,11 +782,52 @@ void Z80FrameLowering::orderFrameObjects(const MachineFunction &MF,
     std::rotate(Best, std::next(Best), Objects.end());
 }
 
+// An allocation PUSH can initialize a spill slot when its value is available
+// at entry. Count back from the final SP through the allocation instructions
+// so callee saves and padding cannot be mistaken for the slot.
+static void foldInitialSpill(MachineFunction &MF, int LocalArea) {
+  auto &Entry = MF.front();
+  const auto &MFI = MF.getFrameInfo();
+  auto Store = llvm::find_if_not(Entry, [](const MachineInstr &MI) {
+    return MI.getFlag(MachineInstr::FrameSetup);
+  });
+  if (Store == Entry.end() || Store->getOpcode() != Z80::LD88or)
+    return;
+  int FI = wordSpill(*Store, MFI);
+  if (FI < 0 || Store->getOperand(2).isUndef() ||
+      Store->getOperand(2).getSubReg())
+    return;
+  int64_t Offset = MFI.getObjectOffset(FI) - LocalArea + MFI.getStackSize();
+  auto I = Store;
+  while (I != Entry.begin() && Offset >= 0) {
+    --I;
+    if (I->isBundled())
+      return;
+    if (I->getOpcode() == Z80::DEC16s) {
+      --Offset;
+      continue;
+    }
+    if (I->getOpcode() != Z80::PUSH16r || !I->getOperand(0).isUndef() ||
+        !I->memoperands_empty())
+      return;
+    if (!Offset) {
+      I->getOperand(0).setReg(Store->getOperand(2).getReg());
+      I->getOperand(0).setIsUndef(false);
+      I->getOperand(0).setIsKill(Store->getOperand(2).isKill());
+      I->cloneMemRefs(MF, *Store);
+      Store->eraseFromParent();
+      return;
+    }
+    Offset -= 2;
+  }
+}
+
 void Z80FrameLowering::processFunctionBeforeFrameIndicesReplaced(
     MachineFunction &MF, RegScavenger *RS) const {
   const auto &MFI = MF.getFrameInfo();
   if (!canUseStackTop(MF) || MFI.getStackSize() < 2 || !isFPSaved(MF))
     return;
+  foldInitialSpill(MF, getOffsetOfLocalArea());
   int Top = -1;
   for (int FI = 0; FI < MFI.getObjectIndexEnd(); ++FI)
     if (!MFI.isDeadObjectIndex(FI) && isWordSpillSlot(MFI, FI) &&

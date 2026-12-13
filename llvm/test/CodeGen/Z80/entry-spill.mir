@@ -1,0 +1,40 @@
+# RUN: llc -run-pass=prolog-epilog -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @initial() minsize optsize nounwind { ret void }
+  define void @ordered() minsize optsize nounwind { ret void }
+...
+---
+name: initial
+# CHECK-LABEL: name: initial
+# CHECK: frame-setup PUSH16r killed $de, {{.*}}(store (s16) into %stack.0
+# CHECK-NEXT: frame-setup PUSH16r undef $hl
+# CHECK-NOT: LD88or
+# CHECK: $bc = LD88ro $ix, -2
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+  - { id: 1, type: spill-slot, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $de, $bc
+    LD88or %stack.0, 0, killed $de :: (store (s16) into %stack.0, align 1)
+    LD88or %stack.1, 0, $bc :: (store (s16) into %stack.1, align 1)
+    $hl = LD88ro %stack.1, 0 :: (load (s16) from %stack.1, align 1)
+    $bc = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    RET16 implicit-def $sps, implicit $sps, implicit $bc, implicit $hl
+...
+---
+name: ordered
+# CHECK-LABEL: name: ordered
+# CHECK: frame-setup PUSH16r undef $hl
+# CHECK-NEXT: LD88or $ix, -2, $de :: (volatile store
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $de
+    LD88or %stack.0, 0, $de :: (volatile store (s16) into %stack.0, align 1)
+    RET16 implicit-def $sps, implicit $sps
+...
