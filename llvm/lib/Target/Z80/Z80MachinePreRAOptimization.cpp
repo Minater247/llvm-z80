@@ -224,6 +224,32 @@ reuseBankAddressArguments(MachineFunction &MF,
         Flush();
         continue;
       }
+      // BIT can read through HL' without disturbing the accumulator. A
+      // constant address materialized for several tests may otherwise be
+      // rematerialized on every iteration of a polling loop.
+      if (MI.getOpcode() == Z80::BIT8pb &&
+          MI.getOperand(0).getReg().isVirtual() &&
+          !MI.getOperand(0).getSubReg()) {
+        auto *Base = MRI.getUniqueVRegDef(MI.getOperand(0).getReg());
+        if (!Base || Base->getOpcode() != Z80::LD16ri || Base->isBundled() ||
+            Base->getNumOperands() != 2 || !Base->getOperand(1).isImm() ||
+            Base->getOperand(0).getSubReg())
+          continue;
+        Register P = Pointers.lookup(Base->getOperand(1).getImm());
+        auto *Known = P ? MRI.getUniqueVRegDef(P) : nullptr;
+        if (!Known || Known->getOpcode() != Z80::BANK_KNOWN16 ||
+            Known->getOperand(1).getReg() != Z80::HL_ALT ||
+            !MRI.constrainRegClass(P, &Z80::A16RegClass))
+          continue;
+        MI.getOperand(0).setReg(P);
+        Register Old = Base->getOperand(0).getReg();
+        if (MRI.use_nodbg_empty(Old)) {
+          MRI.markUsesInDebugValueAsUndef(Old);
+          Base->eraseFromParent();
+        }
+        Extended.insert(P);
+        continue;
+      }
       if ((MI.getOpcode() == Z80::LD8ma || MI.getOpcode() == Z80::LD8am) &&
           MI.getNumOperands() == 2 && MI.getOperand(0).isImm() &&
           Pointers.contains(MI.getOperand(0).getImm()))
