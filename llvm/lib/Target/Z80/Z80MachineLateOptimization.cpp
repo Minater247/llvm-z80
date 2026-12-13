@@ -582,7 +582,8 @@ static bool deferIndexFrame(MachineFunction &MF,
     ++End;
   }
   while (End != Entry.end() && End->getFlag(MachineInstr::FrameSetup)) {
-    if (End->getOpcode() != Z80::PUSH16r || !End->getOperand(0).isUndef())
+    if (End->getOpcode() != Z80::DEC16s &&
+        (End->getOpcode() != Z80::PUSH16r || !End->getOperand(0).isUndef()))
       return false;
     ++End;
   }
@@ -636,8 +637,9 @@ static bool deferIndexFrame(MachineFunction &MF,
 
   for (auto &Exit : MF) {
     if (Exit.pred_size() < 2 || Exit.size() != 3 ||
-        Exit.front().getOpcode() != Z80::LD16sa ||
-        Exit.front().getOperand(0).getReg() != Z80::IX ||
+        (Exit.front().getOpcode() != Z80::INC16s &&
+         (Exit.front().getOpcode() != Z80::LD16sa ||
+          Exit.front().getOperand(0).getReg() != Z80::IX)) ||
         !Exit.front().getFlag(MachineInstr::FrameDestroy) ||
         Exit.back().getOpcode() != Z80::RET16 ||
         Exit.back().readsRegister(Z80::IX, &TRI))
