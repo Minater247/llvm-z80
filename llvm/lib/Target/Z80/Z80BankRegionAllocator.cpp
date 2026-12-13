@@ -1040,6 +1040,7 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
         Changed = true;
       }
     }
+  bool SplitLoop = false;
   bool MovedAcrossBlocks = false;
   // A join can keep the alternate bank active when every incoming edge
   // would restore the primary bank immediately before entering the block.
@@ -1075,15 +1076,17 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
     }
   if (!Wide)
     for (auto &MBB : MF) {
-      if (MBB.succ_size() != 2 || MBB.pred_size() != 2 || MBB.empty() ||
+      if (MBB.succ_size() != 2 || MBB.pred_size() < 2 || MBB.empty() ||
           !MBB.isSuccessor(&MBB) || !Entries.contains(&MBB.front()))
         continue;
       auto *Before = *llvm::find_if(MBB.predecessors(),
                                     [&](auto *B) { return B != &MBB; });
       auto *After =
           *llvm::find_if(MBB.successors(), [&](auto *B) { return B != &MBB; });
-      if (Before->succ_size() != 1 || MBB.hasAddressTaken() || MBB.isEHPad() ||
-          MBB.isInlineAsmBrIndirectTarget())
+      if (MBB.isEntryBlock() || MBB.hasAddressTaken() || MBB.isEHPad() ||
+          MBB.isInlineAsmBrIndirectTarget() || After->isEntryBlock() ||
+          After->hasAddressTaken() || After->isEHPad() ||
+          After->isInlineAsmBrIndirectTarget())
         continue;
       auto Branch = MBB.getFirstTerminator();
       if (Branch == MBB.begin())
@@ -1110,6 +1113,25 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
             });
       if (!Legal)
         continue;
+      if (MBB.pred_size() != 2 || Before->succ_size() != 1) {
+        // Keep all incoming edges on the original block. Only the direct
+        // backedge skips the exchange, so the loop and its continuation
+        // can share one activation even with several incoming edges.
+        if (After->pred_size() != 1 || After->empty() ||
+            !Entries.contains(&After->front()) ||
+            !llvm::any_of(make_range(Branch, MBB.end()), [&](auto &MI) {
+              return (MI.getOpcode() == Z80::JQCC ||
+                      MI.getOpcode() == Z80::JQ) &&
+                     MI.getOperand(0).isMBB() &&
+                     MI.getOperand(0).getMBB() == &MBB;
+            }))
+          continue;
+        auto *Loop = MBB.splitAt(MBB.front(), /*UpdateLiveIns=*/false);
+        Loop->ReplaceUsesOfBlockWith(&MBB, Loop);
+        After->splice(After->begin(), Loop, Exit);
+        SplitLoop = MovedAcrossBlocks = Changed = true;
+        continue;
+      }
       if (After->pred_size() != 1) {
         if (joinBankedLoop(*Before, MBB, *After, *Exit, Entries, Exits, TRI))
           MovedAcrossBlocks = Changed = true;
@@ -1186,6 +1208,8 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
       }
     }
   }
+  if (SplitLoop)
+    MF.RenumberBlocks();
   if (MovedAcrossBlocks) {
     for (auto &MBB : MF) {
       for (auto &MI : MBB)

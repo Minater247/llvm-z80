@@ -54,3 +54,55 @@ body: |
     BANK_LD8pa $de_alt, $a :: (volatile store (s8))
     RET16 implicit-def $sps, implicit $sps
 ...
+---
+name: shared_poll
+tracksRegLiveness: true
+# CHECK-LABEL: name: shared_poll
+# CHECK: JQCC %bb.2
+# CHECK: bb.2:
+# CHECK: EXX16
+# CHECK: bb.3:
+# CHECK: BIT8pb $hl, 2
+# CHECK-NEXT: JQCC %bb.3
+# CHECK: bb.4:
+# CHECK-NOT: EXX16
+# CHECK: LD8pi $hl, 5
+# CHECK-NEXT: EXX16
+body: |
+  bb.0:
+    liveins: $f, $hl_alt
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    liveins: $hl_alt
+    $a = LD8ri 1
+  bb.2:
+    liveins: $hl_alt
+    BANK_BIT8pb $hl_alt, 2, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.2, 1, implicit $f
+  bb.3:
+    liveins: $hl_alt
+    BANK_LD8pi $hl_alt, 5 :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: shared_exit
+tracksRegLiveness: true
+# CHECK-LABEL: name: shared_exit
+# CHECK: bb.1:
+# CHECK: EXX16
+# CHECK-NEXT: BIT8pb $hl, 2
+# CHECK-NEXT: EXX16
+# CHECK-NEXT: JQCC %bb.1
+body: |
+  bb.0:
+    liveins: $f, $hl_alt
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    liveins: $hl_alt
+    BANK_BIT8pb $hl_alt, 2, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.1, 1, implicit $f
+  bb.2:
+    liveins: $hl_alt
+    BANK_LD8pi $hl_alt, 5 :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
