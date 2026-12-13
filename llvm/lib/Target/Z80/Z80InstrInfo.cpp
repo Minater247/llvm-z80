@@ -683,6 +683,18 @@ void Z80InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   bool DstAltByte = Z80::ALT8RegClass.contains(DstReg);
   bool SrcAltByte = Z80::ALT8RegClass.contains(SrcReg);
   if (DstAltByte != SrcAltByte) {
+    // EXX leaves A visible in both banks. The byte moves preserve F, so
+    // a dead accumulator can carry the value without saving AF.
+    Register Alt = DstAltByte ? DstReg : SrcReg;
+    Register Main = DstAltByte ? SrcReg : DstReg;
+    if (Alt != Z80::A_ALT && Main != Z80::A &&
+        MBB.getParent()->getProperties().hasTracksLiveness() &&
+        MBB.computeRegisterLiveness(&RI, Z80::A, MI) ==
+            MachineBasicBlock::LQR_Dead) {
+      copyPhysReg(MBB, MI, DL, Z80::A, SrcReg, KillSrc);
+      copyPhysReg(MBB, MI, DL, DstReg, Z80::A, true);
+      return;
+    }
     BuildMI(MBB, MI, DL, get(DstAltByte ? Z80::ALT_SAVE8 : Z80::ALT_LOAD8),
             DstReg)
         .addReg(SrcReg, getKillRegState(KillSrc));
