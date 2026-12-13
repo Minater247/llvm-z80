@@ -83,6 +83,7 @@ public:
 		return isFrameSetup(MI) ? -Amount : Amount;
 	}
 
+	bool shouldSink(const MachineInstr &MI) const override;
 	unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
 
   bool isFunctionSafeToOutlineFrom(MachineFunction &MF,

@@ -284,6 +284,44 @@ Z80InstrInfo::getEmissionPseudoSize(const MachineInstr &MI) const {
   }
 }
 
+// A pointer update can share the bank exchange of a neighbouring access.
+// Sinking it past a branch would require a separate pair of exchanges.
+bool Z80InstrInfo::shouldSink(const MachineInstr &MI) const {
+  unsigned Opc = MI.getOpcode();
+  if ((Opc != Z80::INCL16 && Opc != Z80::DECL16 && Opc != Z80::INC16r &&
+       Opc != Z80::DEC16r) ||
+      !Subtarget.useAlternateRegs() || !Subtarget.is16Bit() ||
+      Subtarget.hasEZ80Ops())
+    return true;
+  Register R = MI.getOperand(1).getReg();
+  const auto &MRI = MI.getMF()->getRegInfo();
+  auto Origin = R;
+  for (unsigned Budget = 16; Origin.isVirtual() && Budget; --Budget) {
+    const auto *Def = MRI.getUniqueVRegDef(Origin);
+    if (!Def ||
+        (!Def->isFullCopy() && Def->getOpcode() != Z80::INCL16 &&
+         Def->getOpcode() != Z80::DECL16 && Def->getOpcode() != Z80::INC16r &&
+         Def->getOpcode() != Z80::DEC16r))
+      return true;
+    Origin = Def->getOperand(1).getReg();
+  }
+  if (!Z80::ALT16RegClass.contains(Origin))
+    return true;
+  auto I = MI.getIterator();
+  while (I != MI.getParent()->instr_begin()) {
+    const auto &Prev = *--I;
+    if (Prev.isDebugInstr())
+      continue;
+    if (Prev.getOpcode() == Z80::LD8ap)
+      return Prev.getOperand(1).getReg() != R;
+    if (Prev.getOpcode() != Z80::LD8pa && Prev.getOpcode() != Z80::LD8pi)
+      break;
+    if (Prev.getOperand(0).getReg() == R)
+      return false;
+  }
+  return true;
+}
+
 unsigned Z80InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   if (auto Size = getEmissionPseudoSize(MI))
     return *Size;
