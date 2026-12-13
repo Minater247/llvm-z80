@@ -27,7 +27,13 @@ for case in range(128):
     cpu.sp = 0xf000
     initial, alternate = dict(cpu.r), dict(cpu.alt)
     page = rng.randrange(0x30, 0x50)
-    if function == 'table_sum':
+    if function == 'partial_pair':
+        low = 255 if case % 2 else rng.randrange(255)
+        cpu.put('de', page * 256 + 42)
+        cpu.put('c', low)
+        expected = cpu.mem[page * 256 + low + 1]
+        calls = 0
+    elif function == 'table_sum':
         source = (0x21ff, 0xfffe, 0xffff, rng.randrange(0x2000, 0x3000))[case % 4]
         cpu.put('de', source)
         cpu.put('c', page)

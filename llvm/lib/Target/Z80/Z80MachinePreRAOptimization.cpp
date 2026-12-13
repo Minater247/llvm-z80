@@ -2882,7 +2882,12 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
   // A terminating whole-pair update can use its own pair, allowing earlier
   // byte lanes to vary independently. Its incoming copy preserves the value at
   // the boundary.
-  SmallVector<std::pair<Register, MachineBasicBlock *>, 8> LocalPairs;
+  struct LocalPair {
+    Register Reg;
+    MachineBasicBlock *Block;
+    unsigned IncomingSubReg;
+  };
+  SmallVector<LocalPair, 8> LocalPairs;
   if (MF.getSubtarget<Z80Subtarget>().is16Bit())
     for (unsigned N = 0; N != MRI.getNumVirtRegs(); ++N) {
       Register R = Register::index2VirtReg(N);
@@ -2905,21 +2910,33 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
       for (auto *MBB : WholeDefs) {
         if (LIS.isLiveOutOfMBB(LI, MBB))
           continue;
-        // A whole incoming copy requires both lanes. Partially live inputs
-        // retain their original representation and undefined-lane semantics.
-        if (LIS.isLiveInToMBB(LI, MBB) &&
-            llvm::any_of(LI.subranges(), [&](const LiveInterval::SubRange &SR) {
-              return !LIS.isLiveInToMBB(SR, MBB);
-            }))
-          continue;
-        LocalPairs.emplace_back(R, MBB);
+        unsigned Sub = 0;
+        if (LI.hasSubRanges() && LIS.isLiveInToMBB(LI, MBB)) {
+          LaneBitmask Live = LaneBitmask::getNone();
+          for (const auto &SR : LI.subranges())
+            if (LIS.isLiveInToMBB(SR, MBB))
+              Live |= SR.LaneMask;
+          for (unsigned Lane : {Z80::sub_high, Z80::sub_low})
+            if (Live == TRI.getSubRegIndexLaneMask(Lane))
+              Sub = Lane;
+          // A partial copy pays off when it frees a pair used directly in
+          // another block. Copies already allow independent lane placement.
+          if (Sub && llvm::none_of(MRI.use_nodbg_operands(R),
+                                   [&](const MachineOperand &MO) {
+                                     return !MO.getSubReg() &&
+                                            !MO.getParent()->isCopy() &&
+                                            MO.getParent()->getParent() != MBB;
+                                   }))
+            continue;
+        }
+        LocalPairs.push_back({R, MBB, Sub});
       }
     }
   llvm::sort(LocalPairs, [](const auto &A, const auto &B) {
-    return A.first != B.first ? A.first < B.first
-                             : A.second->getNumber() < B.second->getNumber();
+    return A.Reg != B.Reg ? A.Reg < B.Reg
+                          : A.Block->getNumber() < B.Block->getNumber();
   });
-  for (auto [R, MBB] : LocalPairs) {
+  for (auto [R, MBB, Sub] : LocalPairs) {
     Register Local = MRI.createVirtualRegister(MRI.getRegClass(R));
     bool LiveIn = LIS.isLiveInToMBB(LIS.getInterval(R), MBB);
     for (auto &MI : *MBB)
@@ -2927,8 +2944,9 @@ bool Z80MachinePreRAOptimization::runOnMachineFunction(MachineFunction &MF) {
         if (MO.isReg() && MO.getReg() == R)
           MO.setReg(Local);
     if (LiveIn)
-      BuildMI(*MBB, MBB->begin(), DebugLoc(), TII.get(TargetOpcode::COPY), Local)
-          .addReg(R);
+      BuildMI(*MBB, MBB->begin(), DebugLoc(), TII.get(TargetOpcode::COPY))
+          .addDef(Local, Sub ? RegState::Undef : RegState::NoFlags, Sub)
+          .addReg(R, RegState::NoFlags, Sub);
     MRI.markUsesInDebugValueAsUndef(R);
     Changed = true;
   }
