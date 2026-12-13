@@ -622,11 +622,117 @@ static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI) {
   return true;
 }
 
+// A private accumulator spill can occupy the high byte of a pushed AF.
+// Every incoming edge must agree on the stack depth, and POP AF must not
+// replace flags that the reload leaves live.
+static void foldAccumulatorSpill(MachineFunction &MF) {
+  auto &MFI = MF.getFrameInfo();
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  if (!ST.is16Bit() || ST.hasEZ80Ops() || !MF.getRegInfo().tracksLiveness() ||
+      MFI.getNumFixedObjects() || !MFI.getObjectIndexEnd() ||
+      MFI.hasVarSizedObjects() || MFI.hasOpaqueSPAdjustment() ||
+      MFI.isFrameAddressTaken() || MFI.isReturnAddressTaken() ||
+      MFI.hasStackMap() || MFI.hasPatchPoint() || MF.needsFrameMoves() ||
+      MF.getFunction().hasOptNone() || MF.getFunction().isVarArg() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked) ||
+      ST.getRegisterInfo()->hasStackRealignment(MF))
+    return;
+  int Slot = -1;
+  for (int I = 0; I < MFI.getObjectIndexEnd(); ++I) {
+    if (MFI.isDeadObjectIndex(I))
+      continue;
+    if (Slot != -1 || !MFI.isSpillSlotObjectIndex(I) ||
+        MFI.getObjectSize(I) != 1 ||
+        MFI.getStackID(I) != TargetStackID::Default)
+      return;
+    Slot = I;
+  }
+  if (Slot == -1)
+    return;
+
+  const auto &TII = *ST.getInstrInfo();
+  const auto &TRI = *ST.getRegisterInfo();
+  DenseMap<MachineBasicBlock *, bool> Depth;
+  SmallVector<MachineBasicBlock *, 8> Work{&MF.front()};
+  Depth[&MF.front()] = false;
+  SmallVector<MachineInstr *, 4> Accesses;
+  while (!Work.empty()) {
+    auto *BB = Work.pop_back_val();
+    if (BB->hasAddressTaken() || BB->isEHPad() ||
+        BB->isInlineAsmBrIndirectTarget())
+      return;
+    bool Saved = Depth.lookup(BB);
+    bool Reload = false;
+    for (auto &MI : *BB) {
+      if (MI.isInlineAsm() || MI.isCFIInstruction() || MI.isBundled() ||
+          (MI.isReturn() && Saved))
+        return;
+      if (TII.isFrameInstr(MI)) {
+        if (TII.getFrameTotalSize(MI) || TII.getFrameAdjustment(MI))
+          return;
+        continue;
+      }
+      if (!MI.isCall() && !MI.isReturn() &&
+          (MI.readsRegister(Z80::SPS, &TRI) ||
+           MI.modifiesRegister(Z80::SPS, &TRI)))
+        return;
+      if (llvm::none_of(MI.operands(), [](auto &MO) { return MO.isFI(); }))
+        continue;
+      int FI;
+      if (MI.getOpcode() != (Saved ? Z80::LD8ro : Z80::LD8or) ||
+          MI.getNumOperands() != 3 || !MI.hasOneMemOperand() ||
+          MI.hasOrderedMemoryRef() ||
+          (Saved ? TII.isLoadFromStackSlot(MI, FI)
+                 : TII.isStoreToStackSlot(MI, FI)) != Z80::A ||
+          FI != Slot)
+        return;
+      Reload |= Saved;
+      if (!Saved && MI.getOperand(2).isUndef())
+        return;
+      Accesses.push_back(&MI);
+      Saved = !Saved;
+    }
+    if (Reload) {
+      LiveRegUnits Live(TRI);
+      Live.addLiveOuts(*BB);
+      for (auto &MI : reverse(*BB)) {
+        int FI;
+        if (TII.isLoadFromStackSlot(MI, FI) && !Live.available(Z80::F))
+          return;
+        Live.stepBackward(MI);
+      }
+    }
+    if (BB->succ_empty() && Saved)
+      return;
+    for (auto *Succ : BB->successors()) {
+      auto [It, Inserted] = Depth.try_emplace(Succ, Saved);
+      if (Inserted)
+        Work.push_back(Succ);
+      else if (It->second != Saved)
+        return;
+    }
+  }
+  if (Depth.size() != MF.size() || Accesses.empty())
+    return;
+  for (auto *MI : Accesses) {
+    bool Load = MI->mayLoad();
+    auto Op = BuildMI(*MI->getParent(), MI, MI->getDebugLoc(),
+                      TII.get(Load ? Z80::POP16AF : Z80::PUSH16AF));
+    if (!Load) {
+      Op->findRegisterUseOperand(Z80::AF, nullptr)->setIsUndef();
+      Op.addReg(Z80::A, RegState::Implicit);
+    }
+    MI->eraseFromParent();
+  }
+  MFI.RemoveStackObject(Slot);
+}
+
 bool Z80FrameLowering::assignCalleeSavedSpillSlots(
     MachineFunction &MF, const TargetRegisterInfo *TRI,
     std::vector<CalleeSavedInfo> &CSI) const {
   auto &FuncInfo = *MF.getInfo<Z80MachineFunctionInfo>();
   useStackArgumentPops(MF, CSI);
+  foldAccumulatorSpill(MF);
   // Decide after allocation so an unexpected spill cannot invalidate the
   // reserved-register set used by the allocator.
   if (hasEmptyFrame(MF, CSI))
