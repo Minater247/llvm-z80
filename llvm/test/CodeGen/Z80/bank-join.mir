@@ -1,0 +1,56 @@
+# RUN: llc -mtriple=z80 -mattr=+alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+---
+name: both_banked
+tracksRegLiveness: true
+# CHECK-LABEL: name: both_banked
+# CHECK: bb.1:
+# CHECK: EXX16
+# CHECK-NEXT: LD8pi $hl, 10
+# CHECK-NEXT: JQ %bb.3
+# CHECK: bb.2:
+# CHECK: EXX16
+# CHECK-NEXT: LD8pi $hl, 20
+# CHECK-NOT: EXX16
+# CHECK: bb.3:
+# CHECK-NOT: EXX16
+# CHECK: LD8pa $de, $a
+# CHECK-NEXT: EXX16
+# CHECK-NEXT: RET16
+body: |
+  bb.0:
+    liveins: $a, $hl_alt, $de_alt, $f
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    liveins: $a, $hl_alt, $de_alt
+    BANK_LD8pi $hl_alt, 10 :: (volatile store (s8))
+    JQ %bb.3
+  bb.2:
+    liveins: $a, $hl_alt, $de_alt
+    BANK_LD8pi $hl_alt, 20 :: (volatile store (s8))
+  bb.3:
+    liveins: $a, $de_alt
+    BANK_LD8pa $de_alt, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: one_banked
+tracksRegLiveness: true
+# CHECK-LABEL: name: one_banked
+# CHECK: LD8pi $hl, 10
+# CHECK-NEXT: EXX16
+# CHECK: bb.2:
+# CHECK: EXX16
+# CHECK-NEXT: LD8pa $de, $a
+# CHECK-NEXT: EXX16
+body: |
+  bb.0:
+    liveins: $a, $hl_alt, $de_alt, $f
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    liveins: $a, $hl_alt, $de_alt
+    BANK_LD8pi $hl_alt, 10 :: (volatile store (s8))
+  bb.2:
+    liveins: $a, $de_alt
+    BANK_LD8pa $de_alt, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...

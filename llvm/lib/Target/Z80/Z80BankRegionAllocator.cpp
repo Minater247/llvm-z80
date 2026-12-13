@@ -997,6 +997,38 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
       }
     }
   bool MovedAcrossBlocks = false;
+  // A join can keep the alternate bank active when every incoming edge
+  // would restore the primary bank immediately before entering the block.
+  if (!Wide && !Entries.empty())
+    for (auto &MBB : MF) {
+      if (MBB.empty() || !Entries.contains(&MBB.front()) || MBB.pred_empty() ||
+          MBB.isEntryBlock() || MBB.hasAddressTaken() || MBB.isEHPad() ||
+          MBB.isInlineAsmBrIndirectTarget())
+        continue;
+      SmallVector<MachineInstr *, 4> Incoming;
+      if (!llvm::all_of(MBB.predecessors(), [&](MachineBasicBlock *Pred) {
+            if (Pred == &MBB || Pred->succ_size() != 1)
+              return false;
+            auto End = Pred->getFirstTerminator();
+            if (End == Pred->begin() ||
+                (End != Pred->end() &&
+                 (End->getOpcode() != Z80::JQ || End->isBundled() ||
+                  End->getNumOperands() != 1 || std::next(End) != Pred->end())))
+              return false;
+            auto *Exit = &*std::prev(End);
+            Incoming.push_back(Exit);
+            return Exits.contains(Exit);
+          }))
+        continue;
+      Entries.erase(&MBB.front());
+      MBB.front().eraseFromParent();
+      for (auto *Exit : Incoming) {
+        Exits.erase(Exit);
+        Exit->eraseFromParent();
+      }
+      ++NumBankJoins;
+      MovedAcrossBlocks = Changed = true;
+    }
   if (!Wide)
     for (auto &MBB : MF) {
       if (MBB.succ_size() != 2 || MBB.pred_size() != 2 || MBB.empty() ||
