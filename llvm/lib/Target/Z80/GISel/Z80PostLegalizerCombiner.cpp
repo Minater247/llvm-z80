@@ -285,7 +285,6 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
   };
   DenseMap<Register, SmallVector<Offset, 8>> Offsets;
   SmallVector<std::pair<Register, Offset>, 16> Inputs;
-  unsigned Order = 0;
   for (auto &MBB : MF)
     for (auto &MI : MBB) {
       if (MI.getOpcode() != TargetOpcode::G_ADD ||
@@ -298,11 +297,11 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
       auto *Def = MRI.getVRegDef(Base);
       if (Def && Def->getOpcode() == TargetOpcode::G_TRUNC)
         Base = getSrcRegIgnoringCopies(Def->getOperand(1).getReg(), MRI);
-      Offset Item{&MI, C->Value.getSExtValue(),
-                  MRI.hasOneNonDBGUse(MI.getOperand(0).getReg()), Order++};
       auto &Choices = Offsets[Base];
-      if (Choices.size() < 32)
-        Choices.push_back(Item);
+      Offset Item{&MI, C->Value.getSExtValue(),
+                  MRI.hasOneNonDBGUse(MI.getOperand(0).getReg()),
+                  unsigned(Choices.size())};
+      Choices.push_back(Item);
       Register Result = MI.getOperand(0).getReg();
       if (Inputs.size() < 128 &&
           llvm::any_of(MRI.use_nodbg_instructions(Result), [](const auto &Use) {
@@ -316,14 +315,22 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
   for (auto [Base, Input] : Inputs) {
     auto &MI = *Input.MI;
     Register Result = MI.getOperand(0).getReg();
-    bool PhiInput = MRI.hasOneNonDBGUse(Result) &&
-                    MRI.use_nodbg_begin(Result)->getParent()->getOpcode() ==
-                        TargetOpcode::G_PHI;
+    bool PhiInput = llvm::all_of(
+        MRI.use_nodbg_instructions(Result), [](const MachineInstr &Use) {
+          return Use.getOpcode() == TargetOpcode::G_PHI;
+        });
     if (!PhiInput && !MRI.hasOneNonDBGUse(Result))
       continue;
     MachineInstr *Best = nullptr;
     int64_t Delta = Input.Amount;
-    for (auto Candidate : Offsets.find(Base)->second) {
+    // A large dispatch can exhaust the search budget in unrelated handlers.
+    // Include recent updates next to the use as well as the early dominators.
+    ArrayRef<Offset> Choices = Offsets.find(Base)->second;
+    auto Early = Choices.take_front(32);
+    auto Recent = Choices.take_front(Input.Order)
+                      .drop_front(std::min<unsigned>(Input.Order, Early.size()))
+                      .take_back(32);
+    for (const auto &Candidate : llvm::concat<const Offset>(Early, Recent)) {
       // Positions remain stable until the later sinking walk. Same-block
       // dominance can use their order instead of scanning the block again
       // for every pair of candidate additions.
