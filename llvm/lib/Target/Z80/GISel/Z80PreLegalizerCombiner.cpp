@@ -150,6 +150,73 @@ Z80PreLegalizerCombinerImpl::Z80PreLegalizerCombinerImpl(
 {
 }
 
+// A set of bit positions can be tested with one masked comparison if it
+// contains every combination of the bits that vary between its members.
+static bool combineConstantBitTest(MachineInstr &MI, MachineIRBuilder &B,
+                                   GISelChangeObserver &Observer) {
+  auto *Cmp = dyn_cast<GICmp>(&MI);
+  if (!Cmp || !CmpInst::isEquality(Cmp->getCond()))
+    return false;
+  auto &MRI = MI.getMF()->getRegInfo();
+  Register LHS = Cmp->getLHSReg();
+  auto *And = getOpcodeDef(TargetOpcode::G_AND, LHS, MRI);
+  if (!And || !MRI.getType(LHS).isScalar() || !MRI.hasOneNonDBGUse(LHS))
+    return false;
+  auto Zero = getIConstantVRegVal(Cmp->getRHSReg(), MRI);
+  auto Bits = getIConstantVRegVal(And->getOperand(2).getReg(), MRI);
+  if (!Zero || !Zero->isZero() || !Bits || Bits->getBitWidth() > 64 ||
+      !isPowerOf2_32(Bits->getBitWidth()))
+    return false;
+  Register Shifted = And->getOperand(1).getReg();
+  auto *Shift = MRI.getVRegDef(Shifted);
+  if (!Shift ||
+      (Shift->getOpcode() != TargetOpcode::G_SHL &&
+       Shift->getOpcode() != TargetOpcode::G_LSHR) ||
+      !MRI.hasOneNonDBGUse(Shifted))
+    return false;
+  auto Input = getIConstantVRegVal(Shift->getOperand(1).getReg(), MRI);
+  if (!Input)
+    return false;
+  if (Shift->getOpcode() == TargetOpcode::G_LSHR) {
+    if (!Bits->isOne())
+      return false;
+    Bits = Input;
+  } else if (!Input->isOne()) {
+    return false;
+  }
+  Register Index = Shift->getOperand(2).getReg();
+  if (!MRI.getType(Index).isScalar())
+    return false;
+
+  // The smaller set is the only possible match unless both halves are
+  // equal in size. Out-of-range shift counts produce poison.
+  bool MatchZeros = Bits->popcount() > Bits->getBitWidth() / 2;
+  if (MatchZeros)
+    Bits->flipAllBits();
+  if (!isPowerOf2_32(Bits->popcount()))
+    return false;
+  unsigned Common = Bits->getBitWidth() - 1, Any = 0;
+  for (uint64_t Set = Bits->getZExtValue(); Set; Set &= Set - 1) {
+    unsigned Position = llvm::countr_zero(Set);
+    Common &= Position;
+    Any |= Position;
+  }
+  if ((1u << llvm::popcount(Any ^ Common)) != Bits->popcount())
+    return false;
+
+  unsigned Mask = (Bits->getBitWidth() - 1) ^ (Any ^ Common);
+  LLT Byte = LLT::scalar(8);
+  B.setInstrAndDebugLoc(MI);
+  auto I = B.buildZExtOrTrunc(Byte, Index);
+  auto Field = B.buildAnd(Byte, I, B.buildConstant(Byte, Mask));
+  B.buildICmp(MatchZeros ? Cmp->getCond()
+                         : CmpInst::getInversePredicate(Cmp->getCond()),
+              MI.getOperand(0).getReg(), Field, B.buildConstant(Byte, Common));
+  Observer.erasingInstr(MI);
+  MI.eraseFromParent();
+  return true;
+}
+
 /// Compare extended bytes in their original width. Matching extensions
 /// preserve ordering, with zero-extended bytes compared as unsigned. Include
 /// constants only when the same extension reproduces their value.
@@ -425,6 +492,8 @@ bool Z80PreLegalizerCombinerImpl::tryCombineAll(MachineInstr &MI) const {
     }
   }
   if (combineMaskedWordShift(MI, B, Observer))
+    return true;
+  if (combineConstantBitTest(MI, B, Observer))
     return true;
   if (combineExtendedByteCompare(MI, B, Observer))
     return true;
