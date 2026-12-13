@@ -383,6 +383,83 @@ void Z80BranchSelector::getAnalysisUsage(AnalysisUsage &AU) const {
   MachineFunctionPass::getAnalysisUsage(AU);
 }
 
+// CP and SUB set the same branch flags. A successor can save the difference
+// on entry when its destination is free until the original subtraction.
+// The other edge still sees the original byte in the source register.
+static bool foldGuardedSubtract(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
+                                const TargetRegisterInfo &TRI) {
+  if (MBB.succ_size() != 2)
+    return false;
+  auto Br = MBB.getFirstTerminator();
+  if (Br == MBB.end() || Br->getOpcode() != Z80::JQCC || Br == MBB.begin() ||
+      Br->isBundled() || Br->getNumOperands() != 3 ||
+      (std::next(Br) != MBB.end() &&
+       (std::next(Br)->getOpcode() != Z80::JQ || std::next(Br)->isBundled() ||
+        std::next(Br)->getNumOperands() != 1 || std::next(Br, 2) != MBB.end())))
+    return false;
+  auto Cmp = std::prev(Br);
+  if (Cmp == MBB.begin() || Cmp->getOpcode() != Z80::CP8ai ||
+      !Cmp->getOperand(0).isImm() || Cmp->isBundled() ||
+      Cmp->getNumOperands() != 3)
+    return false;
+  auto Move = [](const MachineInstr &MI, Register Dst, Register Src) {
+    return MI.getOpcode() == Z80::LD8gg && !MI.isBundled() &&
+           MI.getNumOperands() == 2 && MI.getOperand(0).getReg() == Dst &&
+           MI.getOperand(1).getReg() == Src && !MI.getOperand(1).isUndef();
+  };
+  auto Load = std::prev(Cmp);
+  if (Load->getOpcode() != Z80::LD8gg)
+    return false;
+  Register Src = Load->getOperand(1).getReg();
+  LiveRegUnits Live(TRI);
+  Live.addLiveOuts(MBB);
+  if (!Move(*Load, Z80::A, Src) || Src == Z80::A || !Live.available(Z80::AF))
+    return false;
+  uint8_t K = Cmp->getOperand(0).getImm();
+  for (auto *Succ : MBB.successors()) {
+    if (Succ->pred_size() != 1 || Succ->isEntryBlock() || Succ->isEHPad() ||
+        Succ->hasAddressTaken() || Succ->isInlineAsmBrIndirectTarget())
+      continue;
+    auto End = Succ->getFirstTerminator();
+    if (End == Succ->begin())
+      continue;
+    auto Result = std::prev(End);
+    if (Result == Succ->begin() || !Move(*Result, Src, Z80::A))
+      continue;
+    auto Op = std::prev(Result);
+    if (Op == Succ->begin() || Op->isBundled() || Op->getNumOperands() != 4 ||
+        (Op->getOpcode() != Z80::ADD8ai && Op->getOpcode() != Z80::SUB8ai) ||
+        !Op->getOperand(0).isImm() ||
+        uint8_t(Op->getOperand(0).getImm()) !=
+            uint8_t(Op->getOpcode() == Z80::ADD8ai ? -K : K))
+      continue;
+    auto Copy = std::prev(Op);
+    if (!Move(*Copy, Z80::A, Src))
+      continue;
+    Live.clear();
+    Live.addLiveOuts(*Succ);
+    for (auto &MI : reverse(make_range(End, Succ->end())))
+      Live.stepBackward(MI);
+    if (!Live.available(Z80::AF) ||
+        llvm::any_of(make_range(Succ->begin(), Copy), [&](auto &MI) {
+          return MI.readsRegister(Src, &TRI) ||
+                 MI.modifiesRegister(Src, &TRI) || MI.isInlineAsm() ||
+                 MI.isBundled() || MI.isPosition();
+        }))
+      continue;
+    BuildMI(MBB, Cmp, Cmp->getDebugLoc(), TII.get(Z80::SUB8ai))
+        .addImm(Cmp->getOperand(0).getImm());
+    Succ->splice(Succ->begin(), Succ, Result);
+    Succ->addLiveIn(Z80::A);
+    Succ->sortUniqueLiveIns();
+    Cmp->eraseFromParent();
+    Copy->eraseFromParent();
+    Op->eraseFromParent();
+    return true;
+  }
+  return false;
+}
+
 // DJNZ leaves A and the flags untouched. Select it after branch relaxation
 // so its signed displacement is already known to fit.
 static bool foldCountedBranch(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
@@ -494,6 +571,9 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
     Changed = true;
   };
 
+  if (MF.getProperties().hasTracksLiveness())
+    for (auto &MBB : MF)
+      Changed |= foldGuardedSubtract(MBB, TII, *STI.getRegisterInfo());
   BranchTracker Tracker(MF);
 
   // Phase 1: Collect all basic blocks and branches in reverse.
