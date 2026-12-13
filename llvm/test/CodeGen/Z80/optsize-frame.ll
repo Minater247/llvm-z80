@@ -7,6 +7,10 @@
 ; CHECK: $ix = frame-setup ADD16as $ix
 ; CHECK-LABEL: name: with_locals
 ; CHECK: $ix = frame-setup ADD16as $ix
+; CHECK: frame-setup PUSH16r undef $hl
+; CHECK-NOT: frame-setup LD16sa
+; CHECK-LABEL: name: large_frame
+; CHECK: $ix = frame-setup ADD16as $ix
 ; CHECK: $iy = frame-setup ADD16as $iy
 ; CHECK: frame-setup LD16sa killed $iy
 
@@ -19,6 +23,12 @@ define i8 @without_locals(ptr %p) optsize {
 
 define void @with_locals() optsize {
   %buffer = alloca [4 x i8], align 1
+  call void @consume(ptr %buffer)
+  ret void
+}
+
+define void @large_frame() optsize {
+  %buffer = alloca [32 x i8], align 1
   call void @consume(ptr %buffer)
   ret void
 }

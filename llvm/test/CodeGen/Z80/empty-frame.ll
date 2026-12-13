@@ -1,4 +1,4 @@
-; RUN: llc -verify-machineinstrs %s -o - | FileCheck %s
+; RUN: llc -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,Z80
 ; RUN: llc -regalloc=greedy -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: llc -mtriple=ez80 -verify-machineinstrs %s -o - | FileCheck %s
 
@@ -40,6 +40,8 @@ define i8 @requested(i8 %x) nounwind minsize "frame-pointer"="all" {
 ; A live frame object retains its base, including for byte accesses.
 ; CHECK-LABEL: storage:
 ; CHECK: {{push.*ix|call.*_frameset}}
+; Z80: add ix, sp
+; Z80-NEXT: dec sp
 ; CHECK: {{ld.*\(ix|lea}}
 ; CHECK: ret
 define i8 @storage(i8 %x) nounwind minsize {
@@ -116,4 +118,16 @@ define void @asm_stack() nounwind minsize {
 define void @asm_frame() nounwind minsize {
   call void asm sideeffect "nop", "~{ix}"()
   ret void
+}
+
+; Z80-LABEL: word_storage:
+; Z80-NOT: iy
+; Z80: add ix, sp
+; Z80-NEXT: push hl
+; Z80: ret
+define i16 @word_storage(i16 %x) nounwind minsize optsize {
+  %p = alloca i16
+  store volatile i16 %x, ptr %p
+  %r = load volatile i16, ptr %p
+  ret i16 %r
 }

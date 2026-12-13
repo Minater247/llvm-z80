@@ -285,52 +285,21 @@ void Z80FrameLowering::emitPrologue(MachineFunction &MF,
   int FPOffset = -1;
   if (hasFP(MF)) {
     Register FrameReg = TRI->getFrameRegister(MF);
-    if (MF.getFunction().hasOptSize() && !PreserveIndexArgument) {
+    if (Is24Bit && MF.getFunction().hasOptSize()) {
       if (StackSize) {
-        BuildMI(MBB, MBBI, DL, TII.get(Is24Bit ? Z80::LD24ri : Z80::LD16ri),
-                ScratchReg)
+        BuildMI(MBB, MBBI, DL, TII.get(Z80::LD24ri), ScratchReg)
             .addImm(StackSize)
             .setMIFlag(MachineInstr::FrameSetup);
-        if (!Is24Bit) {
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::PUSH16r))
-              .addReg(Z80::IX)
-              .setMIFlag(MachineInstr::FrameSetup);
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::LD16ri), Z80::IX)
-              .addImm(0)
-              .setMIFlag(MachineInstr::FrameSetup);
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::ADD16as), Z80::IX)
-              .addReg(Z80::IX)
-              .setMIFlag(MachineInstr::FrameSetup);
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::ADD16as), Z80::IY)
-              .addReg(Z80::IY)
-              .setMIFlag(MachineInstr::FrameSetup);
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::LD16sa))
-              .addReg(ScratchReg, RegState::Kill)
-              .setMIFlag(MachineInstr::FrameSetup);
-        } else {
-          BuildMI(MBB, MBBI, DL, TII.get(Is24Bit ? Z80::CALL24 : Z80::CALL16))
-              .addExternalSymbol("_frameset")
-              .addReg(ScratchReg, RegState::ImplicitKill)
-              .addReg(Z80::AF, RegState::ImplicitDefine) // we clobber af inside _frameset
-              .setMIFlag(MachineInstr::FrameSetup);
-        }
+        BuildMI(MBB, MBBI, DL, TII.get(Z80::CALL24))
+            .addExternalSymbol("_frameset")
+            .addReg(ScratchReg, RegState::ImplicitKill)
+            .addReg(Z80::AF, RegState::ImplicitDefine)
+            .setMIFlag(MachineInstr::FrameSetup);
       } else {
-        if (!Is24Bit) {
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::PUSH16r))
-              .addReg(Z80::IX)
-              .setMIFlag(MachineInstr::FrameSetup);
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::LD16ri), Z80::IX)
-              .addImm(0)
-              .setMIFlag(MachineInstr::FrameSetup);
-          BuildMI(MBB, MBBI, DL, TII.get(Z80::ADD16as), Z80::IX)
-              .addReg(Z80::IX)
-              .setMIFlag(MachineInstr::FrameSetup);
-        } else {
-          BuildMI(MBB, MBBI, DL, TII.get(Is24Bit ? Z80::CALL24 : Z80::CALL16))
-              .addExternalSymbol("_frameset0")
-              .addRegMask(TRI->getNoPreservedMask())
-              .setMIFlag(MachineInstr::FrameSetup);
-        }
+        BuildMI(MBB, MBBI, DL, TII.get(Z80::CALL24))
+            .addExternalSymbol("_frameset0")
+            .addRegMask(TRI->getNoPreservedMask())
+            .setMIFlag(MachineInstr::FrameSetup);
       }
       if (MF.needsFrameMoves()) {
         BuildMI(MBB, MBBI, DL, TII.get(TargetOpcode::CFI_INSTRUCTION))
@@ -375,6 +344,12 @@ void Z80FrameLowering::emitPrologue(MachineFunction &MF,
               nullptr, TRI->getDwarfRegNum(FrameReg, true))));
   }
 
+  // A push used only to reserve space preserves the incoming value of HL.
+  // An index register would need an extra prefix on every push.
+  if (!Is24Bit && !MF.getFunction().hasOptNone() &&
+      getOptimalStackAdjustmentMethod(MF, StackSize, FPOffset, false, false) ==
+          SAM_Small)
+    ScratchReg = Z80::HL;
   auto Method = getOptimalStackAdjustmentMethod(
       MF, StackSize, FPOffset, Z80::I16RegClass.contains(ScratchReg), false);
   bool SaveScratch = PreserveIndexArgument && LiveAtEntry(ScratchReg) &&
