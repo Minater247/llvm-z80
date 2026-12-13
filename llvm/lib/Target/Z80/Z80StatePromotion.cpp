@@ -713,6 +713,15 @@ bool Z80StatePromotion::runOnModule(Module &M) {
   return Changed;
 }
 
+// A promoted global has only direct load and store users. Its address
+// cannot reach a memory intrinsic through either pointer argument.
+static bool requiresStateSync(const CallBase &CB) {
+  if (auto *Mem = dyn_cast<MemIntrinsic>(&CB))
+    return Mem->isVolatile();
+  return !CB.getCalledFunction() || !CB.doesNotAccessMemory() ||
+         !CB.hasFnAttr(Attribute::NoCallback) || !CB.doesNotThrow();
+}
+
 /// Carry a private word and frequent constant addresses through internal calls.
 /// Calls that may observe memory synchronize the word with its original global.
 /// Escaping addresses, atomic accesses and unsupported call sites retain
@@ -740,8 +749,7 @@ bool Z80StatePromotion::promoteState(Module &M) {
       if (Callee && !Callee->isDeclaration()) {
         Calls[&F].push_back(Callee);
         Callers[Callee].push_back(&F);
-      } else if (!Callee || !CB->doesNotAccessMemory() ||
-                 !CB->hasFnAttr(Attribute::NoCallback) || !CB->doesNotThrow())
+      } else if (requiresStateSync(*CB))
         Barriers.insert(&F);
     }
   }
@@ -1138,10 +1146,7 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
         B.CreateStore(N, Address);
         C->eraseFromParent();
       } else if (Slot && (!Callee || Barriers.contains(Callee) ||
-                          (Callee->isDeclaration() &&
-                           (!C->doesNotAccessMemory() ||
-                            !C->hasFnAttr(Attribute::NoCallback) ||
-                            !C->doesNotThrow())))) {
+                          (Callee->isDeclaration() && requiresStateSync(*C)))) {
         B.CreateStore(B.CreateLoad(Ty, Slot), &G);
         B.SetInsertPoint(C->getNextNode());
         B.CreateStore(B.CreateLoad(Ty, &G), Slot);
