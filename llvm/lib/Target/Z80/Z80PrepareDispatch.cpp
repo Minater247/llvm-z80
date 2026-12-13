@@ -9,9 +9,11 @@
 #include "Z80.h"
 #include "Z80Subtarget.h"
 #include "Z80TargetMachine.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
@@ -43,6 +45,44 @@ public:
   bool runOnFunction(Function &F) override;
 };
 } // namespace
+
+// A handler reached only by explicit cases may need just one bit of the
+// original byte to identify a case. Every other incoming case must differ
+// from the tested value at that bit.
+static bool testCaseBit(SwitchInst &Switch, BasicBlock *Root, ICmpInst &Cmp) {
+  auto *Shift = dyn_cast<BinaryOperator>(Switch.getCondition());
+  auto *Case = dyn_cast<ConstantInt>(Cmp.getOperand(1));
+  if (!Case || !Cmp.isEquality() || Cmp.getOperand(0) != Shift || !Shift ||
+      Shift->getOpcode() != Instruction::LShr ||
+      Root == Switch.getDefaultDest() ||
+      Root->getUniquePredecessor() != Switch.getParent())
+    return false;
+  auto *Amount = dyn_cast<ConstantInt>(Shift->getOperand(1));
+  if (!Amount || Amount->getZExtValue() >= 8)
+    return false;
+  unsigned Bits = 255;
+  bool Found = false;
+  for (auto Entry : Switch.cases()) {
+    if (Entry.getCaseSuccessor() != Root)
+      continue;
+    if (Entry.getCaseValue() == Case)
+      Found = true;
+    else
+      Bits &= Entry.getCaseValue()->getZExtValue() ^ Case->getZExtValue();
+  }
+  if (!Found || !Bits || Bits == 255)
+    return false;
+  unsigned Mask = (Bits & -Bits) << Amount->getZExtValue();
+  if (Mask > 255)
+    return false;
+  IRBuilder<> B(&Cmp);
+  Cmp.setOperand(0, B.CreateAnd(Shift->getOperand(0), Mask));
+  Cmp.setOperand(1, B.getInt8(0));
+  if ((Case->getZExtValue() << Amount->getZExtValue()) & Mask)
+    Cmp.setPredicate(Cmp.getInversePredicate());
+  Cmp.setSameSign(false);
+  return true;
+}
 
 /// Compute byte fields in the branch or switch handlers that consume them.
 /// Each destination dominates its replaced uses and shares the input byte
@@ -105,8 +145,7 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
       });
       if (!InputLive)
         continue;
-      SmallVector<std::pair<Use *, BasicBlock *>, 16> Uses;
-      SmallSetVector<BasicBlock *, 8> Destinations;
+      SmallMapVector<BasicBlock *, SmallVector<Use *, 2>, 8> Uses;
       bool Valid = true;
       for (Use &U : I->uses()) {
         auto *User = dyn_cast<Instruction>(U.getUser());
@@ -126,17 +165,16 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
           Valid = false;
           break;
         }
-        Destinations.insert(Root);
-        Uses.push_back({&U, Root});
+        Uses[Root].push_back(&U);
       }
-      unsigned Clones = Destinations.size() * Chain.size();
-      if (!Valid || Destinations.empty() || Clones > 16 ||
-          Clones > RemainingClones)
+      unsigned Clones = Uses.size() * Chain.size();
+      if (!Valid || Uses.empty() || Clones > 16 || Clones > RemainingClones)
         continue;
       // An input consumed in a destination is already live at the dispatch.
       // Sharing it between handlers can release several decoded fields at
       // the point where the jump table also needs address registers.
-      if (llvm::none_of(Destinations, [&](BasicBlock *Root) {
+      if (llvm::none_of(Uses, [&](const auto &Entry) {
+            BasicBlock *Root = Entry.first;
             return llvm::any_of(Input->users(), [&](User *U) {
               auto *Use = dyn_cast<Instruction>(U);
               return Use && !isa<PHINode>(Use) &&
@@ -145,7 +183,11 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
           }))
         continue;
       RemainingClones -= Clones;
-      for (BasicBlock *Root : Destinations) {
+      for (auto &[Root, Users] : Uses) {
+        if (Switch && Switch->getCondition() == I && Users.size() == 1)
+          if (auto *Cmp = dyn_cast<ICmpInst>(Users.front()->getUser()))
+            if (testCaseBit(*Switch, Root, *Cmp))
+              continue;
         Value *V = Input;
         auto Insert = Root->getFirstInsertionPt();
         for (Instruction *Part : llvm::reverse(Chain)) {
@@ -155,9 +197,8 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
           Clone->insertBefore(Insert);
           V = Clone;
         }
-        for (auto [U, R] : Uses)
-          if (R == Root)
-            U->set(V);
+        for (Use *U : Users)
+          U->set(V);
       }
       Changed = true;
       // Drop the replaced child before examining its input. A dead mask

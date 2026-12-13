@@ -74,4 +74,13 @@ for allocator in ('z80', 'greedy'):
                     allocator, bank, enabled, command, 'branch')
                 assert cpu.sp == sp + 2 and cpu.get('ix') == ix
                 checks += 1
+                cpu = x.CPU(random.Random(command))
+                cpu.put('e', command)
+                cpu.run(program, entry='split')
+                group = command >> 4
+                expected = (command if group in (5, 9) else 1 if group == 4
+                            else 2 if group in (8, 11) else 0)
+                assert cpu.get('a') == expected, (
+                    allocator, bank, enabled, command, 'split')
+                checks += 1
 print(f'{checks} dispatch executions passed')

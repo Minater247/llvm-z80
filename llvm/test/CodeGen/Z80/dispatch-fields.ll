@@ -73,3 +73,36 @@ d:
   %rd = xor i8 %command, %low
   ret i8 %rd
 }
+
+; RUN: llc -stop-before=ir-translator %s -o - | FileCheck %s
+
+; Only groups 4 and 5 reach the pair. Groups 8 and 11 differ from 9
+; in different bits, so neither bit alone identifies group 9.
+; CHECK-LABEL: define i8 @split(
+; CHECK: pair:
+; CHECK: [[BIT:%.*]] = and i8 %command, 16
+; CHECK-NEXT: icmp ne i8 [[BIT]], 0
+; CHECK: triple:
+; CHECK: [[GROUP:%.*]] = lshr i8 %command, 4
+; CHECK-NEXT: icmp eq i8 [[GROUP]], 9
+define i8 @split(i8 %command) minsize optsize {
+entry:
+  %group = lshr i8 %command, 4
+  switch i8 %group, label %other [
+    i8 4, label %pair
+    i8 5, label %pair
+    i8 8, label %triple
+    i8 9, label %triple
+    i8 11, label %triple
+  ]
+pair:
+  %five = icmp eq i8 %group, 5
+  %p = select i1 %five, i8 %command, i8 1
+  ret i8 %p
+triple:
+  %nine = icmp eq i8 %group, 9
+  %t = select i1 %nine, i8 %command, i8 2
+  ret i8 %t
+other:
+  ret i8 0
+}
