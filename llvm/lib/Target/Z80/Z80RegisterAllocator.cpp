@@ -1353,13 +1353,15 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
   // in different arms. Split at their entries so a clobber in one arm does
   // not force a spill before dispatch. Each copy needs a dedicated edge.
   MachineBasicBlock *Dispatch = nullptr;
+  SlotIndex DispatchUse;
   SmallVector<MachineBasicBlock *, 8> Arms;
   if (!MainBank && LoopGroups.empty() && S == 0 &&
       VRM->getOriginal(LI.reg()) == LI.reg() && !LI.hasSubRanges() &&
       Z80::R8RegClass.hasSubClassEq(MRI->getRegClass(LI.reg()))) {
     for (const auto &BI : SA->getUseBlocks()) {
       auto *MBB = BI.MBB;
-      if (BI.LiveIn || LIS->isLiveInToMBB(LI, MBB) || !BI.LiveOut ||
+      if (BI.LiveIn != LIS->isLiveInToMBB(LI, MBB) || !BI.LiveOut ||
+          (BI.LiveIn && (BI.FirstDef.isValid() || !BI.FirstInstr.isValid())) ||
           MBB->succ_size() < 3 || MBB->hasEHPadSuccessor())
         continue;
       Arms.clear();
@@ -1375,6 +1377,8 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
       if (Arms.size() < 3)
         continue;
       Dispatch = MBB;
+      if (BI.LiveIn)
+        DispatchUse = BI.FirstInstr;
       break;
     }
   }
@@ -1508,7 +1512,14 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
         SE->splitSingleBlock(BI);
   } else if (Dispatch) {
     SE->openIntv();
-    SE->useIntv(*Dispatch);
+    if (DispatchUse.isValid()) {
+      // A guard can read the value before dispatch. Start the new range
+      // at the first use here so earlier blocks keep their own assignment.
+      SlotIndex Start = SE->enterIntvBefore(DispatchUse);
+      SE->useIntv(Start, LIS->getMBBEndIdx(Dispatch));
+    } else {
+      SE->useIntv(*Dispatch);
+    }
     for (auto *Succ : Arms)
       SE->leaveIntvAtTop(*Succ);
   } else if (AcrossCall && !MainBank) {
