@@ -1,8 +1,9 @@
-; RUN: llc -O2 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s
+; RUN: llc -O2 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,BANK
 ; RUN: llc -O2 -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs %s -o %t.ez80.s
 ; RUN: llc -O2 -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs -filetype=obj %s -o %t.ez80.o
 ; RUN: llc -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs -stop-before=z80-branch-select %s -o %t.mir
 ; RUN: FileCheck %s --check-prefix=ADL < %t.mir
+; RUN: FileCheck %s --check-prefix=BANK < %t.ez80.s
 ; RUN: llc -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs -start-before=z80-branch-select %t.mir -o %t.resume.s
 ; RUN: %python %S/Inputs/interrupt-preservation.py llc %s %t.dir
 
@@ -35,14 +36,23 @@ define void @leaf_irq() nounwind "interrupt"="Generic" {
 }
 
 ; A tail-call hint must retain the interrupt epilogue and reenable sequence.
-; CHECK-LABEL: call_irq:
-; CHECK: ex af, af'
-; CHECK-NEXT: push af
-; CHECK-NEXT: ex af, af'
-; CHECK: exx
-; CHECK: call work
-; CHECK: ei
-; CHECK-NEXT: reti
+; BANK-LABEL: call_irq:
+; BANK: ex af, af'
+; BANK-NEXT: push af
+; BANK-NEXT: ex af, af'
+; BANK-NEXT: exx
+; BANK-NEXT: push bc
+; BANK-NEXT: push de
+; BANK-NEXT: push hl
+; BANK-NEXT: exx
+; BANK: call work
+; BANK: exx
+; BANK-NEXT: pop hl
+; BANK-NEXT: pop de
+; BANK-NEXT: pop bc
+; BANK-NEXT: exx
+; BANK: ei
+; BANK-NEXT: reti
 define void @call_irq() nounwind "interrupt"="Generic" {
   tail call void @work(ptr inttoptr (i16 20482 to ptr))
   ret void

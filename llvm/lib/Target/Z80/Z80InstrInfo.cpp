@@ -175,6 +175,24 @@ unsigned llvm::Z80::bankAddCost(MCRegister Dst, MCRegister Src, bool Bytes) {
   return (Bytes ? 1 : 11) + Extra;
 }
 
+std::pair<bool, bool> llvm::Z80::bankStackExchanges(const MachineInstr &MI) {
+  // Interrupt state promotion can remove individual saves and restores.
+  // Determine the remaining runs at emission time, when branch relaxation
+  // and the assembly printer see the same frame instructions.
+  if (!MI.getParent() || MI.getMF()->needsFrameMoves())
+    return {true, true};
+  auto Flag = MI.getOpcode() == BANK_PUSH16 || MI.getOpcode() == BANK_PUSH24
+                  ? MachineInstr::FrameSetup
+                  : MachineInstr::FrameDestroy;
+  auto CanShare = [&](const MachineInstr *I) {
+    return I && I->getOpcode() == MI.getOpcode() && I->getFlag(Flag) &&
+           !I->isBundled() && !I->getPreInstrSymbol() && !I->getPostInstrSymbol();
+  };
+  if (!CanShare(&MI))
+    return {true, true};
+  return {!CanShare(MI.getPrevNode()), !CanShare(MI.getNextNode())};
+}
+
 MCRegister Z80InstrInfo::getAFTransferScratch(const MachineInstr &MI) {
   for (const auto &MO : MI.implicit_operands())
     if (MO.isReg() && MO.isDef() && MO.isDead() && MO.getReg() != Z80::A &&
@@ -239,15 +257,18 @@ Z80InstrInfo::getEmissionPseudoSize(const MachineInstr &MI) const {
   case Z80::BANK_BIT8pb:
   case Z80::BANK_LD8pi:
     return 4;
+  case Z80::BANK_PUSH16:
+  case Z80::BANK_POP16:
   case Z80::BANK_PUSH24:
-  case Z80::BANK_POP24:
+  case Z80::BANK_POP24: {
+    auto [Enter, Exit] = Z80::bankStackExchanges(MI);
+    return 1 + Enter + Exit;
+  }
   case Z80::BANK_PUSH16AF:
   case Z80::BANK_POP16AF:
   case Z80::BANK_PUSH24AF:
   case Z80::BANK_POP24AF:
   case Z80::BANK_INC16:
-  case Z80::BANK_PUSH16:
-  case Z80::BANK_POP16:
   case Z80::BANK_DEC16:
   case Z80::BANK_INCL16:
   case Z80::BANK_DECL16:

@@ -5,15 +5,21 @@ import subprocess
 import sys
 
 llc, temporary = sys.argv[1:]
-# Transfer lengths follow their architectural sequences: EXX/PUSH/EXX/POP
-# for a pair, an extra index prefix for IY, and a single EX AF,AF' exchange.
+# Unwind information requires the active register bank at each boundary.
+frame = ('frame-setup BANK_PUSH16 $bc_alt, implicit-def $sps, implicit $sps\n'
+         '    frame-setup BANK_PUSH16 $de_alt, implicit-def $sps, implicit $sps\n'
+         '    $de_alt = frame-destroy BANK_POP16 implicit-def $sps, implicit $sps\n'
+         '    $bc_alt = frame-destroy BANK_POP16 implicit-def $sps, implicit $sps')
 transfers = [
+    (frame, 8, '$bc_alt, $de_alt'),
+    (frame, 12, '$bc_alt, $de_alt'),
     ('$hl_alt = ALT_SAVE16 $hl', 4, '$hl'),
     ('$hl_alt = ALT_SAVE16 $iy', 5, '$iy'),
     ('$a_alt = ALT_SWAP_SAVE8 $a, implicit-def $a, implicit-def $f, implicit-def $f_alt', 1, '$a'),
 ]
 checks = 0
 for number, (operation, size, livein) in enumerate(transfers):
+    attrs = 'nounwind ' if operation == frame and size == 8 else ''
     for backwards in (False, True):
         for displacement in (126, 127, 128, 129):
             # Backward displacements include the proposed two-byte JR itself.
@@ -31,7 +37,7 @@ for number, (operation, size, livein) in enumerate(transfers):
                         instructions + '  bb.2:\n    RET16 implicit-def $sps, implicit $sps\n')
             source = Path(temporary + f'-{number}-{backwards}-{displacement}.mir')
             source.write_text('--- |\n  target triple = "z80"\n'
-                              '  define void @test() { ret void }\n...\n---\n'
+                              '  define void @test() ' + attrs + '{ ret void }\n...\n---\n'
                               'name: test\ntracksRegLiveness: true\nbody: |\n' + body + '...\n')
             result = subprocess.check_output(
                 [llc, '-mattr=+alternate-regs', '-run-pass=z80-branch-select',
