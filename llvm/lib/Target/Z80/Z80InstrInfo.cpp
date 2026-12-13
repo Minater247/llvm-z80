@@ -1698,12 +1698,23 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     Register Base = MI.getOperand(Op).getReg();
     int64_t Offset = MI.getOperand(Op + 1).getImm();
     assert((Offset == 1 || Offset == -1) && "expected adjacent byte");
+    bool SamePage = MI.getOperand(3).getImm();
+    MI.removeOperand(3);
     if (Z80::I16RegClass.contains(Base)) {
       MI.setDesc(get(Load ? Z80::LD8ro : Z80::LD8or));
       return expandPostRAPseudo(MI);
     }
-    BuildMI(MBB, MI, DL, get(Offset > 0 ? Z80::INC16r : Z80::DEC16r), Base)
-        .addReg(Base);
+    // Byte steps are two cycles cheaper but overwrite the flags.
+    bool Byte = SamePage && MF.getProperties().hasTracksLiveness() &&
+                MBB.computeRegisterLiveness(&TRI, Z80::F, Next) ==
+                    MachineBasicBlock::LQR_Dead;
+    for (const MCPhysReg *Saved = TRI.getCalleeSavedRegs(&MF);
+         Byte && Saved && *Saved; ++Saved)
+      Byte = !TRI.regsOverlap(*Saved, Z80::F);
+    Register Step = Byte ? Register(TRI.getSubReg(Base, Z80::sub_low)) : Base;
+    unsigned Inc = Byte ? Z80::INC8r : Z80::INC16r;
+    unsigned Dec = Byte ? Z80::DEC8r : Z80::DEC16r;
+    BuildMI(MBB, MI, DL, get(Offset > 0 ? Inc : Dec), Step).addReg(Step);
     auto Access = BuildMI(MBB, MI, DL, get(Load ? Z80::LD8ap : Z80::LD8pa));
     if (Load)
       Access.addDef(Z80::A);
@@ -1720,8 +1731,7 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
          !Restore && Saved && *Saved; ++Saved)
       Restore = TRI.regsOverlap(Base, *Saved);
     if (Restore)
-      BuildMI(MBB, MI, DL, get(Offset > 0 ? Z80::DEC16r : Z80::INC16r), Base)
-          .addReg(Base);
+      BuildMI(MBB, MI, DL, get(Offset > 0 ? Dec : Inc), Step).addReg(Step);
     MI.eraseFromParent();
     return true;
   }

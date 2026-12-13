@@ -24,6 +24,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/GlobalISel/GIMatchTableExecutorImpl.h"
+#include "llvm/CodeGen/GlobalISel/GISelValueTracking.h"
 #include "llvm/CodeGen/GlobalISel/InstructionSelector.h"
 #include "llvm/CodeGen/GlobalISel/MIPatternMatch.h"
 #include "llvm/CodeGen/GlobalISel/MachineIRBuilder.h"
@@ -1624,6 +1625,14 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
       Adj.addReg(Base).addImm(Offset->getSExtValue());
       if (!IsLoad)
         Adj.addReg(Z80::A);
+      // A known zero rules out carry from an increment. A known one
+      // similarly excludes borrow from a decrement.
+      bool SamePage = false;
+      if (VT) {
+        KnownBits Bits = VT->getKnownBits(Base);
+        SamePage = !(Offset->isOne() ? Bits.Zero : Bits.One).trunc(8).isZero();
+      }
+      Adj.addImm(SamePage);
       if (!selectCopy(*Copy, MRI))
         return false;
       constrainSelectedInstRegOperands(I, TII, TRI, RBI);

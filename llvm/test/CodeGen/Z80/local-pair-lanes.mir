@@ -300,12 +300,12 @@ body: |
     $a = LD8ri 17
     LD8pa %0, $a :: (volatile store (s8))
     $a = LD8ri 34
-    ST8_ADJ %0, 1, $a :: (volatile store (s8))
+    ST8_ADJ %0, 1, $a, 0 :: (volatile store (s8))
     CALL16 @opaque, csr_z80_c, implicit $sps
     $a = LD8ri 51
     LD8pa %0, $a :: (volatile store (s8))
     $a = LD8ri 68
-    ST8_ADJ %0, 1, $a :: (volatile store (s8))
+    ST8_ADJ %0, 1, $a, 0 :: (volatile store (s8))
     $de = COPY %0
     RET16 implicit-def $sps, implicit $sps, implicit $de
 ...

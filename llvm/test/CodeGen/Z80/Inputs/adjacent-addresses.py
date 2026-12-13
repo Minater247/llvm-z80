@@ -60,7 +60,10 @@ for allocator in ('z80', 'greedy'):
                 assert 'adjacent.address = getelementptr' not in prepared
             selected = subprocess.check_output([*flags, '-stop-after=instruction-select', '-o', '-'], text=True)
             if kind != 'overlap':
-                assert 'ST8_ADJ' in selected, (allocator, bank, kind)
+                same_page = int(kind in ('or', 'reverse'))
+                stores = [line for line in selected.splitlines() if 'ST8_ADJ' in line]
+                assert stores and all(f'$a, {same_page} ::' in line for line in stores), (
+                    allocator, bank, kind, stores)
             assembly = subprocess.check_output([*flags, '-o', '-'], text=True)
             program = x.Program(assembly)
             for base in (0, 1, 254, 255, 256, 8191, 8192, 65534, 65535):
