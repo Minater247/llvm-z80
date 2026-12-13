@@ -19,6 +19,7 @@
 #include "Z80MachineFunctionInfo.h"
 #include "Z80Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -215,6 +216,22 @@ static bool joinBankedLoop(MachineBasicBlock &Before, MachineBasicBlock &Loop,
   return false;
 }
 
+// Moving an exchange can change which bank is live around a cycle. Start
+// with empty sets so obsolete live-ins cannot sustain each other on a
+// backedge. Only predecessors depend on a block's live-ins.
+static void recomputeBankLiveIns(MachineFunction &MF) {
+  SmallSetVector<MachineBasicBlock *, 16> Worklist;
+  for (auto &MBB : MF) {
+    MBB.clearLiveIns();
+    Worklist.insert(&MBB);
+  }
+  while (!Worklist.empty()) {
+    auto *MBB = Worklist.pop_back_val();
+    if (recomputeLiveIns(*MBB))
+      Worklist.insert_range(MBB->predecessors());
+  }
+}
+
 /// Group alternate-bank accesses and arithmetic into shared activations
 /// while preserving the assigned registers at region boundaries.
 class Z80BankRegionAllocator final : public MachineFunctionPass {
@@ -409,9 +426,7 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
             Legal = false;
       }
     if (Legal && HasBank) {
-      SmallVector<MachineBasicBlock *, 8> Blocks;
       for (auto &MBB : MF) {
-        Blocks.push_back(&MBB);
         for (auto &MI : MBB) {
           unsigned Opc = BankOpcode(MI);
           if (!Opc)
@@ -459,9 +474,7 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
           MO.setIsUndef(true);
       for (auto LI : MF.front().liveins())
         Enter.addReg(LI.PhysReg, RegState::Implicit);
-      for (auto *MBB : Blocks)
-        MBB->clearLiveIns();
-      fullyRecomputeLiveIns(Blocks);
+      recomputeBankLiveIns(MF);
       ++NumBankRegions;
       return true;
     }
@@ -987,10 +1000,7 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
     }
   }
   if (MovedAcrossBlocks) {
-    SmallVector<MachineBasicBlock *, 16> Blocks;
     for (auto &MBB : MF) {
-      MBB.clearLiveIns();
-      Blocks.push_back(&MBB);
       for (auto &MI : MBB)
         for (auto &MO : MI.operands())
           if (MO.isReg()) {
@@ -1000,7 +1010,7 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
               MO.setIsDead(false);
           }
     }
-    fullyRecomputeLiveIns(Blocks);
+    recomputeBankLiveIns(MF);
   }
   return Changed;
 }
