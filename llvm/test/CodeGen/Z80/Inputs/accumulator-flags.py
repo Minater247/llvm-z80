@@ -1,4 +1,4 @@
-"""Check zero-test reuse while retaining distinct parity and carry semantics."""
+"""Check zero and sign flag reuse while retaining distinct parity and carry semantics."""
 import importlib.util
 import random
 import sys
@@ -11,7 +11,8 @@ spec.loader.exec_module(execution)
 program = execution.Program(Path(sys.argv[1]).read_text())
 rng = random.Random(9921)
 for function in ('zero_add', 'zero_copy', 'zero_cp', 'distinct_or', 'parity',
-                 'carry', 'flags_overwritten'):
+                 'carry', 'flags_overwritten', 'negative', 'nonnegative',
+                 'overwritten_sign', 'other_bit'):
     for value in range(256):
         for other in (0, 1, 128, 255):
             cpu = execution.CPU(rng)
@@ -25,6 +26,12 @@ for function in ('zero_add', 'zero_copy', 'zero_cp', 'distinct_or', 'parity',
                 expected = int((result | other) == 0)
             elif function == 'parity':
                 expected = int(result.bit_count() % 2 == 0)
+            elif function in ('negative', 'overwritten_sign'):
+                expected = int(result >= 128)
+            elif function == 'nonnegative':
+                expected = int(result < 128)
+            elif function == 'other_bit':
+                expected = (result >> 6) & 1
             elif function == 'carry':
                 expected = result
             else:
@@ -33,4 +40,4 @@ for function in ('zero_add', 'zero_copy', 'zero_cp', 'distinct_or', 'parity',
             assert cpu.get('a') == expected, (function, value, other,
                                               cpu.get('a'), expected)
             assert cpu.sp == 0xf002
-print('Checked 7168 accumulator-flag executions')
+print('Checked 11264 accumulator-flag executions')

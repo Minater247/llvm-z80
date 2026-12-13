@@ -2223,6 +2223,14 @@ bool Z80InstrInfo::analyzeCompare(const MachineInstr &MI, Register &SrcReg,
                                   int64_t &CmpValue) const {
   switch (MI.getOpcode()) {
   default: return false;
+  case Z80::BIT8gb:
+    if (MI.getOperand(1).getImm() != 7)
+      return false;
+    SrcReg = MI.getOperand(0).getReg();
+    SrcReg2 = Register();
+    CmpMask = 0x80;
+    CmpValue = 0;
+    break;
   case Z80::OR8aa:
     SrcReg = Z80::A;
     SrcReg2 = Register();
@@ -2375,13 +2383,14 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
                                         const MachineRegisterInfo *MRI) const {
   // If we are comparing against zero, check whether we can use MI to update F.
   const TargetRegisterInfo &TRI = getRegisterInfo();
-  bool IsCmpZero = CmpMask == ~0 && !CmpValue;
+  bool SignTest = CmpInstr.getOpcode() == Z80::BIT8gb;
+  bool UseResultFlags = SignTest || (CmpMask == ~0 && !CmpValue);
 
   // Check whether we can replace SUB with CP.
   unsigned CpOpc;
   switch (CmpInstr.getOpcode()) {
   default: CpOpc = 0; break;
-  case Z80::SUB8ai: CpOpc = IsCmpZero ? Z80::OR8ar : Z80::CP8ai; break;
+  case Z80::SUB8ai: CpOpc = UseResultFlags ? Z80::OR8ar : Z80::CP8ai; break;
   case Z80::SUB8ar: CpOpc = Z80::CP8ar; break;
   case Z80::SUB8ap: CpOpc = Z80::CP8ap; break;
   case Z80::SUB8ao: CpOpc = Z80::CP8ao; break;
@@ -2408,7 +2417,7 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
     --Budget;
     if (LookthroughReg.isVirtual()) {
       MI = MRI->getUniqueVRegDef(LookthroughReg);
-    } else if (IsCmpZero && LookthroughReg == Z80::A) {
+    } else if (UseResultFlags && LookthroughReg == Z80::A) {
       // Accumulator ALU instructions define A implicitly. The virtual result
       // is a following COPY, so find A's reaching definition at that copy.
       MI = nullptr;
@@ -2439,8 +2448,8 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
   }
 
   // If MI is not in the same BB as CmpInstr, do not optimize.
-  if (IsCmpZero && (MI->getParent() != CmpInstr.getParent() ||
-                    !isSZSettingInstr(*MI)))
+  if (UseResultFlags &&
+      (MI->getParent() != CmpInstr.getParent() || !isSZSettingInstr(*MI)))
     return false;
 
   // We are searching for an earlier instruction, which will be stored in
@@ -2457,27 +2466,29 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
   for (auto RI = ++I.getReverse(); RI != RE; ++RI) {
     MachineInstr &Instr = *RI;
     // Check whether CmpInstr can be made redundant by the current instruction.
-    if (!IsCmpZero && isRedundantFlagInstr(CmpInstr, SrcReg, SrcReg2, CmpMask,
-                                           CmpValue, Instr)) {
+    if (!UseResultFlags && isRedundantFlagInstr(CmpInstr, SrcReg, SrcReg2,
+                                                CmpMask, CmpValue, Instr)) {
       SubInstr = &Instr;
       break;
     }
 
     // If this instruction modifies F, we can't remove CmpInstr.
-    if (Instr.modifiesRegister(Z80::F, &TRI))
+    if (Instr.modifiesRegister(Z80::F, &TRI) ||
+        (SignTest && Instr.killsRegister(Z80::F, &TRI)))
       return false;
   }
 
-  if (!IsCmpZero && !SubInstr)
+  if (!UseResultFlags && !SubInstr)
     return false;
 
   // Scan forward from the instruction after CmpInstr for uses of F.
   // It is safe to remove CmpInstr if F is redefined or killed.
   // If we are at the end of the BB, we need to check whether F is live-out.
+  SmallVector<MachineOperand *, 2> SignBranches;
   bool IsSafe = false;
   MachineBasicBlock::iterator E = CmpInstr.getParent()->end();
   for (++I; I != E; ++I) {
-    const MachineInstr &Instr = *I;
+    MachineInstr &Instr = *I;
     bool ModifiesFlags = Instr.modifiesRegister(Z80::F, &TRI);
     bool UsesFlags = Instr.readsRegister(Z80::F, &TRI);
     if (ModifiesFlags && !UsesFlags) {
@@ -2486,7 +2497,7 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
     }
     if (!ModifiesFlags && !UsesFlags)
       continue;
-    if (IsCmpZero) {
+    if (UseResultFlags) {
       Z80::CondCode OldCC;
       switch (Instr.getOpcode()) {
       default:
@@ -2505,7 +2516,12 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
       switch (OldCC) {
       default: return false;
       case Z80::COND_NZ: case Z80::COND_Z:
+        if (SignTest)
+          SignBranches.push_back(&Instr.getOperand(1));
+        break;
       case Z80::COND_P: case Z80::COND_M:
+        if (SignTest)
+          return false;
         break;
       }
     }
@@ -2515,7 +2531,7 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
       break;
     }
   }
-  if (IsCmpZero && !IsSafe) {
+  if (UseResultFlags && !IsSafe) {
     MachineBasicBlock *MBB = CmpInstr.getParent();
     for (MachineBasicBlock *Successor : MBB->successors())
       if (Successor->isLiveIn(Z80::F))
@@ -2523,7 +2539,7 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
   }
 
   // The instruction to be updated is either Sub or MI.
-  if (IsCmpZero)
+  if (UseResultFlags)
     SubInstr = MI;
 
   // Make sure Sub instruction defines F and mark the def live.
@@ -2537,6 +2553,10 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
   }
   assert(i != e && "Unable to locate a def EFLAGS operand");
 
+  // BIT 7 sets Z when the result is nonnegative. Rewrite all consumers
+  // together once the producer's sign flag reaches every branch.
+  for (MachineOperand *CC : SignBranches)
+    CC->setImm(CC->getImm() == Z80::COND_Z ? Z80::COND_P : Z80::COND_M);
   CmpInstr.eraseFromParent();
   return true;
 }

@@ -912,6 +912,7 @@ multiclass BinOp8RFF<bits<3> opcode, string mnemonic, SDNode node, bit compare =
 }
 let Defs = [F] in
 multiclass BitOp8F<bits<2> opcode, string mnemonic> {
+  let isCompare = true in
   def 8gb  : I <CBPre, {opcode, 0b000, 0b000},
                 mnemonic, "\t$bit, $src", "",
                 (outs), (ins   G8:$src, bitimm:$bit),
