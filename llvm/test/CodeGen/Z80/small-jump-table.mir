@@ -11,6 +11,8 @@
   define void @word_index() { ret void }
   define void @last_byte_offset() { ret void }
   define void @wide_offset() { ret void }
+  define void @upper_pair() { ret void }
+  define void @upper_nibble() { ret void }
 ...
 ---
 name: byte_index
@@ -181,6 +183,88 @@ body: |
     %0:gpr(s16) = COPY $bc
     %1:gpr(p0) = G_JUMP_TABLE %jump-table.0
     G_BRJT %1(p0), %jump-table.0, %0(s16)
+  bb.1:
+    $a = LD8ri 1
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    $a = LD8ri 2
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.3:
+    $a = LD8ri 3
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.4:
+    $a = LD8ri 4
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: upper_pair
+legalized: true
+regBankSelected: true
+tracksRegLiveness: true
+# CHECK-LABEL: name: upper_pair
+# CHECK-COUNT-3: RLCA
+# CHECK-NEXT: AND8ai 6
+# CHECK-NOT: ADD16ao
+# CHECK: ADD8ar $l
+# CHECK: ADC8ar $h
+# CHECK: SUB8ar $l
+# CHECK: JP16r
+jumpTable:
+  kind: block-address
+  entries:
+    - id: 0
+      blocks: [ '%bb.1', '%bb.2', '%bb.3', '%bb.4' ]
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2, %bb.3, %bb.4
+    liveins: $c
+    %0:gpr(s8) = COPY $c
+    %2:gpr(s8) = G_CONSTANT i8 6
+    %3:gpr(s8) = G_LSHR %0, %2(s8)
+    %4:gpr(s16) = G_ZEXT %3(s8)
+    %1:gpr(p0) = G_JUMP_TABLE %jump-table.0
+    G_BRJT %1(p0), %jump-table.0, %4(s16)
+  bb.1:
+    $a = LD8ri 1
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    $a = LD8ri 2
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.3:
+    $a = LD8ri 3
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.4:
+    $a = LD8ri 4
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: upper_nibble
+legalized: true
+regBankSelected: true
+tracksRegLiveness: true
+# CHECK-LABEL: name: upper_nibble
+# CHECK-COUNT-3: RRCA
+# CHECK-NEXT: AND8ai 30
+# CHECK-NOT: ADD16ao
+# CHECK: ADD8ar $l
+# CHECK: ADC8ar $h
+# CHECK: SUB8ar $l
+# CHECK: JP16r
+jumpTable:
+  kind: block-address
+  entries:
+    - id: 0
+      blocks: [ '%bb.1', '%bb.2', '%bb.3', '%bb.4', '%bb.1', '%bb.2', '%bb.3', '%bb.4', '%bb.1', '%bb.2', '%bb.3', '%bb.4', '%bb.1', '%bb.2', '%bb.3', '%bb.4' ]
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2, %bb.3, %bb.4
+    liveins: $c
+    %0:gpr(s8) = COPY $c
+    %2:gpr(s8) = G_CONSTANT i8 4
+    %3:gpr(s8) = G_LSHR %0, %2(s8)
+    %4:gpr(s16) = G_ZEXT %3(s8)
+    %1:gpr(p0) = G_JUMP_TABLE %jump-table.0
+    G_BRJT %1(p0), %jump-table.0, %4(s16)
   bb.1:
     $a = LD8ri 1
     RET16 implicit-def $sps, implicit $sps, implicit $a

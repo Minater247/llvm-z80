@@ -4158,17 +4158,46 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
     // After writing the low-byte sum to L, ADC A,H followed by SUB L leaves
     // H plus the low-byte carry in A, including address-space wrapping.
     Register ByteReg = IndexReg;
-    if (MRI.getType(IndexReg) != LLT::scalar(8)) {
-      ByteReg = createGenericVirtualRegister(MRI, LLT::scalar(8));
-      if (!select(*MIB.buildTrunc(ByteReg, IndexReg)))
-        return false;
+    auto *Def = MRI.getVRegDef(IndexReg);
+    if (Def && Def->getOpcode() == TargetOpcode::G_ZEXT &&
+        MRI.getType(Def->getOperand(1).getReg()) == LLT::scalar(8) &&
+        MRI.hasOneNonDBGUse(IndexReg))
+      ByteReg = Def->getOperand(1).getReg();
+
+    // Scaling a right-shifted index by two cancels one shift. The mask
+    // clears bit zero and the bits that rotate in from the other end.
+    auto *Shift = MRI.getVRegDef(ByteReg);
+    unsigned Bits = 0;
+    if (Shift && Shift->getOpcode() == TargetOpcode::G_LSHR &&
+        MRI.getType(ByteReg) == LLT::scalar(8) &&
+        MRI.hasOneNonDBGUse(ByteReg)) {
+      auto Amount = getIConstantVRegVal(Shift->getOperand(2).getReg(), MRI);
+      if (Amount && Amount->ult(8))
+        Bits = Amount->getZExtValue();
     }
-    Register ScaledReg = createGenericVirtualRegister(MRI, LLT::scalar(8));
-    auto Scaled = MIB.buildAdd(ScaledReg, ByteReg, ByteReg);
-    if (!select(*Scaled))
-      return false;
-    MIB.buildCopy(Z80::HL, AddrReg);
-    MIB.buildCopy(Z80::A, ScaledReg);
+    if (Bits) {
+      Register Source = Shift->getOperand(1).getReg();
+      if (!RBI.constrainGenericRegister(Source, Z80::R8RegClass, MRI))
+        return false;
+      MIB.buildCopy(Z80::HL, AddrReg);
+      MIB.buildCopy(Z80::A, Source);
+      unsigned Count = Bits - 1;
+      for (unsigned N = 0; N < std::min(Count, 8 - Count); ++N)
+        MIB.buildInstr(Count <= 4 ? Z80::RRCA : Z80::RLCA);
+      MIB.buildInstr(Z80::AND8ai, {}, {int64_t((0xff >> Bits) << 1)});
+    } else {
+      if (MRI.getType(ByteReg) != LLT::scalar(8)) {
+        ByteReg = createGenericVirtualRegister(MRI, LLT::scalar(8));
+        if (!select(*MIB.buildTrunc(ByteReg, IndexReg)))
+          return false;
+      }
+      Register ScaledReg = createGenericVirtualRegister(MRI, LLT::scalar(8));
+      auto Scaled = MIB.buildAdd(ScaledReg, ByteReg, ByteReg);
+      if (!select(*Scaled))
+        return false;
+      MIB.buildCopy(Z80::HL, AddrReg);
+      MIB.buildCopy(Z80::A, ScaledReg);
+    }
     auto Low = MIB.buildInstr(Z80::ADD8ar, {}, {Register(Z80::L)});
     MIB.buildCopy(Z80::L, Register(Z80::A));
     auto Carry = MIB.buildInstr(Z80::ADC8ar, {}, {Register(Z80::H)});

@@ -32,12 +32,15 @@ for base in (0x8000, 0xff80):
     program = x.Program(body)
     for number, (name, count) in enumerate([
             ('byte_index', 4), ('word_index', 4),
-            ('last_byte_offset', 128), ('wide_offset', 129)]):
+            ('last_byte_offset', 128), ('wide_offset', 129),
+            ('upper_pair', 4), ('upper_nibble', 16)]):
         entries = tables[f'.LJTI{number}_0']
         assert len(entries) == count
         targets = {label: 0x6100 + i * 17
                    for i, label in enumerate(sorted(set(entries)))}
-        for index, label in enumerate(entries):
+        shift = {'upper_pair': 6, 'upper_nibble': 4}.get(name, 0)
+        for index in range(count << shift):
+            label = entries[index >> shift]
             cpu = x.CPU(random.Random(index))
             for offset, destination in enumerate(entries):
                 value = targets[destination]
