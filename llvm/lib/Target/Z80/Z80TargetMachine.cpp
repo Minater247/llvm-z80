@@ -15,14 +15,15 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "TargetInfo/Z80TargetInfo.h"
 #include "Z80.h"
+#include "Z80MachineFunctionInfo.h"
 #include "Z80Subtarget.h"
 #include "Z80TargetObjectFile.h"
-#include "Z80MachineFunctionInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/CallGraphSCCPass.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include "llvm/CodeGen/GlobalISel/CSEInfo.h"
 #include "llvm/CodeGen/GlobalISel/CallLowering.h"
@@ -71,6 +72,45 @@ class Z80TTIImpl final : public BasicTTIImplBase<Z80TTIImpl> {
           return true;
       }
     return false;
+  }
+
+  static bool isShortPortLoop(Loop *L, unsigned Count, ScalarEvolution &SE) {
+    if (L->getLoopLatch() != L->getHeader() &&
+        L->getExitingBlock() == L->getHeader())
+      --Count;
+    if (Count < 2 || Count > 4 || L->getNumBlocks() > 4)
+      return false;
+
+    // A fixed port needs only one address register for the whole sequence.
+    // Folding the induction variable into the data can remove the counter
+    // and its update. Include any status polls in the expansion budget.
+    unsigned Accesses = 0, Ops = 0;
+    bool VaryingData = false;
+    for (auto *BB : L->blocks())
+      for (auto &I : *BB) {
+        if (auto *Store = dyn_cast<StoreInst>(&I)) {
+          if (!Store->isVolatile() || Store->isAtomic() ||
+              !Store->getValueOperand()->getType()->isIntegerTy(8) ||
+              !L->isLoopInvariant(Store->getPointerOperand()))
+            return false;
+          if (auto *Step = dyn_cast<SCEVAddRecExpr>(
+                  SE.getSCEV(Store->getValueOperand())))
+            VaryingData |= Step->getLoop() == L && Step->isAffine() &&
+                           isa<SCEVConstant>(Step->getStepRecurrence(SE));
+          ++Accesses;
+        } else if (auto *Load = dyn_cast<LoadInst>(&I)) {
+          if (!Load->isVolatile() || Load->isAtomic() ||
+              !Load->getType()->isIntegerTy(8) ||
+              !L->isLoopInvariant(Load->getPointerOperand()))
+            return false;
+          ++Accesses;
+        } else if (!isa<UncondBrInst, CondBrInst, PHINode>(I)) {
+          if (!isa<BinaryOperator, ICmpInst, CastInst>(I) || I.isIntDivRem())
+            return false;
+          ++Ops;
+        }
+      }
+    return VaryingData && Accesses * Count <= 6 && Ops * Count <= 16;
   }
 
   static bool isShortPageLoop(Loop *L, unsigned Count) {
@@ -145,8 +185,8 @@ public:
                                TargetTransformInfo::UnrollingPreferences &UP,
                                OptimizationRemarkEmitter *ORE) const override {
     BaseT::getUnrollingPreferences(L, SE, UP, ORE);
-    if (!ST->is16Bit() || ST->hasEZ80Ops() || !L->isInnermost() ||
-        L->getNumBlocks() > 8 || !L->getHeader()->getParent()->hasOptSize())
+    if (!ST->is16Bit() || ST->hasEZ80Ops() || L->getNumBlocks() > 8 ||
+        !L->getHeader()->getParent()->hasOptSize())
       return;
 
     unsigned Count = SE.getSmallConstantTripCount(L);
@@ -155,7 +195,9 @@ public:
 
     // Bound expansion by the number of accesses or constant indices.
     // The IR budget also includes address arithmetic that folds away.
-    if ((Count <= 4 && hasScaledBitIndex(L)) || isShortPageLoop(L, Count))
+    if (isShortPortLoop(L, Count, SE) ||
+        (L->isInnermost() &&
+         ((Count <= 4 && hasScaledBitIndex(L)) || isShortPageLoop(L, Count))))
       UP.OptSizeThreshold = std::max(UP.OptSizeThreshold, 192u);
   }
 

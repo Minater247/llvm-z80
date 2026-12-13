@@ -1,4 +1,4 @@
-; RUN: opt -mtriple=z80 -passes=loop-unroll -S %s | FileCheck %s
+; RUN: opt -mtriple=z80 -passes=loop-unroll,simplifycfg -S %s | FileCheck %s
 
 ; A page cursor wraps at the low byte even when a copy overlaps its source.
 define i16 @copy(ptr %src, i16 %start) minsize optsize {
@@ -114,5 +114,96 @@ latch:
   br i1 %more, label %loop, label %end
 
 end:
+  ret void
+}
+
+define void @write_sequence(ptr %port) minsize optsize {
+; CHECK-LABEL: define void @write_sequence(
+; CHECK: store volatile i8 0, ptr %port
+; CHECK: store volatile i8 8, ptr %port
+; CHECK: store volatile i8 16, ptr %port
+; CHECK: store volatile i8 24, ptr %port
+; CHECK-NOT: store
+; CHECK: ret void
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %next, %body ]
+  %done = icmp eq i8 %i, 4
+  br i1 %done, label %exit, label %body
+body:
+  %value = shl i8 %i, 3
+  store volatile i8 %value, ptr %port
+  %next = add i8 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+
+define void @poll_and_write(ptr %status, ptr %addr, ptr %data) minsize optsize {
+; CHECK-LABEL: define void @poll_and_write(
+; CHECK: load volatile i8, ptr %status
+; CHECK: br i1
+; CHECK: store volatile i8 1, ptr %addr
+; CHECK: store volatile i8 0, ptr %data
+; CHECK: load volatile i8, ptr %status
+; CHECK: br i1
+; CHECK: store volatile i8 2, ptr %addr
+; CHECK: store volatile i8 0, ptr %data
+; CHECK-NOT: store
+; CHECK: ret void
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 1, %entry ], [ %next, %write ]
+  %done = icmp eq i8 %i, 3
+  br i1 %done, label %exit, label %poll
+poll:
+  %v = load volatile i8, ptr %status
+  %busy = icmp slt i8 %v, 0
+  br i1 %busy, label %poll, label %write
+write:
+  store volatile i8 %i, ptr %addr
+  store volatile i8 0, ptr %data
+  %next = add i8 %i, 1
+  br label %loop
+exit:
+  ret void
+}
+
+define void @long_sequence(ptr %port) minsize optsize {
+; CHECK-LABEL: define void @long_sequence(
+; CHECK: store volatile i8 %i, ptr %port
+; CHECK: br i1
+; CHECK: ret void
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %next, %loop ]
+  store volatile i8 %i, ptr %port
+  %next = add i8 %i, 1
+  %more = icmp ne i8 %next, 5
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void
+}
+
+; A serial shift still has to compute each successive byte after unrolling.
+define void @shift_out(ptr %port, i8 %bits) minsize optsize {
+; CHECK-LABEL: define void @shift_out(
+; CHECK: store volatile i8 %byte, ptr %port
+; CHECK: br i1
+; CHECK: ret void
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %next, %loop ]
+  %byte = phi i8 [ %bits, %entry ], [ %shift, %loop ]
+  store volatile i8 %byte, ptr %port
+  %shift = lshr i8 %byte, 1
+  %next = add i8 %i, 1
+  %more = icmp ne i8 %next, 4
+  br i1 %more, label %loop, label %exit
+exit:
   ret void
 }
