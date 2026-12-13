@@ -7,8 +7,8 @@
 //===----------------------------------------------------------------------===//
 // Pseudo expansion and bank-region allocation can leave repeated byte moves.
 // Track value identity in physical byte registers, including exchanges, to
-// reuse copies and cheaper memory addresses. The state has fixed size and is
-// discarded at every basic-block boundary. In loops with balanced exchanges,
+// reuse copies and cheaper memory addresses. A single predecessor can supply a
+// known byte on entry to a block. In loops with balanced exchanges,
 // track the two banks separately to keep invariant addresses in primary pairs.
 //===----------------------------------------------------------------------===//
 
@@ -250,6 +250,65 @@ static bool hoistPairConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
   return Changed;
 }
 
+// CP and BIT leave A intact. A chain of tests can therefore keep the
+// original byte in A across branches with a single incoming edge.
+static bool reuseIncomingByte(MachineBasicBlock &MBB,
+                              const TargetRegisterInfo &TRI) {
+  if (MBB.empty() || MBB.pred_size() != 1)
+    return false;
+  auto &Copy = MBB.front();
+  auto IsMove = [](const MachineInstr &MI) {
+    return (MI.getOpcode() == Z80::LD8gg || MI.getOpcode() == Z80::LD8xx ||
+            MI.getOpcode() == Z80::LD8yy) &&
+           MI.getNumOperands() == 2 && !MI.getOperand(1).isUndef() &&
+           !MI.isBundled() && !MI.getFlag(MachineInstr::FrameSetup) &&
+           !MI.getFlag(MachineInstr::FrameDestroy);
+  };
+  if (!IsMove(Copy) || followsEnable(MBB, MBB.begin()))
+    return false;
+  Register Dst = Copy.getOperand(0).getReg();
+  Register Src = Copy.getOperand(1).getReg();
+  SmallVector<MachineInstr *, 16> Path;
+  unsigned Budget = 16;
+  for (auto *BB = &MBB; BB->pred_size() == 1 && !BB->isEntryBlock() &&
+                        !BB->hasAddressTaken() && !BB->isEHPad() &&
+                        !BB->isInlineAsmBrIndirectTarget() && Budget--;) {
+    BB = *BB->pred_begin();
+    if (BB == &MBB)
+      return false;
+    for (auto &MI : reverse(*BB)) {
+      if (!Budget-- || MI.isCall() || MI.isInlineAsm() || MI.isBundled() ||
+          MI.isPosition() || MI.hasUnmodeledSideEffects() ||
+          (MI.isTerminator() && MI.getOpcode() != Z80::JQCC &&
+           MI.getOpcode() != Z80::JQ))
+        return false;
+      Path.push_back(&MI);
+      if (IsMove(MI)) {
+        Register Def = MI.getOperand(0).getReg();
+        Register Use = MI.getOperand(1).getReg();
+        if ((Def == Dst && Use == Src) || (Def == Src && Use == Dst)) {
+          for (auto *B = &MBB; B != BB; B = *B->pred_begin()) {
+            if (!B->isLiveIn(Dst)) {
+              B->addLiveIn(Dst);
+              B->sortUniqueLiveIns();
+            }
+          }
+          if (Def == Dst)
+            MI.getOperand(0).setIsDead(false);
+          for (auto *Step : Path)
+            Step->clearRegisterKills(Dst, &TRI);
+          Copy.eraseFromParent();
+          ++NumRedundantMoves;
+          return true;
+        }
+      }
+      if (MI.modifiesRegister(Src, &TRI) || MI.modifiesRegister(Dst, &TRI))
+        return false;
+    }
+  }
+  return false;
+}
+
 bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   const auto &TRI = *ST.getRegisterInfo();
@@ -286,7 +345,7 @@ bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
   };
   bool Changed = false;
   for (auto &MBB : MF) {
-    bool BlockChanged = false;
+    bool BlockChanged = reuseIncomingByte(MBB, TRI);
     // Removing an address copy can preserve an index value across the next
     // access. One bounded revisit folds those newly redundant byte moves.
     for (unsigned Pass = 0; Pass != 2; ++Pass) {
