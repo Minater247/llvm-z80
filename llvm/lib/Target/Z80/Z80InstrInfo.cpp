@@ -497,33 +497,11 @@ bool Z80InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
       MachineBasicBlock *TargetBB = I->getOperand(0).getMBB();
       if (CC != Z80::COND_INVALID && AllowModify && UnCondBrIter != MBB.end() &&
           MBB.isLayoutSuccessor(TargetBB)) {
-        // If we can modify the code and it ends in something like:
-        //
-        //     jCC L1
-        //     jmp L2
-        //   L1:
-        //     ...
-        //   L2:
-        //
-        // Then we can change this to:
-        //
-        //     jnCC L2
-        //   L1:
-        //     ...
-        //   L2:
-        //
-        // Which is a bit more efficient.
-        // We conditionally jump to the fall-through block.
-        CC = GetOppositeBranchCondition(CC);
-        MachineBasicBlock::iterator OldInst = I;
-
-        BuildMI(MBB, UnCondBrIter, MBB.findDebugLoc(I), get(Z80::JQCC))
-          .addMBB(UnCondBrIter->getOperand(0).getMBB()).addImm(CC);
-        BuildMI(MBB, UnCondBrIter, MBB.findDebugLoc(I), get(Z80::JQ))
-          .addMBB(TargetBB);
-
-        OldInst->eraseFromParent();
-        UnCondBrIter->eraseFromParent();
+        // Reverse the branch in place so the implicit flags operand
+        // retains its liveness when the layout successor falls through.
+        I->getOperand(0).setMBB(UnCondBrIter->getOperand(0).getMBB());
+        I->getOperand(1).setImm(GetOppositeBranchCondition(CC));
+        UnCondBrIter->getOperand(0).setMBB(TargetBB);
 
         // Restart the analysis.
         UnCondBrIter = MBB.end();
@@ -534,6 +512,11 @@ bool Z80InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
       FBB = TBB;
       TBB = I->getOperand(0).getMBB();
       Cond.push_back(MachineOperand::CreateImm(CC));
+      // Rebuilding a branch on undefined flags must not introduce a live
+      // use of F in a block with no reaching definition.
+      if (auto *Flags = I->findRegisterUseOperand(Z80::F, nullptr))
+        if (Flags->isUndef())
+          Cond.push_back(*Flags);
       continue;
     }
 
@@ -574,7 +557,7 @@ unsigned Z80InstrInfo::insertBranch(MachineBasicBlock &MBB,
                                     int *BytesAdded) const {
   // Shouldn't be a fall through.
   assert(TBB && "InsertBranch must not be told to insert a fallthrough");
-  assert(Cond.size() <= 1 && "Z80 branch conditions have one component!");
+  assert(Cond.size() <= 2 && "Invalid Z80 branch condition!");
   int Bytes = 0;
   unsigned Count = 0;
 
@@ -585,8 +568,11 @@ unsigned Z80InstrInfo::insertBranch(MachineBasicBlock &MBB,
     ++Count;
   } else {
     // Conditional branch.
-    Bytes += getInstSizeInBytes(
-        *BuildMI(&MBB, DL, get(Z80::JQCC)).addMBB(TBB).add(Cond[0]));
+    auto Branch = BuildMI(&MBB, DL, get(Z80::JQCC)).addMBB(TBB).add(Cond[0]);
+    if (Cond.size() == 2)
+      Branch->findRegisterUseOperand(Z80::F, nullptr)
+          ->setIsUndef(Cond[1].isUndef());
+    Bytes += getInstSizeInBytes(*Branch);
     ++Count;
 
     // If FBB is null, it is implied to be a fall-through block.
@@ -604,7 +590,7 @@ unsigned Z80InstrInfo::insertBranch(MachineBasicBlock &MBB,
 
 bool Z80InstrInfo::
 reverseBranchCondition(SmallVectorImpl<MachineOperand> &Cond) const {
-  assert(Cond.size() == 1 && "Invalid Z80 branch condition!");
+  assert(!Cond.empty() && Cond.size() <= 2 && "Invalid Z80 branch condition!");
   auto CC = Z80::CondCode(Cond[0].getImm());
   if (CC == Z80::COND_INVALID)
     return true;

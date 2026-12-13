@@ -1,4 +1,8 @@
 # RUN: llc -start-before=z80-regalloc -regalloc=z80 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -start-before=z80-regalloc -stop-after=branch-folder -regalloc=z80 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=FLAGS
+# FLAGS-LABEL: name: blocked_byte
+# FLAGS: bb.0:
+# FLAGS: JQCC {{.*}}undef $f
 #
 # The loop byte competes with an outer value for call-preserved B or D. Later
 # constraints force the outer value to spill. Defer the blocked byte once so
