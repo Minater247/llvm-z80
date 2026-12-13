@@ -217,6 +217,43 @@ static bool combineConstantBitTest(MachineInstr &MI, MachineIRBuilder &B,
   return true;
 }
 
+// At a page boundary the low byte cannot affect an unsigned ordering test.
+// A comparison against the first page only needs the high byte's zero flag.
+static bool combinePageCompare(MachineInstr &MI, MachineIRBuilder &B,
+                               GISelChangeObserver &Observer) {
+  if (MI.getOpcode() != TargetOpcode::G_ICMP)
+    return false;
+  auto Pred = CmpInst::Predicate(MI.getOperand(1).getPredicate());
+  auto &MRI = MI.getMF()->getRegInfo();
+  Register LHS = MI.getOperand(2).getReg();
+  if (!CmpInst::isUnsigned(Pred) || MRI.getType(LHS) != LLT::scalar(16))
+    return false;
+  auto Limit = getIConstantVRegVal(MI.getOperand(3).getReg(), MRI);
+  if (!Limit)
+    return false;
+  if (Pred == CmpInst::ICMP_UGT || Pred == CmpInst::ICMP_ULE) {
+    if (Limit->isAllOnes())
+      return false;
+    ++*Limit;
+    Pred = Pred == CmpInst::ICMP_UGT ? CmpInst::ICMP_UGE : CmpInst::ICMP_ULT;
+  }
+  if ((Limit->getZExtValue() & 255) || Limit->isZero())
+    return false;
+  unsigned Page = Limit->getZExtValue() >> 8;
+  if (Page == 1) {
+    Pred = Pred == CmpInst::ICMP_ULT ? CmpInst::ICMP_EQ : CmpInst::ICMP_NE;
+    Page = 0;
+  }
+  B.setInstrAndDebugLoc(MI);
+  LLT Byte = LLT::scalar(8);
+  auto Parts = B.buildUnmerge(Byte, LHS);
+  B.buildICmp(Pred, MI.getOperand(0).getReg(), Parts.getReg(1),
+              B.buildConstant(Byte, Page));
+  Observer.erasingInstr(MI);
+  MI.eraseFromParent();
+  return true;
+}
+
 /// Compare extended bytes in their original width. Matching extensions
 /// preserve ordering, with zero-extended bytes compared as unsigned. Include
 /// constants only when the same extension reproduces their value.
@@ -494,6 +531,8 @@ bool Z80PreLegalizerCombinerImpl::tryCombineAll(MachineInstr &MI) const {
   if (combineMaskedWordShift(MI, B, Observer))
     return true;
   if (combineConstantBitTest(MI, B, Observer))
+    return true;
+  if (combinePageCompare(MI, B, Observer))
     return true;
   if (combineExtendedByteCompare(MI, B, Observer))
     return true;
