@@ -731,6 +731,123 @@ bool Z80FrameLowering::restoreCalleeSavedRegisters(
   return true;
 }
 
+static bool canUseStackTop(const MachineFunction &MF) {
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  const auto &MFI = MF.getFrameInfo();
+  return ST.is16Bit() && !ST.hasEZ80Ops() && !MF.getFunction().hasOptNone() &&
+         !MF.getFunction().hasFnAttribute(Attribute::Naked) &&
+         !ST.getRegisterInfo()->hasStackRealignment(MF) &&
+         !MFI.hasVarSizedObjects() && !MFI.hasOpaqueSPAdjustment() &&
+         MFI.getSavePoints().empty() && MFI.getRestorePoints().empty();
+}
+
+static bool isWordSpillSlot(const MachineFrameInfo &MFI, int FI) {
+  return FI >= 0 && MFI.isSpillSlotObjectIndex(FI) &&
+         MFI.getStackID(FI) == TargetStackID::Default &&
+         MFI.getObjectSize(FI) == 2;
+}
+
+static int wordSpill(const MachineInstr &MI, const MachineFrameInfo &MFI) {
+  if ((MI.getOpcode() != Z80::LD88ro && MI.getOpcode() != Z80::LD88or) ||
+      MI.isBundled() || MI.getNumOperands() != 3 || !MI.hasOneMemOperand() ||
+      MI.hasOrderedMemoryRef())
+    return -1;
+  unsigned Op = MI.getOpcode() == Z80::LD88ro ? 1 : 0;
+  if (!MI.getOperand(Op).isFI() || !MI.getOperand(Op + 1).isImm() ||
+      MI.getOperand(Op + 1).getImm())
+    return -1;
+  int FI = MI.getOperand(Op).getIndex();
+  return isWordSpillSlot(MFI, FI) ? FI : -1;
+}
+
+void Z80FrameLowering::orderFrameObjects(const MachineFunction &MF,
+                                         SmallVectorImpl<int> &Objects) const {
+  if (Objects.size() < 2 || !canUseStackTop(MF))
+    return;
+  const auto &MFI = MF.getFrameInfo();
+  if (llvm::none_of(Objects, [&](int FI) { return isWordSpillSlot(MFI, FI); }))
+    return;
+
+  // The last object in a downward-growing frame can be accessed through SP.
+  // Two indexed byte transfers take six bytes. A POP and PUSH take two
+  // bytes for a normal pair, and advancing SP twice before a PUSH takes three.
+  SmallVector<unsigned, 16> Savings(MFI.getObjectIndexEnd());
+  for (const auto &MBB : MF)
+    for (const auto &MI : MBB)
+      if (int FI = wordSpill(MI, MFI); FI >= 0)
+        Savings[FI] += MI.getOpcode() == Z80::LD88ro ? 4 : 3;
+  auto Best = llvm::max_element(
+      Objects, [&](int A, int B) { return Savings[A] < Savings[B]; });
+  if (Savings[*Best] > Savings[Objects.back()])
+    std::rotate(Best, std::next(Best), Objects.end());
+}
+
+void Z80FrameLowering::processFunctionBeforeFrameIndicesReplaced(
+    MachineFunction &MF, RegScavenger *RS) const {
+  const auto &MFI = MF.getFrameInfo();
+  if (!canUseStackTop(MF) || MFI.getStackSize() < 2 || !isFPSaved(MF))
+    return;
+  int Top = -1;
+  for (int FI = 0; FI < MFI.getObjectIndexEnd(); ++FI)
+    if (!MFI.isDeadObjectIndex(FI) && isWordSpillSlot(MFI, FI) &&
+        MFI.getObjectOffset(FI) - getOffsetOfLocalArea() ==
+            -int64_t(MFI.getStackSize())) {
+      Top = FI;
+      break;
+    }
+  if (Top < 0)
+    return;
+
+  // Every block must restore the frame depth at its outgoing edges. A
+  // temporary push moves the slot away from SP until the matching pop.
+  SmallVector<MachineInstr *, 8> Accesses;
+  for (auto &MBB : MF) {
+    int Delta = 0;
+    for (auto &MI : MBB) {
+      if (TII.isFrameInstr(MI)) {
+        if (TII.getFrameAdjustment(MI))
+          return;
+        continue;
+      }
+      if (MI.getFlag(MachineInstr::FrameDestroy))
+        break;
+      if (MI.getFlag(MachineInstr::FrameSetup) || MI.isReturn() || MI.isCall())
+        continue;
+      if (MI.modifiesRegister(Z80::SPS, TRI)) {
+        int Adjust = TII.getSPAdjust(MI);
+        if (!Adjust)
+          return;
+        Delta += Adjust;
+        if (Delta > 0)
+          return;
+      }
+      if (!Delta && wordSpill(MI, MFI) == Top)
+        Accesses.push_back(&MI);
+    }
+    if (Delta)
+      return;
+  }
+
+  // An interrupt can overwrite bytes below SP. Only expose a private word
+  // whose complete value is in a register until the PUSH restores the slot.
+  for (MachineInstr *MI : Accesses) {
+    MachineBasicBlock &MBB = *MI->getParent();
+    DebugLoc DL = MI->getDebugLoc();
+    if (MI->getOpcode() == Z80::LD88ro) {
+      Register Reg = MI->getOperand(0).getReg();
+      BuildMI(MBB, MI, DL, TII.get(Z80::POP16r), Reg).cloneMemRefs(*MI);
+      BuildMI(MBB, MI, DL, TII.get(Z80::PUSH16r)).addReg(Reg);
+    } else {
+      BuildMI(MBB, MI, DL, TII.get(Z80::INC16s));
+      BuildMI(MBB, MI, DL, TII.get(Z80::INC16s));
+      BuildMI(MBB, MI, DL, TII.get(Z80::PUSH16r))
+          .add(MI->getOperand(2))
+          .cloneMemRefs(*MI);
+    }
+    MI->eraseFromParent();
+  }
+}
+
 void Z80FrameLowering::processFunctionBeforeFrameFinalized(
     MachineFunction &MF, RegScavenger *RS) const {
   MachineFrameInfo &MFI = MF.getFrameInfo();

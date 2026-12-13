@@ -1,0 +1,57 @@
+# RUN: llc -run-pass=prolog-epilog -verify-machineinstrs %s -o - | FileCheck %s
+
+# CHECK-LABEL: name: spill
+# CHECK: frame-setup DEC16s
+# CHECK-NEXT: INC16s
+# CHECK-NEXT: INC16s
+# CHECK-NEXT: PUSH16r $hl, {{.*}}(store (s16) into %stack.0
+# CHECK-NEXT: LD8or $ix, -1, $b
+# CHECK-NEXT: $de = POP16r {{.*}}(load (s16) from %stack.0
+# CHECK-NEXT: PUSH16r $de
+# CHECK-NEXT: PUSH16r $de
+# CHECK-NEXT: $iy = LD88ro $ix, -3
+# CHECK-NEXT: $hl = POP16r
+# CHECK-NEXT: $bc = POP16r {{.*}}(load (s16) from %stack.0
+# CHECK-NEXT: PUSH16r $bc
+# CHECK-NEXT: $hl = LD88ro $ix, -3 {{.*}}(volatile load
+
+# CHECK-LABEL: name: local
+# CHECK: LD88or $ix, -2, $hl
+# CHECK-NEXT: $de = LD88ro $ix, -2
+
+--- |
+  target triple = "z80"
+  define void @spill() minsize optsize nounwind { ret void }
+  define void @local() minsize optsize nounwind { ret void }
+...
+---
+name: spill
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+  - { id: 1, type: spill-slot, size: 1, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $hl, $b
+    LD88or %stack.0, 0, $hl :: (store (s16) into %stack.0, align 1)
+    LD8or %stack.1, 0, $b :: (store (s8) into %stack.1)
+    $de = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    PUSH16r $de, implicit-def $sps, implicit $sps
+    $iy = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    $hl = POP16r implicit-def $sps, implicit $sps
+    $bc = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    $hl = LD88ro %stack.0, 0 :: (volatile load (s16) from %stack.0, align 1)
+    RET16 implicit-def $sps, implicit $sps, implicit $bc, implicit $hl, implicit $iy
+...
+---
+name: local
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: default, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $hl
+    LD88or %stack.0, 0, $hl :: (store (s16) into %stack.0, align 1)
+    $de = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    RET16 implicit-def $sps, implicit $sps, implicit $de
+...

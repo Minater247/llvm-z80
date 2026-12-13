@@ -47,9 +47,10 @@ body: |
 # CHECK: $hl = BANK_LD16ro
 # CHECK-NEXT: $hl = INC16r killed $hl
 # FINAL-LABEL: folded_reload:
-# FINAL: call opaque
-# FINAL-NEXT: ld l, (ix - 2)
-# FINAL-NEXT: ld h, (ix - 1)
+# FINAL: push de
+# FINAL-NEXT: call opaque
+# FINAL-NEXT: pop hl
+# FINAL-NEXT: push hl
 # FINAL-NEXT: inc hl
 # FINAL-NEXT: push hl
 # FINAL-NEXT: pop iy
