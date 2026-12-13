@@ -217,6 +217,55 @@ static bool combineConstantBitTest(MachineInstr &MI, MachineIRBuilder &B,
   return true;
 }
 
+// An absolute word load puts both bytes in general registers. Two absolute
+// byte loads each require A, so the first result would need an extra copy
+// when the same instruction consumes both bytes.
+static bool combineAdjacentLoads(MachineInstr &MI, MachineIRBuilder &B,
+                                 GISelChangeObserver &Observer) {
+  if (MI.getOpcode() != TargetOpcode::G_LOAD)
+    return false;
+  auto End = MI.getParent()->instr_end();
+  auto Next = next_nodbg(MI.getIterator(), End, false);
+  if (Next == End || Next->getOpcode() != TargetOpcode::G_LOAD)
+    return false;
+  auto Use = next_nodbg(Next, End, false);
+  if (Use == End)
+    return false;
+  auto &MRI = MI.getMF()->getRegInfo();
+  auto Address = [&](MachineInstr &Load) -> std::optional<unsigned> {
+    Register Dst = Load.getOperand(0).getReg();
+    Register Ptr = Load.getOperand(1).getReg();
+    if (!Load.hasOneMemOperand())
+      return std::nullopt;
+    auto &Mem = **Load.memoperands_begin();
+    int64_t Addr;
+    if (MRI.getType(Dst) != LLT::scalar(8) ||
+        MRI.getType(Ptr) != LLT::pointer(0, 16) ||
+        !Use->readsVirtualRegister(Dst) ||
+        Mem.getMemoryType() != LLT::scalar(8) || Mem.isAtomic() ||
+        Mem.isVolatile() || !mi_match(Ptr, MRI, m_GIntToPtr(m_ICst(Addr))))
+      return std::nullopt;
+    return uint16_t(Addr);
+  };
+  auto First = Address(MI), Second = Address(*Next);
+  if (!First || !Second || (*First + 1 != *Second && *Second + 1 != *First))
+    return false;
+  auto *Lo = &MI, *Hi = &*Next;
+  if (*First > *Second)
+    std::swap(Lo, Hi);
+  B.setInstrAndDebugLoc(MI);
+  // The original loads may have different alias metadata.
+  auto Word = B.buildLoad(LLT::scalar(16), Lo->getOperand(1).getReg(),
+                          MachinePointerInfo(), Align(1));
+  B.buildUnmerge({Lo->getOperand(0).getReg(), Hi->getOperand(0).getReg()},
+                 Word);
+  Observer.erasingInstr(*Next);
+  Next->eraseFromParent();
+  Observer.erasingInstr(MI);
+  MI.eraseFromParent();
+  return true;
+}
+
 // At a page boundary the low byte cannot affect an unsigned ordering test.
 // A comparison against the first page only needs the high byte's zero flag.
 static bool combinePageCompare(MachineInstr &MI, MachineIRBuilder &B,
@@ -528,6 +577,9 @@ bool Z80PreLegalizerCombinerImpl::tryCombineAll(MachineInstr &MI) const {
       return true;
     }
   }
+  if (STI.is16Bit() && !STI.hasEZ80Ops() &&
+      combineAdjacentLoads(MI, B, Observer))
+    return true;
   if (combineMaskedWordShift(MI, B, Observer))
     return true;
   if (combineConstantBitTest(MI, B, Observer))
