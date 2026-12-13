@@ -27,6 +27,7 @@
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineJumpTableInfo.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -1077,6 +1078,94 @@ static bool combineByteIncrementBranch(MachineInstr &MI,
   return true;
 }
 
+// Completing a nearly full byte table costs at most three addresses. The
+// original byte can index it directly, eliminating the subtraction, bounds
+// test and conditional jump.
+static bool completeByteTables(MachineFunction &MF) {
+  auto *Info = MF.getJumpTableInfo();
+  if (!Info || !MF.getSubtarget<Z80Subtarget>().is16Bit())
+    return false;
+  if (llvm::none_of(Info->getJumpTables(), [](const auto &T) {
+        return T.MBBs.size() >= 253 && T.MBBs.size() <= 256;
+      }))
+    return false;
+  SmallVector<unsigned> References(Info->getJumpTables().size());
+  for (auto &BB : MF)
+    for (auto &MI : BB)
+      for (auto &MO : MI.operands())
+        if (MO.isJTI())
+          ++References[MO.getIndex()];
+  auto &MRI = MF.getRegInfo();
+  bool Changed = false;
+  for (auto &BB : MF) {
+    if (BB.empty() || BB.back().getOpcode() != TargetOpcode::G_BRJT ||
+        BB.pred_size() != 1 || BB.hasAddressTaken() || BB.isEntryBlock() ||
+        BB.isEHPad())
+      continue;
+    auto &Jump = BB.back();
+    int Index = Jump.getOperand(1).getIndex();
+    const auto &Table = Info->getJumpTables()[Index].MBBs;
+    if (Table.size() < 253 || Table.size() > 256 || References[Index] != 2)
+      continue;
+    auto *Addr = MRI.getVRegDef(Jump.getOperand(0).getReg());
+    auto *Ext = MRI.getVRegDef(Jump.getOperand(2).getReg());
+    if (!Addr || Addr->getOpcode() != TargetOpcode::G_JUMP_TABLE ||
+        Addr->getOperand(1).getIndex() != Index ||
+        !MRI.hasOneNonDBGUse(Jump.getOperand(0).getReg()) || !Ext ||
+        Ext->getOpcode() != TargetOpcode::G_ZEXT)
+      continue;
+    // Out-of-range inputs will also execute this block.
+    if (llvm::any_of(BB, [&](const MachineInstr &MI) {
+          return &MI != Addr && &MI != &Jump && !MI.isDebugInstr();
+        }))
+      continue;
+    Register Offset = Ext->getOperand(1).getReg();
+    auto *Sub = MRI.getVRegDef(Offset);
+    if (!Sub || MRI.getType(Offset) != LLT::scalar(8) ||
+        Sub->getOpcode() != TargetOpcode::G_SUB)
+      continue;
+    auto Base = getIConstantVRegVal(Sub->getOperand(2).getReg(), MRI);
+    if (!Base)
+      continue;
+    auto *Head = *BB.pred_begin();
+    auto Br = Head->getFirstTerminator();
+    if (Head->getNextNode() != &BB || Head->succ_size() != 2 ||
+        Head->hasEHPadSuccessor() || Br == Head->end() ||
+        Br->getOpcode() != TargetOpcode::G_BRCOND ||
+        std::next(Br) != Head->end())
+      continue;
+    auto *Default = Br->getOperand(1).getMBB();
+    // A hole in the table already supplies the indirect edge. Both paths
+    // must deliver the same values to the default handler.
+    if (Default == &BB || !BB.isSuccessor(Default) || !Default->phis().empty())
+      continue;
+    auto *Cmp =
+        dyn_cast_or_null<GICmp>(MRI.getVRegDef(Br->getOperand(0).getReg()));
+    if (!Cmp || Cmp->getCond() != CmpInst::ICMP_UGT ||
+        Cmp->getLHSReg() != Offset)
+      continue;
+    auto Limit = getIConstantVRegVal(Cmp->getRHSReg(), MRI);
+    if (!Limit || *Limit != Table.size() - 1)
+      continue;
+    std::vector<MachineBasicBlock *> Entries(256, Default);
+    for (unsigned I = 0; I < Table.size(); ++I)
+      Entries[(I + Base->getZExtValue()) & 255] = Table[I];
+    unsigned NewIndex = Info->createJumpTableIndex(Entries);
+    Info->updateJumpTableEntryHotness(NewIndex,
+                                      Info->getJumpTables()[Index].Hotness);
+    Info->RemoveJumpTable(Index);
+    Addr->getOperand(1).setIndex(NewIndex);
+    Jump.getOperand(1).setIndex(NewIndex);
+    MachineIRBuilder B(Jump);
+    auto Raw = B.buildZExt(LLT::scalar(16), Sub->getOperand(1).getReg());
+    Jump.getOperand(2).setReg(Raw.getReg(0));
+    MachineIRBuilder H(*Br);
+    Br->getOperand(0).setReg(H.buildConstant(LLT::scalar(1), 0).getReg(0));
+    Changed = true;
+  }
+  return Changed;
+}
+
 // A bounded index can make a jump table's range check constant. When the
 // fallthrough also reaches the target, removing the edge leaves every block
 // reachable and only the target's PHIs need updating.
@@ -1118,6 +1207,8 @@ bool Z80PreLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
       MF.getTarget().getOptLevel() != CodeGenOptLevel::None && !skipFunction(F);
 
   bool Changed = EnableOpt && narrowWrappingCounters(MF);
+  if (EnableOpt)
+    Changed |= completeByteTables(MF);
   // Expand extending loads into a plain load followed by an explicit extend so
   // the legalizer and instruction selector only need to handle G_LOAD.
   for (MachineBasicBlock &MBB : MF) {

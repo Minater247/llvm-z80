@@ -74,6 +74,9 @@ for allocator in ('z80', 'greedy'):
                     tables[table] = []
                 elif re.match(r'(?:dw|d16)\s', line):
                     tables[table].append(line.split()[1])
+            lengths = [len(entries) for entries in tables.values()]
+            assert 252 in lengths and 254 in lengths, lengths
+            assert lengths.count(256) == 2, lengths
             addresses = {name: 0x8000 + i * 512 for i, name in enumerate(tables)}
             body = re.sub(r'^\s*(?:dw|d16)\s+.*$', '', assembly, flags=re.M)
             body = re.sub(r'(\bld\s+\w+,\s*)(\.LJTI\d+_\d+)',
