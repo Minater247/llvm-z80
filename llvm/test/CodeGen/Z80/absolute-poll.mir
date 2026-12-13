@@ -1,0 +1,50 @@
+# RUN: llc -mattr=-alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  define void @poll() { ret void }
+  define i16 @keep_address() { ret i16 0 }
+...
+---
+name: poll
+tracksRegLiveness: true
+# CHECK-LABEL: name: poll
+# CHECK: bb.1:
+# CHECK-NOT: LD16ri
+# CHECK: LD8am 12345, implicit-def $a :: (volatile load (s8)
+# CHECK-NEXT: RLCA
+# CHECK-NEXT: JQCC %bb.1, 3
+body: |
+  bb.0:
+    liveins: $a
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQ %bb.1
+  bb.1:
+    $hl = LD16ri 12345
+    BIT8pb killed $hl, 7, implicit-def $f :: (volatile load (s8) from `ptr inttoptr (i16 12345 to ptr)`)
+    JQCC %bb.1, 0, implicit $f
+    JQ %bb.2
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: keep_address
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_address
+# CHECK: $hl = LD16ri 12345
+# CHECK-NEXT: BIT8pb $hl, 0
+body: |
+  bb.0:
+    liveins: $a
+    OR8aa implicit-def $a, implicit-def $f, implicit $a
+    JQ %bb.1
+  bb.1:
+    $hl = LD16ri 12345
+    BIT8pb $hl, 0, implicit-def $f :: (volatile load (s8) from `ptr inttoptr (i16 12345 to ptr)`)
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.2:
+    liveins: $hl
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...

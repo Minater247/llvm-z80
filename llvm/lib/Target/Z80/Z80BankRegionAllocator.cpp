@@ -75,16 +75,26 @@ bool switched(MCRegister R, const TargetRegisterInfo &TRI) {
          TRI.regsOverlap(R, Z80::UHL);
 }
 
-// A polling loop with several incoming edges cannot hoist a bank exchange
-// onto a single entry edge. An absolute load and rotate take 17 T-states
-// instead of 20 for BIT between two exchanges. Only carry describes the test.
+// An absolute load and rotate take 17 T-states. BIT costs 22 with address
+// setup, or 20 between two bank exchanges. Only carry describes the test.
 static bool lowerAbsolutePoll(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
                               const TargetRegisterInfo &TRI) {
-  if (MBB.succ_size() != 2 || MBB.pred_size() < 3 || !MBB.isSuccessor(&MBB))
+  if (MBB.succ_size() != 2 || !MBB.isSuccessor(&MBB))
     return false;
   auto Test = MBB.getFirstNonDebugInstr();
-  if (Test == MBB.end() || Test->getOpcode() != Z80::BANK_BIT8pb ||
-      Test->getOperand(0).getReg() != Z80::HL_ALT || Test->isBundled())
+  if (Test == MBB.end() || Test->isBundled())
+    return false;
+  MachineInstr *Setup = nullptr;
+  if (Test->getOpcode() == Z80::LD16ri &&
+      Test->getOperand(0).getReg() == Z80::HL && Test->getOperand(1).isImm()) {
+    Setup = &*Test++;
+    if (Test == MBB.end() || Test->isBundled() ||
+        Test->getOpcode() != Z80::BIT8pb ||
+        Test->getOperand(0).getReg() != Z80::HL ||
+        !MBB.getParent()->getRegInfo().isPhysRegModified(Z80::A))
+      return false;
+  } else if (Test->getOpcode() != Z80::BANK_BIT8pb ||
+             Test->getOperand(0).getReg() != Z80::HL_ALT || MBB.pred_size() < 3)
     return false;
   int64_t Bit = Test->getOperand(1).getImm();
   auto Br = std::next(Test);
@@ -100,7 +110,8 @@ static bool lowerAbsolutePoll(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
     return false;
   LiveRegUnits Out(TRI);
   Out.addLiveOuts(MBB);
-  if (!Out.available(Z80::A) || !Out.available(Z80::F))
+  if (!Out.available(Z80::A) || !Out.available(Z80::F) ||
+      (Setup && !Out.available(Z80::HL)))
     return false;
   if (!Test->hasOneMemOperand())
     return false;
@@ -112,6 +123,11 @@ static bool lowerAbsolutePoll(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
   auto *Address = dyn_cast<ConstantInt>(Ptr->getOperand(0));
   if (!Address || !Address->getType()->isIntegerTy(16))
     return false;
+  if (Setup) {
+    if (uint16_t(Setup->getOperand(1).getImm()) != Address->getZExtValue())
+      return false;
+    Setup->eraseFromParent();
+  }
   BuildMI(MBB, Test, Test->getDebugLoc(), TII.get(Z80::LD8am))
       .addImm(Address->getZExtValue())
       .cloneMemRefs(*Test);
@@ -143,7 +159,7 @@ public:
 
 bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
-  if (!ST.useAlternateRegs() || !MF.getProperties().hasTracksLiveness() ||
+  if (!MF.getProperties().hasTracksLiveness() ||
       MF.getFunction().hasFnAttribute(Attribute::Naked) ||
       MF.getFunction().getCallingConv() == CallingConv::PreserveAll)
     return false;
@@ -153,6 +169,13 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
        Bytes = ST.hasEZ80Ops() || MF.getFunction().hasOptSize();
   unsigned Load = Wide ? Z80::ALT_LOAD24 : Z80::ALT_LOAD16;
   unsigned Save = Wide ? Z80::ALT_SAVE24 : Z80::ALT_SAVE16;
+  bool Changed = false;
+  if (!Wide && !ST.hasEZ80Ops() &&
+      !MF.getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion())
+    for (auto &MBB : MF)
+      Changed |= lowerAbsolutePoll(MBB, TII, TRI);
+  if (!ST.useAlternateRegs())
+    return Changed;
   // If AF' has no storage users, it can hold A while the other bank executes
   // a region that neither reads nor writes flags. Calls are region boundaries.
   bool FreeAF = !MF.getRegInfo().isPhysRegUsed(Z80::AF_ALT, true);
@@ -171,11 +194,6 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
             FreeAF = false;
       }
   }
-  bool Changed = false;
-  if (!Wide && !ST.hasEZ80Ops() &&
-      !MF.getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion())
-    for (auto &MBB : MF)
-      Changed |= lowerAbsolutePoll(MBB, TII, TRI);
   SmallPtrSet<MachineInstr *, 8> Entries, Exits;
   // Adjacent operations allocated to the alternate bank can share one
   // activation. Their operands already express residency, so grouping them
