@@ -28,6 +28,8 @@
 ; The polling loop must leave the primary bank selected while waiting.
 ; CHECK-LABEL: handler:
 ; CHECK-NOT: (head)
+; CHECK: call switch
+; CHECK-NOT: (head)
 ; CHECK: reti
 ; MAIN-LABEL: main:
 ; MAIN: ld bc, (head)
@@ -105,8 +107,15 @@ define internal fastcc void @event() minsize optsize nounwind {
   ret void
 }
 
+define internal fastcc void @switch() minsize optsize nounwind noinline {
+  store volatile i8 7, ptr inttoptr (i16 8721 to ptr)
+  call void asm sideeffect "", "~{memory}"()
+  ret void
+}
+
 define void @handler() minsize optsize nounwind "interrupt"="Generic" {
   call fastcc void @event()
+  call fastcc void @switch()
   call fastcc void @event()
   call fastcc void @event()
   call fastcc void @event()

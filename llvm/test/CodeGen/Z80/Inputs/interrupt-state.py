@@ -85,6 +85,22 @@ for asm, busy, ready in ((assembly, 0, 1), (high_assembly, 128, 0)):
             if entry == "poll":
                 assert cpu.wait == 0 and not cpu.pending
 
+# Keep the memory copy if a device routine calls another function.
+nested = ir.replace('  call void asm sideeffect "", "~{memory}"()',
+                    '  call fastcc void @notify()')
+nested += """
+define internal fastcc void @notify() minsize optsize nounwind noinline {
+  call void asm sideeffect "", "~{memory}"()
+  ret void
+}
+"""
+nested_asm = subprocess.check_output(
+    [llc, "-mattr=+alternate-regs,+whole-program-interrupt-abi",
+     "-verify-machineinstrs", "-o", "-"], input=nested, text=True)
+handler = nested_asm.split("\nhandler:", 1)[1].split(".Lfunc_end", 1)[0]
+assert re.search(r"ld\s+\(head\), bc.*call\s+switch.*ld\s+bc, \(head\)",
+                 handler, re.S), handler
+
 for case, text in {
     "default": ir,
     "escaped": ir + "\n@alias_ptr = global ptr @head\n",

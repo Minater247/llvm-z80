@@ -159,6 +159,8 @@ struct Plan {
 
   bool checkHandler(MachineFunction &IRQ, MachineModuleInfo &MMI);
   bool checkBlock(MachineBasicBlock &BB, Mode State, const Poll *Wait);
+  void removePrivateTransfers(const SmallPtrSetImpl<MachineFunction *> &Handler,
+                              MachineModuleInfo &MMI);
   void apply(const Foreground &FG, const Z80InstrInfo &TII);
 };
 
@@ -237,6 +239,62 @@ bool Plan::checkHandler(MachineFunction &IRQ, MachineModuleInfo &MMI) {
       llvm::append_range(Work, BB->successors());
   }
   return true;
+}
+
+// An empty compiler barrier orders memory accesses but cannot inspect a
+// private word held in a register. Once the foreground and handler agree on
+// the register, memory is redundant if every remaining access in the handler
+// is part of a balanced save and reload and the register survives each call.
+void Plan::removePrivateTransfers(
+    const SmallPtrSetImpl<MachineFunction *> &Handler, MachineModuleInfo &MMI) {
+  SmallVector<MachineInstr *, 8> Transfers;
+  SmallPtrSet<MachineFunction *, 4> Callees;
+  for (auto *MF : Handler)
+    for (auto &BB : *MF) {
+      MachineInstr *Store = nullptr;
+      bool Swapped = false;
+      for (auto &MI : BB) {
+        if (MI.isDebugInstr() || llvm::is_contained(Erase, &MI))
+          continue;
+        if (references(MI, Word)) {
+          if (Swapped || !wordAccess(MI, Store != nullptr, Pair, Word))
+            return;
+          if (Store) {
+            Transfers.push_back(Store);
+            Transfers.push_back(&MI);
+            Store = nullptr;
+          } else
+            Store = &MI;
+          continue;
+        }
+        if (!Store)
+          continue;
+        if (MI.getOpcode() == Z80::EXX16) {
+          Swapped = !Swapped;
+          continue;
+        }
+        if (MI.isTerminator() ||
+            MI.modifiesRegister(Swapped ? Alt : Pair, &TRI))
+          return;
+        if (MI.isCall()) {
+          auto *C = callee(MI, MMI);
+          if (!C)
+            return;
+          Callees.insert(C);
+        }
+      }
+      if (Store)
+        return;
+    }
+  // A nested save could replace the caller's memory value even when both
+  // calls preserve the register.
+  for (auto *C : Callees)
+    for (auto &BB : *C)
+      for (auto &MI : BB)
+        if (MI.isCall() || references(MI, Word) ||
+            (MI.isBranch() && !MI.getOperand(0).isMBB()))
+          return;
+  llvm::append_range(Erase, Transfers);
 }
 
 static bool deadAfter(MachineInstr &MI, MCRegister Reg,
@@ -651,15 +709,20 @@ bool Z80InterruptState::runOnModule(Module &M) {
         break;
       }
     }
-    if (Valid && P.Updates)
+    if (Valid && P.Updates) {
+      P.removePrivateTransfers(Seen, MMI);
       Plans.push_back(std::move(P));
+    }
   }
   if (Plans.empty())
     return false;
   for (auto &[MF, P] : Polls)
     P.apply(TII);
-  for (auto &P : Plans)
+  for (auto &P : Plans) {
+    for (auto *MI : P.Erase)
+      FG.Active.insert(MI->getMF());
     P.apply(FG, TII);
+  }
   // Removing a push also moves each later save nearer the return address.
   auto &Saves = Frame.getCalleeSavedInfo();
   unsigned Removed = 0;
