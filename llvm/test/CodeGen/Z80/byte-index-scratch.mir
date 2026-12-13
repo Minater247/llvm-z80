@@ -1,0 +1,54 @@
+# RUN: llc -run-pass=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  define i8 @keep_low() { ret i8 0 }
+  define i8 @live_high() { ret i8 0 }
+...
+---
+name: keep_low
+tracksRegLiveness: true
+# CHECK-LABEL: name: keep_low
+# CHECK: dead $b = JP16_TABLE_LOW $c, %jump-table.0
+jumpTable:
+  kind: block-address
+  entries:
+    - id: 0
+      blocks: [ '%bb.1', '%bb.2' ]
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $c
+    dead $de = JP16_TABLE $c, %jump-table.0, implicit-def dead $hl, implicit-def dead $a, implicit-def dead $f
+  bb.1:
+    liveins: $c
+    $a = COPY $c
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    $a = LD8ri 1
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: live_high
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_high
+# CHECK: dead $bc = JP16_TABLE $e, %jump-table.0
+jumpTable:
+  kind: block-address
+  entries:
+    - id: 0
+      blocks: [ '%bb.1', '%bb.2' ]
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $de
+    dead $bc = JP16_TABLE $e, %jump-table.0, implicit-def dead $hl, implicit-def dead $a, implicit-def dead $f
+  bb.1:
+    liveins: $e
+    $a = COPY $e
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    liveins: $d
+    $a = COPY $d
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...

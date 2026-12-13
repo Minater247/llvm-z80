@@ -446,13 +446,32 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
   const auto &MFI = MF.getFrameInfo();
   // Resolve transfers before frame lowering counts physical definitions.
   // A coalesced known-value copy emits nothing and needs no callee save.
-  for (auto &MBB : MF)
-    for (auto &MI : llvm::make_early_inc_range(MBB))
+  for (auto &MBB : MF) {
+    for (auto &MI : llvm::make_early_inc_range(MBB)) {
       if (MI.getOpcode() == Z80::ADD16rr || MI.getOpcode() == Z80::BANK_ADD16 ||
           MI.getOpcode() == Z80::BANK_LD16ro ||
           MI.getOpcode() == Z80::BANK_LD16or ||
-          MI.getOpcode() == Z80::BANK_KNOWN16)
+          MI.getOpcode() == Z80::BANK_KNOWN16) {
         changed |= TII.expandPostRAPseudo(MI);
+      } else if (MI.getOpcode() == Z80::JP16_TABLE &&
+                 MF.getProperties().hasTracksLiveness() && !MI.isBundled()) {
+        // A live index can stay in C or E. Only its high byte needs to be
+        // available on every outgoing edge for the zero extension.
+        Register Index = MI.getOperand(1).getReg();
+        if (Index != Z80::C && Index != Z80::E)
+          continue;
+        Register High = Index == Z80::C ? Z80::B : Z80::D;
+        LiveRegUnits Live(TRI);
+        Live.addLiveOuts(MBB);
+        if (&MI != &MBB.back() || !Live.available(High) ||
+            TRI.getReservedRegs(MF).test(High))
+          continue;
+        MI.setDesc(TII.get(Z80::JP16_TABLE_LOW));
+        MI.getOperand(0).setReg(High);
+        changed = true;
+      }
+    }
+  }
   changed |= reuseZ80SpillLoads(MF);
   // When both a primary pair and an index need the same bank value, load the
   // primary pair first. The bank transfer then saves an index prefix, while
