@@ -21,6 +21,8 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/CallGraphSCCPass.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include "llvm/CodeGen/GlobalISel/CSEInfo.h"
 #include "llvm/CodeGen/GlobalISel/CallLowering.h"
@@ -33,6 +35,8 @@
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/TargetRegistry.h"
 using namespace llvm;
@@ -45,6 +49,78 @@ class Z80TTIImpl final : public BasicTTIImplBase<Z80TTIImpl> {
   const Z80TargetLowering *TLI;
   const Z80Subtarget *getST() const { return ST; }
   const Z80TargetLowering *getTLI() const { return TLI; }
+
+  static bool hasScaledBitIndex(Loop *L) {
+    using namespace PatternMatch;
+    auto *IV = L->getCanonicalInductionVariable();
+    if (!IV)
+      return false;
+
+    // A variable shift needs a counted loop or a sequence of bit tests.
+    // Unrolling can also turn each scaled index into a constant displacement.
+    auto Index = m_CombineOr(m_Specific(IV), m_ZExt(m_Specific(IV)));
+    bool ConstantMask = false, ScaledIndex = false;
+    for (auto *BB : L->blocks())
+      for (auto &I : *BB) {
+        if (I.getOpcode() != Instruction::Shl || !I.getType()->isIntegerTy() ||
+            I.getType()->getIntegerBitWidth() > 16)
+          continue;
+        ConstantMask |= match(&I, m_Shl(m_ConstantInt(), Index));
+        ScaledIndex |= match(&I, m_Shl(Index, m_ConstantInt()));
+        if (ConstantMask && ScaledIndex)
+          return true;
+      }
+    return false;
+  }
+
+  static bool isShortPageLoop(Loop *L, unsigned Count) {
+    // A wrapping cursor becomes an INC or DEC of the low register. The
+    // generic cost includes the masks and merge on every iteration, while
+    // the loop counter can consume the last free register in a byte stream.
+    using namespace PatternMatch;
+    auto *Latch = L->getLoopLatch();
+    if (!Latch || L->getNumBlocks() > 2)
+      return false;
+    bool PageCursor = llvm::any_of(L->getHeader()->phis(), [&](PHINode &PN) {
+      if (!PN.getType()->isIntegerTy(16))
+        return false;
+      Value *Next = PN.getIncomingValueForBlock(Latch);
+      ConstantInt *Step, *Page;
+      auto Low = m_And(m_Add(m_Specific(&PN), m_ConstantInt(Step)),
+                       m_SpecificInt(255));
+      auto High = m_And(m_Specific(&PN), m_SpecificInt(0xff00));
+      if (!match(Next, m_c_Or(Low, High)) &&
+          !(match(Next, m_c_Or(Low, m_ConstantInt(Page))) &&
+            !(Page->getZExtValue() & 255)))
+        return false;
+      int64_t Stride = Step->getSExtValue();
+      return Stride && Stride >= -2 && Stride <= 2;
+    });
+    if (!PageCursor)
+      return false;
+
+    unsigned Accesses = 0;
+    for (auto *BB : L->blocks())
+      for (auto &I : *BB) {
+        if (auto *Load = dyn_cast<LoadInst>(&I)) {
+          if (!Load->isSimple() || !Load->getType()->isIntegerTy(8))
+            return false;
+          ++Accesses;
+        } else if (auto *Store = dyn_cast<StoreInst>(&I)) {
+          if (!Store->isSimple() ||
+              !Store->getValueOperand()->getType()->isIntegerTy(8))
+            return false;
+          ++Accesses;
+        } else if (I.mayHaveSideEffects() || I.mayReadFromMemory() ||
+                   (isa<CallBase>(I) && !isa<SaturatingInst>(I)) ||
+                   I.isIntDivRem())
+          return false;
+      }
+    // A test in the header counts the final visit that skips the body.
+    if (Latch != L->getHeader() && L->getExitingBlock() == L->getHeader())
+      --Count;
+    return Accesses && Count && Count <= 24 / Accesses;
+  }
 
 public:
   Z80TTIImpl(const Z80TargetMachine *TM, const Function &F)
@@ -63,6 +139,24 @@ public:
     // usual IX frame pointer. Alternate-bank transfers are priced after
     // instruction selection, and the target has no vector registers.
     return ClassID == 0 ? 4 : 0;
+  }
+
+  void getUnrollingPreferences(Loop *L, ScalarEvolution &SE,
+                               TargetTransformInfo::UnrollingPreferences &UP,
+                               OptimizationRemarkEmitter *ORE) const override {
+    BaseT::getUnrollingPreferences(L, SE, UP, ORE);
+    if (!ST->is16Bit() || ST->hasEZ80Ops() || !L->isInnermost() ||
+        L->getNumBlocks() > 8 || !L->getHeader()->getParent()->hasOptSize())
+      return;
+
+    unsigned Count = SE.getSmallConstantTripCount(L);
+    if (!Count)
+      return;
+
+    // Bound expansion by the number of accesses or constant indices.
+    // The IR budget also includes address arithmetic that folds away.
+    if ((Count <= 4 && hasScaledBitIndex(L)) || isShortPageLoop(L, Count))
+      UP.OptSizeThreshold = std::max(UP.OptSizeThreshold, 192u);
   }
 
   InstructionCost getArithmeticInstrCost(
