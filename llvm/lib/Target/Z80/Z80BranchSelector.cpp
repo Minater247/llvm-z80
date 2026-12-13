@@ -402,13 +402,17 @@ static bool foldGuardedSubtract(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
       !Cmp->getOperand(0).isImm() || Cmp->isBundled() ||
       Cmp->getNumOperands() != 3)
     return false;
-  auto Move = [](const MachineInstr &MI, Register Dst, Register Src) {
-    return MI.getOpcode() == Z80::LD8gg && !MI.isBundled() &&
-           MI.getNumOperands() == 2 && MI.getOperand(0).getReg() == Dst &&
+  auto IsMove = [](const MachineInstr &MI) {
+    return MI.getOpcode() == Z80::LD8gg || MI.getOpcode() == Z80::LD8xx ||
+           MI.getOpcode() == Z80::LD8yy;
+  };
+  auto Move = [&](const MachineInstr &MI, Register Dst, Register Src) {
+    return IsMove(MI) && !MI.isBundled() && MI.getNumOperands() == 2 &&
+           MI.getOperand(0).getReg() == Dst &&
            MI.getOperand(1).getReg() == Src && !MI.getOperand(1).isUndef();
   };
   auto Load = std::prev(Cmp);
-  if (Load->getOpcode() != Z80::LD8gg)
+  if (!IsMove(*Load))
     return false;
   Register Src = Load->getOperand(1).getReg();
   LiveRegUnits Live(TRI);
@@ -429,9 +433,11 @@ static bool foldGuardedSubtract(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
     auto Op = std::prev(Result);
     if (Op == Succ->begin() || Op->isBundled() || Op->getNumOperands() != 4 ||
         (Op->getOpcode() != Z80::ADD8ai && Op->getOpcode() != Z80::SUB8ai) ||
-        !Op->getOperand(0).isImm() ||
-        uint8_t(Op->getOperand(0).getImm()) !=
-            uint8_t(Op->getOpcode() == Z80::ADD8ai ? -K : K))
+        !Op->getOperand(0).isImm())
+      continue;
+    uint8_t Amount = Op->getOperand(0).getImm();
+    int8_t Offset = K + (Op->getOpcode() == Z80::ADD8ai ? Amount : -Amount);
+    if (Offset < -1 || Offset > 1)
       continue;
     auto Copy = std::prev(Op);
     if (!Move(*Copy, Z80::A, Src))
@@ -449,7 +455,14 @@ static bool foldGuardedSubtract(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
       continue;
     BuildMI(MBB, Cmp, Cmp->getDebugLoc(), TII.get(Z80::SUB8ai))
         .addImm(Cmp->getOperand(0).getImm());
-    Succ->splice(Succ->begin(), Succ, Result);
+    // A strict bound can differ from the step by one. INC or DEC adjusts
+    // the result after the branch has consumed the comparison flags.
+    auto Insert = Succ->begin();
+    if (Offset)
+      BuildMI(*Succ, Insert, Op->getDebugLoc(),
+              TII.get(Offset == 1 ? Z80::INC8r : Z80::DEC8r), Z80::A)
+          .addReg(Z80::A);
+    Succ->splice(Insert, Succ, Result);
     Succ->addLiveIn(Z80::A);
     Succ->sortUniqueLiveIns();
     Cmp->eraseFromParent();

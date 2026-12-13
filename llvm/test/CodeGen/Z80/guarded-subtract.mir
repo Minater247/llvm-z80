@@ -76,3 +76,70 @@ body: |
     liveins: $a
     RET16 implicit-def $sps, implicit $sps, implicit $a
 ...
+---
+name: below
+tracksRegLiveness: true
+# CHECK-LABEL: name: below
+# CHECK: SUB8ai 9
+# CHECK: bb.1:
+# CHECK: $a = INC8r $a
+# CHECK-NEXT: $iyl = LD8yy $a
+body: |
+  bb.0:
+    liveins: $iyl
+    $a = LD8yy $iyl
+    CP8ai 9, implicit-def $f, implicit $a
+    JQCC %bb.2, 3, implicit $f
+  bb.1:
+    liveins: $iyl
+    $a = LD8yy $iyl
+    ADD8ai -8, implicit-def $a, implicit-def $f, implicit $a
+    $iyl = LD8yy $a
+  bb.2:
+    liveins: $iyl
+    RET16 implicit-def $sps, implicit $sps, implicit $iyl
+...
+---
+name: above
+tracksRegLiveness: true
+# CHECK-LABEL: name: above
+# CHECK: SUB8ai 9
+# CHECK: bb.1:
+# CHECK: $a = DEC8r $a
+# CHECK-NEXT: $iyl = LD8yy $a
+body: |
+  bb.0:
+    liveins: $iyl
+    $a = LD8yy $iyl
+    CP8ai 9, implicit-def $f, implicit $a
+    JQCC %bb.2, 3, implicit $f
+  bb.1:
+    liveins: $iyl
+    $a = LD8yy $iyl
+    ADD8ai -10, implicit-def $a, implicit-def $f, implicit $a
+    $iyl = LD8yy $a
+  bb.2:
+    liveins: $iyl
+    RET16 implicit-def $sps, implicit $sps, implicit $iyl
+...
+---
+name: far
+tracksRegLiveness: true
+# CHECK-LABEL: name: far
+# CHECK: CP8ai 9
+# CHECK: ADD8ai -12
+body: |
+  bb.0:
+    liveins: $iyl
+    $a = LD8yy $iyl
+    CP8ai 9, implicit-def $f, implicit $a
+    JQCC %bb.2, 3, implicit $f
+  bb.1:
+    liveins: $iyl
+    $a = LD8yy $iyl
+    ADD8ai -12, implicit-def $a, implicit-def $f, implicit $a
+    $iyl = LD8yy $a
+  bb.2:
+    liveins: $iyl
+    RET16 implicit-def $sps, implicit $sps, implicit $iyl
+...
