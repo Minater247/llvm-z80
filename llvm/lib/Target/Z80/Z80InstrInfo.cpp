@@ -2183,6 +2183,7 @@ bool Z80InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   case Z80::EI_RETI:
     BuildMI(MBB, MI, DL, get(Z80::EI));
     MI.setDesc(get(Is24Bit ? Z80::RETI24 : Z80::RETI16));
+    MI.addImplicitDefUseOperands(MF);
     break;
   case Z80::TCRETURN16:
     MI.setDesc(get(Z80::JP16));

@@ -1,11 +1,25 @@
 ; RUN: llc -O2 -mattr=+alternate-regs -verify-machineinstrs %s -o - | FileCheck %s
 ; RUN: llc -O2 -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs %s -o %t.ez80.s
 ; RUN: llc -O2 -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs -filetype=obj %s -o %t.ez80.o
+; RUN: llc -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs -stop-before=z80-branch-select %s -o %t.mir
+; RUN: FileCheck %s --check-prefix=ADL < %t.mir
+; RUN: llc -mtriple=ez80 -mattr=+alternate-regs -verify-machineinstrs -start-before=z80-branch-select %t.mir -o %t.resume.s
 ; RUN: %python %S/Inputs/interrupt-preservation.py llc %s %t.dir
 
 target triple = "z80"
 declare void @work(ptr)
 
+; In ADL mode each push occupies three bytes below the three-byte return PC.
+; ADL-LABEL: name: {{ *}}leaf_irq
+; ADL: stackSize: {{ *}}0
+; ADL: offset: -6, size: 3
+; ADL-NEXT: stack-id: noalloc, callee-saved-register: '$af'
+; ADL: offset: -9, size: 3
+; ADL-NEXT: stack-id: noalloc, callee-saved-register: '$ude'
+; ADL: offset: -12, size: 3
+; ADL-NEXT: stack-id: noalloc, callee-saved-register: '$uhl'
+; ADL: EI
+; ADL-NEXT: RETI24 implicit-def $spl, implicit $spl
 ; CHECK-LABEL: leaf_irq:
 ; CHECK: push af
 ; CHECK: push hl

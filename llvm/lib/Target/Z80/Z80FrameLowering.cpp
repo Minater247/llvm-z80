@@ -664,6 +664,19 @@ bool Z80FrameLowering::assignCalleeSavedSpillSlots(
       (isFPSaved(MF) ? SlotSize : 0) + CSI.size() * SlotSize;
   FuncInfo.setCalleeSavedFrameSize(CalleeSavedFrameSize);
 
+  // PUSH allocates its own storage below the return address. Describe each
+  // save in push order so frame consumers can identify the saved register
+  // without reserving the same bytes again in the local frame.
+  auto &MFI = MF.getFrameInfo();
+  int64_t Offset = getOffsetOfLocalArea();
+  for (auto &Save : reverse(CSI)) {
+    int FI =
+        MFI.CreateSpillStackObject(SlotSize, Align(1), TargetStackID::NoAlloc);
+    Offset -= SlotSize;
+    MFI.setObjectOffset(FI, Offset);
+    Save.setFrameIdx(FI);
+  }
+
   return true;
 }
 
