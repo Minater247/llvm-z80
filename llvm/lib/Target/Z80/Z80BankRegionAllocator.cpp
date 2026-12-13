@@ -232,6 +232,48 @@ static void recomputeBankLiveIns(MachineFunction &MF) {
   }
 }
 
+// When a copy consumes the last use of A, the following exchange can
+// transfer ownership to A' without preserving a second copy in a scratch
+// register. Both flags must be dead because EX AF,AF' exchanges them too.
+static bool sinkAccumulatorSave(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
+                                const TargetRegisterInfo &TRI) {
+  if (llvm::none_of(MBB, [](auto &MI) {
+        return MI.getOpcode() == Z80::ALT_SAVE8 &&
+               MI.getOperand(0).getReg() == Z80::A_ALT &&
+               MI.getOperand(1).getReg() == Z80::A;
+      }))
+    return false;
+  bool Changed = false;
+  LiveRegUnits Live(TRI);
+  Live.addLiveOuts(MBB);
+  for (auto I = MBB.end(); I != MBB.begin();) {
+    auto &Copy = *--I;
+    if (I != MBB.begin() &&
+        (Copy.getOpcode() == Z80::LD8gg || Copy.getOpcode() == Z80::LD8xx ||
+         Copy.getOpcode() == Z80::LD8yy) &&
+        Copy.getNumOperands() == 2 && !Copy.isBundled() &&
+        Copy.getOperand(1).getReg() == Z80::A &&
+        !Copy.getOperand(1).isUndef() && Live.available(Z80::AF) &&
+        Live.available(Z80::F_ALT)) {
+      auto Save = std::prev(I);
+      if (Save->getOpcode() == Z80::ALT_SAVE8 && !Save->isBundled() &&
+          Save->getOperand(0).getReg() == Z80::A_ALT &&
+          Save->getOperand(1).getReg() == Z80::A &&
+          !Save->getOperand(1).isUndef()) {
+        auto Swap = BuildMI(MBB, std::next(I), Save->getDebugLoc(),
+                            TII.get(Z80::ALT_SWAP_SAVE8), Z80::A_ALT)
+                        .addReg(Z80::A);
+        Copy.getOperand(1).setIsKill(false);
+        Save->eraseFromParent();
+        Live.stepBackward(*Swap);
+        Changed = true;
+      }
+    }
+    Live.stepBackward(Copy);
+  }
+  return Changed;
+}
+
 // A comparison leaves A intact. If only the fallthrough path needs the
 // alternate byte, exchange it back on that edge after consuming the flags.
 // The taken path can discard the byte without a scratch register.
@@ -362,8 +404,10 @@ bool Z80BankRegionAllocator::runOnMachineFunction(MachineFunction &MF) {
     return Changed;
   bool Split = false;
   if (MF.getRegInfo().isPhysRegUsed(Z80::A_ALT, true))
-    for (auto &MBB : MF)
+    for (auto &MBB : MF) {
+      Changed |= sinkAccumulatorSave(MBB, TII, TRI);
       Split |= testAlternateAccumulator(MBB, TII, TRI);
+    }
   if (Split) {
     MF.RenumberBlocks();
     Changed = true;

@@ -1,0 +1,40 @@
+# RUN: llc -mtriple=z80 -mattr=+alternate-regs -run-pass=z80-bank-regions -verify-machineinstrs %s -o - | FileCheck %s
+---
+name: last_copy
+tracksRegLiveness: true
+# CHECK-LABEL: name: last_copy
+# CHECK: $iyl = LD8yy $a
+# CHECK-NEXT: $a_alt = ALT_SWAP_SAVE8 $a
+body: |
+  bb.0:
+    liveins: $a
+    $a_alt = ALT_SAVE8 $a, implicit-def dead $e
+    $iyl = LD8yy killed $a
+    RET16 implicit-def $sps, implicit $sps, implicit $iyl, implicit $a_alt
+...
+---
+name: live_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_flags
+# CHECK: $a_alt = ALT_SAVE8 $a
+# CHECK-NEXT: $b = LD8gg killed $a
+body: |
+  bb.0:
+    liveins: $a, $f
+    $a_alt = ALT_SAVE8 $a, implicit-def dead $e
+    $b = LD8gg killed $a
+    RET16 implicit-def $sps, implicit $sps, implicit $b, implicit $a_alt, implicit $f
+...
+---
+name: live_accumulator
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_accumulator
+# CHECK: $a_alt = ALT_SAVE8 $a
+# CHECK-NEXT: $b = LD8gg $a
+body: |
+  bb.0:
+    liveins: $a
+    $a_alt = ALT_SAVE8 $a, implicit-def dead $e
+    $b = LD8gg $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a, implicit $b, implicit $a_alt
+...
