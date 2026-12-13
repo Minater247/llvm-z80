@@ -143,3 +143,68 @@ body: |
     liveins: $iyl
     RET16 implicit-def $sps, implicit $sps, implicit $iyl
 ...
+---
+name: poll
+tracksRegLiveness: true
+# CHECK-LABEL: name: poll
+# CHECK: SUB8ai 7
+# CHECK-NEXT: JRCC %bb.4
+# CHECK: bb.1:
+# CHECK: $c = LD8gg $a
+# CHECK-NEXT: $a = LD8ap $de
+# CHECK: bb.2:
+# CHECK: BIT8pb $hl
+# CHECK-NOT: SUB8ai
+# CHECK: RET16
+body: |
+  bb.0:
+    liveins: $c, $de, $hl
+    $a = LD8gg $c
+    CP8ai 7, implicit-def $f, implicit $a
+    JQCC %bb.4, 3, implicit $f
+  bb.1:
+    liveins: $c, $de, $hl
+    $a = LD8ap $de
+    LD8pa $hl, $a
+  bb.2:
+    liveins: $c, $hl
+    BIT8pb $hl, 0, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.2, 1, implicit $f
+  bb.3:
+    liveins: $c
+    $a = LD8gg $c
+    SUB8ai 7, implicit-def $a, implicit-def $f, implicit $a
+    $c = LD8gg $a
+  bb.4:
+    liveins: $c
+    RET16 implicit-def $sps, implicit $sps, implicit $c
+...
+---
+name: poll_uses_pair
+tracksRegLiveness: true
+# CHECK-LABEL: name: poll_uses_pair
+# CHECK: CP8ai 7
+# CHECK: BIT8pb $hl
+# CHECK: SUB8ai 7
+body: |
+  bb.0:
+    liveins: $hl, $de
+    $a = LD8gg $l
+    CP8ai 7, implicit-def $f, implicit $a
+    JQCC %bb.4, 3, implicit $f
+  bb.1:
+    liveins: $hl, $de
+    $a = LD8ap $de
+  bb.2:
+    liveins: $hl
+    BIT8pb $hl, 0, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.2, 1, implicit $f
+  bb.3:
+    liveins: $l
+    $a = LD8gg $l
+    SUB8ai 7, implicit-def $a, implicit-def $f, implicit $a
+    $l = LD8gg $a
+  bb.4:
+    liveins: $l
+    RET16 implicit-def $sps, implicit $sps, implicit $l
+...

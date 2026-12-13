@@ -420,10 +420,32 @@ static bool foldGuardedSubtract(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
   if (!Move(*Load, Z80::A, Src) || Src == Z80::A || !Live.available(Z80::AF))
     return false;
   uint8_t K = Cmp->getOperand(0).getImm();
-  for (auto *Succ : MBB.successors()) {
-    if (Succ->pred_size() != 1 || Succ->isEntryBlock() || Succ->isEHPad() ||
-        Succ->hasAddressTaken() || Succ->isInlineAsmBrIndirectTarget())
+  auto TouchesSource = [&](auto &MI) {
+    return MI.readsRegister(Src, &TRI) || MI.modifiesRegister(Src, &TRI) ||
+           MI.isInlineAsm() || MI.isBundled() || MI.isPosition();
+  };
+  auto HasOtherEntry = [](MachineBasicBlock *BB) {
+    return BB->isEntryBlock() || BB->hasAddressTaken() || BB->isEHPad() ||
+           BB->isInlineAsmBrIndirectTarget();
+  };
+  for (auto *Entry : MBB.successors()) {
+    if (Entry->pred_size() != 1 || HasOtherEntry(Entry))
       continue;
+    auto *Succ = Entry;
+    // A polling loop may separate the guard from the update. Its backedge
+    // must bypass the new assignment and preserve its destination.
+    if (Entry->succ_size() == 1) {
+      auto *Loop = *Entry->succ_begin();
+      if (Loop->pred_size() == 2 && Loop->succ_size() == 2 &&
+          Loop->isSuccessor(Loop) && !HasOtherEntry(Loop) &&
+          !llvm::any_of(*Entry, TouchesSource) &&
+          !llvm::any_of(*Loop, TouchesSource)) {
+        auto *Exit = *llvm::find_if(Loop->successors(),
+                                    [&](auto *BB) { return BB != Loop; });
+        if (Exit->pred_size() == 1 && !HasOtherEntry(Exit))
+          Succ = Exit;
+      }
+    }
     auto End = Succ->getFirstTerminator();
     if (End == Succ->begin())
       continue;
@@ -447,24 +469,20 @@ static bool foldGuardedSubtract(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
     for (auto &MI : reverse(make_range(End, Succ->end())))
       Live.stepBackward(MI);
     if (!Live.available(Z80::AF) ||
-        llvm::any_of(make_range(Succ->begin(), Copy), [&](auto &MI) {
-          return MI.readsRegister(Src, &TRI) ||
-                 MI.modifiesRegister(Src, &TRI) || MI.isInlineAsm() ||
-                 MI.isBundled() || MI.isPosition();
-        }))
+        llvm::any_of(make_range(Succ->begin(), Copy), TouchesSource))
       continue;
     BuildMI(MBB, Cmp, Cmp->getDebugLoc(), TII.get(Z80::SUB8ai))
         .addImm(Cmp->getOperand(0).getImm());
     // A strict bound can differ from the step by one. INC or DEC adjusts
     // the result after the branch has consumed the comparison flags.
-    auto Insert = Succ->begin();
+    auto Insert = Entry->begin();
     if (Offset)
-      BuildMI(*Succ, Insert, Op->getDebugLoc(),
+      BuildMI(*Entry, Insert, Op->getDebugLoc(),
               TII.get(Offset == 1 ? Z80::INC8r : Z80::DEC8r), Z80::A)
           .addReg(Z80::A);
-    Succ->splice(Insert, Succ, Result);
-    Succ->addLiveIn(Z80::A);
-    Succ->sortUniqueLiveIns();
+    Entry->splice(Insert, Succ, Result);
+    Entry->addLiveIn(Z80::A);
+    Entry->sortUniqueLiveIns();
     Cmp->eraseFromParent();
     Copy->eraseFromParent();
     Op->eraseFromParent();
