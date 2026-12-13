@@ -241,11 +241,26 @@ bool isBankUpdate(Value *V, GlobalVariable &G) {
   return Step->isOne() || Step->isMinusOne();
 }
 
-/// Cache a second address for repeated calls to a small leaf within a caller.
-/// The specialized leaf receives the constant in its third bank argument. The
-/// containing caller establishes it locally and preserves the borrowed pair,
-/// keeping its incoming interface and its callers' register lifetimes intact.
-/// Other callers continue to use the original leaf and register convention.
+// Bound duplication of a small leaf whose bank arguments can stay live
+// throughout its caller. Keep explicit inlining restrictions on both sides.
+static bool inlineRegionCalls(Function &Leaf, ArrayRef<CallInst *> Calls) {
+  if (Calls.size() < 3 || Calls.size() > 8 ||
+      Leaf.hasFnAttribute(Attribute::NoInline) ||
+      llvm::any_of(Calls, [](CallInst *C) {
+        return C->hasFnAttr(Attribute::NoInline) ||
+               C->getFunction()->hasOptNone();
+      }))
+    return false;
+  bool Changed = false;
+  for (CallInst *C : Calls) {
+    InlineFunctionInfo IFI;
+    Changed |= InlineFunction(*C, IFI).isSuccess();
+  }
+  return Changed;
+}
+
+/// Share two constant addresses across repeated calls to a small leaf.
+/// A caller that receives only one address saves the extra pair locally.
 static bool specializeAddressRegions(Module &M, const Functions &Bodies) {
   if (!RegionalBankAddresses)
     return false;
@@ -255,39 +270,58 @@ static bool specializeAddressRegions(Module &M, const Functions &Bodies) {
     ConstantInt *Address;
   };
   SmallVector<Region, 8> Regions;
+  bool Changed = false;
   for (Function *Body : Bodies) {
     Function &F = *Body;
     if (F.getCallingConv() != CallingConv::Z80_BankState ||
         !F.hasLocalLinkage() || F.getInstructionCount() > 256)
       continue;
     auto Text = F.getFnAttribute("z80-bank-addresses").getValueAsString();
-    if (Text.empty() || Text.contains(','))
+    if (Text.empty())
       continue;
     Function *Leaf = nullptr;
-    unsigned Count = 0;
+    SmallVector<CallInst *, 8> Calls;
     bool Valid = true;
     for (Instruction &I : instructions(F))
       if (auto *C = dyn_cast<CallBase>(&I)) {
         auto *Target = C->getCalledFunction();
         if (Target && Target->isIntrinsic() && C->doesNotAccessMemory())
           continue;
-        if (!isa<CallInst>(C) || C->isMustTailCall() || C->hasOperandBundles() ||
-            !Target || Target->isDeclaration() || Target == &F ||
-            (Leaf && Leaf != Target)) {
+        if (!isa<CallInst>(C) || C->isMustTailCall() ||
+            C->hasOperandBundles() || !Target || Target->isDeclaration() ||
+            Target == &F || (Leaf && Leaf != Target)) {
           Valid = false;
           break;
         }
         Leaf = Target;
-        ++Count;
+        Calls.push_back(cast<CallInst>(C));
       }
-    if (!Valid || Count < 3 || !Leaf || Leaf->arg_size() != 2 ||
-        !Leaf->hasLocalLinkage() || Leaf->getInstructionCount() > 32 ||
+    bool Shared = Text.contains(',');
+    if (!Valid || Calls.size() < 3 || !Leaf ||
+        Leaf->arg_size() != (Shared ? 3 : 2) || !Leaf->hasLocalLinkage() ||
+        Leaf->getInstructionCount() > 32 ||
         Leaf->getCallingConv() != CallingConv::Z80_BankState ||
         Leaf->getFnAttribute("z80-bank-addresses").getValueAsString() != Text ||
-        llvm::any_of(instructions(Leaf), [](Instruction &I) {
-          return isa<CallBase>(I);
-        }))
+        llvm::any_of(instructions(Leaf),
+                     [](Instruction &I) { return isa<CallBase>(I); }))
       continue;
+    SmallVector<ReturnInst *, 4> Returns;
+    for (auto &BB : F)
+      if (auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator()))
+        Returns.push_back(Ret);
+    if (Returns.empty())
+      continue;
+    DominatorTree DT(F);
+    unsigned MandatoryCalls = 0;
+    for (CallInst *C : Calls)
+      if (llvm::all_of(Returns,
+                       [&](const auto *Ret) { return DT.dominates(C, Ret); }))
+        ++MandatoryCalls;
+    if (Shared) {
+      if (MandatoryCalls >= 3)
+        Changed |= inlineRegionCalls(*Leaf, Calls);
+      continue;
+    }
     uint64_t Existing = 0;
     if (Text.getAsInteger(10, Existing))
       continue;
@@ -307,24 +341,7 @@ static bool specializeAddressRegions(Module &M, const Functions &Bodies) {
     // 18, and preserving it across this region takes another 37. Charge
     // those once per caller invocation before specializing its leaf calls.
     // Calls in mutually exclusive handlers cannot repay a shared setup.
-    if (!Address || Count * Best * 6 <= 55)
-      continue;
-    SmallVector<ReturnInst *, 4> Returns;
-    for (auto &BB : F)
-      if (auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator()))
-        Returns.push_back(Ret);
-    if (Returns.empty())
-      continue;
-    DominatorTree DT(F);
-    unsigned MandatoryCalls = 0;
-    for (Instruction &I : instructions(F))
-      if (auto *C = dyn_cast<CallInst>(&I))
-        if (C->getCalledFunction() == Leaf &&
-            llvm::all_of(Returns, [&](const auto *Ret) {
-              return DT.dominates(C, Ret);
-            }))
-          ++MandatoryCalls;
-    if (MandatoryCalls * Best * 6 > 55)
+    if (Address && MandatoryCalls * Best * 6 > 55)
       Regions.push_back({&F, Leaf, Address});
   }
   DenseMap<Function *, Function *> Versions;
@@ -387,10 +404,6 @@ static bool specializeAddressRegions(Module &M, const Functions &Bodies) {
         C->eraseFromParent();
       }
   }
-  // Repeated calls to one small leaf can share its address and cursor ranges
-  // throughout a region. Bound duplication to eight calls into the already
-  // limited 32-instruction leaf, and retain explicit inlining restrictions.
-  // The surrounding region still preserves its borrowed bank at the boundary.
   for (auto [Leaf, Version] : Versions) {
     SmallVector<CallInst *, 8> Calls;
     Function *Caller = nullptr;
@@ -398,7 +411,6 @@ static bool specializeAddressRegions(Module &M, const Functions &Bodies) {
     for (User *U : Version->users()) {
       auto *C = dyn_cast<CallInst>(U);
       if (!C || C->getCalledFunction() != Version ||
-          C->hasFnAttr(Attribute::NoInline) || C->getFunction()->hasOptNone() ||
           (Caller && C->getFunction() != Caller)) {
         Local = false;
         break;
@@ -406,17 +418,12 @@ static bool specializeAddressRegions(Module &M, const Functions &Bodies) {
       Caller = C->getFunction();
       Calls.push_back(C);
     }
-    if (!Local || Calls.size() < 3 || Calls.size() > 8 ||
-        Version->hasFnAttribute(Attribute::NoInline))
-      continue;
-    for (CallInst *C : Calls) {
-      InlineFunctionInfo IFI;
-      InlineFunction(*C, IFI);
-    }
+    if (Local)
+      inlineRegionCalls(*Version, Calls);
     if (Version->use_empty())
       Version->eraseFromParent();
   }
-  return !Regions.empty();
+  return Changed || !Regions.empty();
 }
 
 /// Pass repeated constant addresses to local leaves in alternate registers.
@@ -920,22 +927,43 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
   SmallVector<ConstantInt *, 2> Addresses;
   if (CacheBankAddresses && BankAddressCount) {
     struct Uses {
-      double Accesses = 0, HLSaving = 0;
+      double Accesses = 0, HLSaving = 0, LeafSaving = 0;
     };
     MapVector<ConstantInt *, Uses> Counts;
+    Functions InterruptPath;
+    for (Function *F : Roots)
+      if (F->hasFnAttribute("interrupt"))
+        InterruptPath.insert(F);
+    for (unsigned I = 0; I < InterruptPath.size(); ++I)
+      for (Function *Callee : Calls[InterruptPath[I]])
+        if (Candidates.contains(Callee))
+          InterruptPath.insert(Callee);
+    unsigned PressuredCallers = 0;
     double Pressure = 0;
     for (Function *F : Candidates) {
       unsigned Uses = Bytes ? 1 : F->getNumUses();
+      bool Pressured = false;
+      unsigned InterruptSites = 0;
+      if (InterruptPath.contains(F) && Calls[F].empty())
+        for (Function *Caller : Graph.Callers[F])
+          InterruptSites += InterruptPath.contains(Caller);
       for (BasicBlock &BB : *F) {
         double Weight = Uses * Graph.Frequencies.relative(BB);
-        Pressure += Weight * wordPressureAtCalls(BB, G);
+        unsigned LiveCalls = wordPressureAtCalls(BB, G);
+        Pressured |= LiveCalls != 0;
+        Pressure += Weight * LiveCalls;
         for (Instruction &I : BB) {
           if (auto *A = absoluteByteAddress(I)) {
             Counts[A].Accesses += Weight;
-            Counts[A].HLSaving += Weight * indirectHLSaving(I);
+            // An extra BC or DE address still needs A for an access
+            // that could use an immediate or memory operand through HL.
+            unsigned HL = indirectHLSaving(I);
+            Counts[A].LeafSaving += InterruptSites * (6 - HL);
+            Counts[A].HLSaving += Weight * HL;
           }
         }
       }
+      PressuredCallers += Pressured;
     }
     double HLSaving = StateScore[0];
     for (unsigned Slot = 0;
@@ -955,9 +983,17 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
       }
       // A constant needs one load and two exchanges. Occupying the last pair
       // also exposes local words to a spill and reload in nested callers.
-      if (!Best ||
-          BestSaving <=
-              (Bytes ? 5u : 18u) + (Slot ? (Bytes ? 12u : 76u) * Pressure : 0))
+      if (!Best)
+        break;
+      double Cost =
+          (Bytes ? 5u : 18u) + (Slot ? (Bytes ? 12u : 76u) * Pressure : 0);
+      // In an interrupt, repeated leaf calls also contribute to latency.
+      // Budget 18 T states for setup and 37 for saving and restoring the pair.
+      // A word spilled across a series of calls can stay in its slot until
+      // the caller uses it again. Estimate one such spill per affected caller.
+      double InterruptCost = 55 * Roots.size() + 76 * PressuredCallers;
+      if (BestSaving <= Cost &&
+          (!Slot || Counts[Best].LeafSaving <= InterruptCost))
         break;
       Addresses.push_back(Best);
       HLSaving = std::max(HLSaving, Counts[Best].HLSaving);

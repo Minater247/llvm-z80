@@ -67,3 +67,29 @@ for allocator in ('z80', 'greedy'):
                 assert cpu.sp == 0xf002 and cpu.get('ix') == ix
                 checks += 1
 print(f'{checks} regional-leaf executions passed')
+
+# A word live across the calls makes the second address expensive. Reuse
+# in the interrupt can still justify carrying both addresses into the region.
+for count in (1, 14):
+    for noinline in (False, True):
+        text = Path(source).read_text().split('define internal fastcc void @region')[0]
+        step = '  call fastcc void @step()\n'
+        text += ('define internal fastcc void @region() nounwind minsize optsize {\n'
+                 '  %saved = load volatile i16, ptr inttoptr (i16 3000 to ptr)\n'
+                 + step * 6 +
+                 '  store volatile i16 %saved, ptr inttoptr (i16 3002 to ptr)\n'
+                 '  ret void\n}\n'
+                 'define void @irq() nounwind minsize optsize "interrupt"="Generic" {\n'
+                 '  call fastcc void @region()\n' + step * count + '  ret void\n}\n')
+        if noinline:
+            text = text.replace('@step() nounwind', '@step() nounwind noinline')
+        ir = directory / f'irq-{count}-{noinline}.ll'
+        ir.write_text(text)
+        mir = subprocess.check_output([
+            llc, '-mattr=+alternate-regs', '-verify-machineinstrs',
+            '-stop-before=ir-translator', str(ir), '-o', '-'], text=True)
+        irq = mir.split('define void @irq()', 1)[1].split('}', 1)[0]
+        shared = 'i16 inreg 8961' in irq
+        assert shared == (count == 14), (count, noinline)
+        region = mir.rsplit('@region(', 1)[1].split('}', 1)[0]
+        assert ('@step' in region) == noinline, (count, noinline)
