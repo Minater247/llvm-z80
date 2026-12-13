@@ -21,7 +21,8 @@ for allocator in ('z80', 'greedy'):
              '-verify-machineinstrs', source, '-o', '-'], text=True)
         assert 'ldir' in assembly and 'call\tmemcpy' not in assembly
         program = x.Program(assembly)
-        for entry, minimum in (('field', 32), ('maybe_empty', 31)):
+        for entry, minimum in (('field', 32), ('checked_field', 32),
+                               ('maybe_empty', 31)):
             for token in (0, 30, 31, 32, 33, 63, 64, 255):
                 cpu = x.CPU(random.Random(token))
                 cpu.put('e', token)

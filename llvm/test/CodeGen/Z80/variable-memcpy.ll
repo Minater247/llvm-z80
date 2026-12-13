@@ -57,6 +57,27 @@ skip:
   ret i16 0
 }
 
+; CHECK-LABEL: name: checked_field
+; CHECK: G_BRCOND
+; CHECK-NOT: G_BRCOND
+; CHECK: LDIR16
+define i16 @checked_field(i8 %token) nounwind minsize optsize {
+  %n = lshr i8 %token, 5
+  %small = icmp eq i8 %n, 0
+  br i1 %small, label %skip, label %copy
+
+copy:
+  %length = zext i8 %n to i16
+  call void @llvm.memcpy.p0.p0.i16(ptr inttoptr (i16 32768 to ptr),
+                                  ptr inttoptr (i16 8192 to ptr),
+                                  i16 %length, i1 false)
+  %end = add i16 %length, 8192
+  ret i16 %end
+
+skip:
+  ret i16 0
+}
+
 ; CHECK-LABEL: name: maybe_empty
 ; CHECK: G_BRCOND
 ; CHECK: G_BRCOND

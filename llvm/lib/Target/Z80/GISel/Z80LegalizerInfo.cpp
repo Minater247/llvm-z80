@@ -1288,6 +1288,7 @@ static bool hasNonzeroLength(const MachineInstr &MI, Register Length,
     Input = getSrcRegIgnoringCopies(Def->getOperand(1).getReg(), MRI);
   if (!Input.isVirtual())
     return false;
+  Register Count = Input;
   unsigned Shift = 0;
   if (auto *Def = MRI.getVRegDef(Input); Def && Def->getOpcode() == G_LSHR) {
     auto Amount = getIConstantVRegVal(Def->getOperand(2).getReg(), MRI);
@@ -1313,7 +1314,10 @@ static bool hasNonzeroLength(const MachineInstr &MI, Register Length,
       continue;
     auto *Cmp = dyn_cast_or_null<GICmp>(
         getDefIgnoringCopies(Br->getOperand(0).getReg(), MRI));
-    if (!Cmp || getSrcRegIgnoringCopies(Cmp->getLHSReg(), MRI) != Input)
+    if (!Cmp)
+      continue;
+    Register Tested = getSrcRegIgnoringCopies(Cmp->getLHSReg(), MRI);
+    if (Tested != Input && Tested != Count && Tested != Length)
       continue;
     auto Bound = getIConstantVRegVal(Cmp->getRHSReg(), MRI);
     if (!Bound)
@@ -1322,7 +1326,10 @@ static bool hasNonzeroLength(const MachineInstr &MI, Register Length,
     if (Br->getOperand(1).getMBB() != Succ)
       CC = CmpInst::getInversePredicate(CC);
     auto Range = ConstantRange::makeExactICmpRegion(CC, *Bound);
-    if (!Range.isEmptySet() && !Range.getUnsignedMin().lshr(Shift).isZero())
+    // Only a bound on the original input needs to account for the bits
+    // discarded by the shift. Both forms of the count already exclude them.
+    if (!Range.isEmptySet() &&
+        !Range.getUnsignedMin().lshr(Tested == Input ? Shift : 0).isZero())
       return true;
   }
   return false;
