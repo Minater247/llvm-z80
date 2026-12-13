@@ -263,6 +263,104 @@ static bool retainPreservedArguments(MachineFunction &MF) {
   return Changed;
 }
 
+// When a call replaces a pair but a later instruction still needs one of
+// its bytes, only that byte has to survive the call. Keeping the complete
+// pair live would prevent it from sharing the argument register.
+static bool splitBankArgumentByte(MachineFunction &MF, Register R) {
+  auto &MRI = MF.getRegInfo();
+  const auto &TRI = *MF.getSubtarget().getRegisterInfo();
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  MachineOperand *Read = nullptr;
+  for (auto &MO : MRI.reg_nodbg_operands(R)) {
+    const auto &MI = *MO.getParent();
+    if (MI.isBundled())
+      return false;
+    if (!MO.getSubReg()) {
+      if (!MI.isFullCopy())
+        return false;
+      continue;
+    }
+    if (MO.isDef() || MO.isUndef() || MO.isTied() || MO.isImplicit() ||
+        (MO.getSubReg() != Z80::sub_low && MO.getSubReg() != Z80::sub_high))
+      return false;
+    if (MI.isCopy())
+      continue;
+    if (Read)
+      return false;
+    Read = &MO;
+  }
+  if (!Read)
+    return false;
+  auto &Use = *Read->getParent();
+  const auto *RC =
+      Use.getRegClassConstraint(Read - &Use.getOperand(0), &TII, &TRI);
+  if (!RC || !Z80::R8RegClass.hasSubClassEq(RC))
+    return false;
+  auto *Block = Use.getParent();
+  auto I = Use.getIterator();
+  MachineInstr *Call = nullptr;
+  for (unsigned Budget = 64; Budget; --Budget) {
+    if (I == Block->instr_begin()) {
+      Call = nullptr;
+      if (Block->pred_size() != 1 || Block->isEHPad() || Block->isEntryBlock())
+        return false;
+      Block = *Block->pred_begin();
+      I = Block->instr_end();
+      continue;
+    }
+    auto &MI = *--I;
+    if (MI.isDebugInstr())
+      continue;
+    if (MI.isBundled())
+      return false;
+    if (MI.isCall())
+      Call = &MI;
+    if (MI.modifiesRegister(R, &TRI))
+      return false;
+    if (!Call || !MI.isFullCopy() || MI.getOperand(1).getReg() != R)
+      continue;
+    Register P = MI.getOperand(0).getReg();
+    if (!Z80::ALT16RegClass.contains(P) || !Call->readsRegister(P, &TRI) ||
+        !Call->modifiesRegister(P, &TRI))
+      return false;
+    Register Byte = MRI.createVirtualRegister(RC);
+    // If the byte was already read through A, capture it there and
+    // reuse the snapshot for later reads before this call.
+    MachineInstr *First = nullptr;
+    for (auto J = I; J != Block->instr_begin() && Budget; --Budget) {
+      auto &Prev = *--J;
+      if (Prev.modifiesRegister(R, &TRI) || Prev.isCall() || Prev.isBundled())
+        break;
+      if (Prev.isCopy() && Prev.getOperand(1).getReg() == R &&
+          Prev.getOperand(1).getSubReg() == Read->getSubReg() &&
+          Prev.getOperand(0).getReg() == Z80::A &&
+          !Prev.getOperand(1).isUndef()) {
+        if (First) {
+          First->getOperand(1).setReg(Byte);
+          First->getOperand(1).setSubReg(0);
+          First->getOperand(1).setIsKill(false);
+        }
+        First = &Prev;
+      }
+    }
+    if (First) {
+      First->getOperand(0).setIsDead(false);
+      BuildMI(*Block, std::next(First->getIterator()), First->getDebugLoc(),
+              TII.get(TargetOpcode::COPY), Byte)
+          .addReg(Z80::A);
+    } else {
+      BuildMI(*Block, MI, MI.getDebugLoc(), TII.get(TargetOpcode::COPY), Byte)
+          .addReg(R, {}, Read->getSubReg());
+    }
+    Read->setReg(Byte);
+    Read->setIsKill(false);
+    Read->setSubReg(0);
+    MRI.clearKillFlags(R);
+    return true;
+  }
+  return false;
+}
+
 /// Expose alternate-bank placements for whole-pair cursors and accumulator
 /// accesses after coalescing. Preserve primary-register constraints on other
 /// byte operands.
@@ -570,6 +668,8 @@ static bool selectBankInstructions(MachineFunction &MF) {
     if (MRI.reg_nodbg_empty(R) ||
         !Z80::R16RegClass.hasSubClassEq(MRI.getRegClass(R)))
       continue;
+    if (BankArguments.contains(R))
+      changed |= splitBankArgumentByte(MF, R);
     bool Eligible = true, HasBankOperation = false, MemoryAddress = false;
     SmallVector<MachineOperand *, 2> ByteDefs;
     SmallVector<MachineOperand *, 2> ByteUses;

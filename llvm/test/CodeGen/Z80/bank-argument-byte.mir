@@ -1,0 +1,91 @@
+# RUN: llc -mattr=+alternate-regs -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
+
+# CHECK-LABEL: name: saved
+# CHECK: %0:b16 = COPY $hl_alt
+# CHECK-NEXT: %[[BYTE:[0-9]+]]:r8 = COPY %0.sub_high
+# CHECK-NEXT: $hl_alt = COPY %0
+# CHECK-NEXT: CALL16 @use
+# CHECK: SUB8ar %[[BYTE]],
+
+# CHECK-LABEL: name: preserved
+# CHECK: CALL16 @use
+# CHECK: SUB8ar %0.sub_low,
+
+# CHECK-LABEL: name: redefined
+# CHECK: CALL16 @use
+# CHECK-NEXT: %0:r16 = COPY $de_alt
+# CHECK: SUB8ar %0.sub_low,
+
+# CHECK-LABEL: name: reuse
+# CHECK: $a = COPY %0.sub_low
+# CHECK-NEXT: %[[LO:[0-9]+]]:r8 = COPY $a
+# CHECK: $a = COPY %[[LO]]
+# CHECK: CALL16 @use
+# CHECK: SUB8ar %[[LO]],
+
+--- |
+  target triple = "z80"
+  declare void @use()
+  define void @saved() { ret void }
+  define void @preserved() { ret void }
+  define void @redefined() { ret void }
+  define void @reuse() { ret void }
+...
+---
+name: saved
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $hl_alt
+    %0:r16 = COPY $hl_alt
+    $hl_alt = COPY %0
+    CALL16 @use, csr_z80_c, implicit $sps, implicit $hl_alt, implicit-def $hl_alt
+  bb.1:
+    $a = LD8ri 17
+    SUB8ar %0.sub_high, implicit-def $a, implicit-def dead $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: preserved
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de_alt
+    %0:r16 = COPY $de_alt
+    $de_alt = COPY %0
+    CALL16 @use, csr_z80_region, implicit $sps, implicit $de_alt
+    $a = LD8ri 17
+    SUB8ar %0.sub_low, implicit-def $a, implicit-def dead $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: redefined
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de_alt
+    %0:r16 = COPY $de_alt
+    $de_alt = COPY %0
+    CALL16 @use, csr_z80_c, implicit $sps, implicit $de_alt, implicit-def $de_alt
+    %0:r16 = COPY $de_alt
+    $a = LD8ri 17
+    SUB8ar %0.sub_low, implicit-def $a, implicit-def dead $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: reuse
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc_alt
+    %0:r16 = COPY $bc_alt
+    $a = COPY %0.sub_low
+    LD8ma 8192, implicit $a :: (volatile store (s8))
+    $a = COPY %0.sub_low
+    LD8ma 8193, implicit $a :: (volatile store (s8))
+    $bc_alt = COPY %0
+    CALL16 @use, csr_z80_c, implicit $sps, implicit $bc_alt, implicit-def $bc_alt
+    $a = LD8ri 17
+    SUB8ar %0.sub_low, implicit-def $a, implicit-def dead $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
