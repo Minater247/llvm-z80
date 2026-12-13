@@ -1349,6 +1349,35 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
   if (!MainBank && S == 0 && LoopGroups.empty() &&
       splitAroundCalls(LI, NewRegs))
     return true;
+  // A byte defined before a multiway branch may need different registers
+  // in different arms. Split at their entries so a clobber in one arm does
+  // not force a spill before dispatch. Each copy needs a dedicated edge.
+  MachineBasicBlock *Dispatch = nullptr;
+  SmallVector<MachineBasicBlock *, 8> Arms;
+  if (!MainBank && LoopGroups.empty() && S == 0 &&
+      VRM->getOriginal(LI.reg()) == LI.reg() && !LI.hasSubRanges() &&
+      Z80::R8RegClass.hasSubClassEq(MRI->getRegClass(LI.reg()))) {
+    for (const auto &BI : SA->getUseBlocks()) {
+      auto *MBB = BI.MBB;
+      if (BI.LiveIn || LIS->isLiveInToMBB(LI, MBB) || !BI.LiveOut ||
+          MBB->succ_size() < 3 || MBB->hasEHPadSuccessor())
+        continue;
+      Arms.clear();
+      for (auto *Succ : MBB->successors()) {
+        if (!LIS->isLiveInToMBB(LI, Succ))
+          continue;
+        if (Succ->pred_size() != 1 || Succ == MBB) {
+          Arms.clear();
+          break;
+        }
+        Arms.push_back(Succ);
+      }
+      if (Arms.size() < 3)
+        continue;
+      Dispatch = MBB;
+      break;
+    }
+  }
   SlotIndex LocalFirst, LocalLast;
   const auto *RC = MRI->getRegClass(LI.reg());
   const auto *Super = TRI->getLargestLegalSuperClass(RC, *MF);
@@ -1400,8 +1429,11 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
     }
   }
   LiveRangeEdit Edit(&LI, NewRegs, *MF, *LIS, VRM, this, &DeadRemats);
-  SE->reset(Edit, LoopGroups.empty() ? SplitEditor::SM_Size
-                                    : SplitEditor::SM_Speed);
+  // Partitioning keeps the copies in the successors. Hoisting them to
+  // their common dominator would recreate the original interference.
+  SE->reset(Edit, Dispatch             ? SplitEditor::SM_Partition
+                  : LoopGroups.empty() ? SplitEditor::SM_Size
+                                       : SplitEditor::SM_Speed);
   SmallDenseSet<unsigned, 4> LoopIntervals;
   unsigned LocalInterval = 0;
   if (!LoopGroups.empty()) {
@@ -1474,6 +1506,11 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
       if (!IndexCandidate && !LoopBlocks.contains(BI.MBB) &&
           SA->shouldSplitSingleBlock(BI, true))
         SE->splitSingleBlock(BI);
+  } else if (Dispatch) {
+    SE->openIntv();
+    SE->useIntv(*Dispatch);
+    for (auto *Succ : Arms)
+      SE->leaveIntvAtTop(*Succ);
   } else if (AcrossCall && !MainBank) {
     for (const auto &[First, Last] : CallGroups) {
       SE->openIntv();
@@ -1632,7 +1669,7 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
   getAnalysis<LiveDebugVariablesWrapperLegacy>().getLDV().splitRegister(
       LI.reg(), Edit.regs(), *LIS);
   for (unsigned I = 0; I != Edit.size(); ++I) {
-    Stage[Edit.get(I)] = Map[I] == 0 ? 2 : S + 1;
+    Stage[Edit.get(I)] = Map[I] == 0 ? (Dispatch ? 0 : 2) : S + 1;
     if (LoopIntervals.contains(Map[I]))
       LoopCaches.insert(Edit.get(I));
     if (MainBank && Map[I] != 0)
