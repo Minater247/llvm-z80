@@ -28,7 +28,7 @@ def flip_setcc_cond : GICombineRule<
 def combine_load_store : GICombineRule<
   (defs root:$mi),
   (match (wip_match_opcode G_LOAD):$mi,
-         [{ return matchCombineLoadStore(*${mi}, MRI, AA); }]),
+         [{ return matchCombineLoadStore(*${mi}, MRI, AA, VT); }]),
   (apply [{ applyCombineLoadStore(*${mi}, MRI, B, Observer); }])>;
 
 def constant_multiply_matchdata : GIDefMatchData<"ConstantMultiply">;

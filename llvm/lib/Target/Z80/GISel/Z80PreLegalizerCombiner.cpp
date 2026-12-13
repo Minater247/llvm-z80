@@ -30,6 +30,7 @@
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
@@ -78,7 +79,8 @@ static void applyFlipSetCCCond(MachineInstr &MI, MachineIRBuilder &Builder,
                                MachineInstr &SetCCMI);
 
 static bool matchCombineLoadStore(MachineInstr &LoadMI,
-                                  MachineRegisterInfo &MRI, AAResults &AA);
+                                  MachineRegisterInfo &MRI, AAResults &AA,
+                                  GISelValueTracking *VT);
 static void applyCombineLoadStore(MachineInstr &LoadMI,
                                   MachineRegisterInfo &MRI,
                                   MachineIRBuilder &Builder,
@@ -699,8 +701,65 @@ static void applyFlipSetCCCond(MachineInstr &MI, MachineIRBuilder &Builder,
   MI.eraseFromParent();
 }
 
+static const GPhi *getAddressPhi(Register R, const MachineRegisterInfo &MRI) {
+  auto *Def = getDefIgnoringCopies(R, MRI);
+  if (Def && Def->getOpcode() == TargetOpcode::G_INTTOPTR &&
+      MRI.getType(Def->getOperand(1).getReg()).getSizeInBits() ==
+          MRI.getType(R).getSizeInBits())
+    Def = getDefIgnoringCopies(Def->getOperand(1).getReg(), MRI);
+  return dyn_cast_or_null<GPhi>(Def);
+}
+
+static bool disjointCursors(Register Src, Register Dst, uint64_t Size,
+                            const MachineRegisterInfo &MRI,
+                            GISelValueTracking &VT) {
+  LLT Ty = MRI.getType(Src);
+  if (!Ty.isPointer() || Ty != MRI.getType(Dst) || Ty.getAddressSpace() != 0 ||
+      !isUIntN(Ty.getSizeInBits() - 1, Size))
+    return false;
+  const GPhi *A = getAddressPhi(Src, MRI);
+  const GPhi *B = getAddressPhi(Dst, MRI);
+  if (!A || !B || A->getParent() != B->getParent() ||
+      A->getNumIncomingValues() != 2 || B->getNumIncomingValues() != 2 ||
+      A->getIncomingBlock(0) == A->getIncomingBlock(1))
+    return false;
+
+  auto Step = [&](const GPhi &Phi, unsigned I) -> std::optional<APInt> {
+    auto *Add = getDefIgnoringCopies(Phi.getIncomingValue(I), MRI);
+    if (!Add ||
+        (Add->getOpcode() != TargetOpcode::G_PTR_ADD &&
+         Add->getOpcode() != TargetOpcode::G_ADD) ||
+        Add->getOperand(1).getReg() != Phi.getReg(0))
+      return std::nullopt;
+    return getIConstantVRegVal(Add->getOperand(2).getReg(), MRI);
+  };
+
+  // Equal steps preserve the distance modulo the address space. Check both
+  // directions because either access can wrap past the last address.
+  for (unsigned I : {0u, 1u}) {
+    unsigned J = A->getIncomingBlock(I) == B->getIncomingBlock(0) ? 0 : 1;
+    if (A->getIncomingBlock(I) != B->getIncomingBlock(J) ||
+        A->getIncomingBlock(1 - I) != B->getIncomingBlock(1 - J))
+      return false;
+    auto Delta = Step(*A, I);
+    if (!Delta || Delta != Step(*B, J))
+      continue;
+    auto Start = [&](Register R) {
+      return ConstantRange::fromKnownBits(VT.getKnownBits(R),
+                                          /*IsSigned=*/false);
+    };
+    auto X = Start(A->getIncomingValue(1 - I));
+    auto Y = Start(B->getIncomingValue(1 - J));
+    APInt Width(Ty.getSizeInBits(), Size);
+    ConstantRange Overlap(1 - Width, Width);
+    return X.sub(Y).intersectWith(Overlap).isEmptySet();
+  }
+  return false;
+}
+
 static bool matchCombineLoadStore(MachineInstr &LoadMI,
-                                  MachineRegisterInfo &MRI, AAResults &AA) {
+                                  MachineRegisterInfo &MRI, AAResults &AA,
+                                  GISelValueTracking *VT) {
   MachineBasicBlock &MBB = *LoadMI.getParent();
   auto It = std::next(LoadMI.getIterator());
   if (It == MBB.end())
@@ -720,7 +779,10 @@ static bool matchCombineLoadStore(MachineInstr &LoadMI,
   return RegTy.getSizeInBytes() >= 2 && Load->getMemoryType() == RegTy &&
          Store->getMemoryType() == RegTy && Load->isUnordered() &&
          Store->isUnordered() && !Load->isAtomic() && !Store->isAtomic() &&
-         !LoadMI.mayAlias(&AA, StoreMI, /*UseTBAA=*/false);
+         (!LoadMI.mayAlias(&AA, StoreMI, /*UseTBAA=*/false) ||
+          (VT && disjointCursors(LoadMI.getOperand(1).getReg(),
+                                 StoreMI.getOperand(1).getReg(),
+                                 RegTy.getSizeInBytes(), MRI, *VT)));
 }
 
 static void applyCombineLoadStore(MachineInstr &LoadMI,
