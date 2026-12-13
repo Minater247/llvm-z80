@@ -25,7 +25,7 @@ tracksRegLiveness: true
 # CHECK: ADD8ar $l
 # CHECK: ADC8ar $h
 # CHECK: SUB8ar $l
-# CHECK: $hl = COPY
+# CHECK-NEXT: $h = COPY $a
 # CHECK-NEXT: $a = LD8ap $hl
 # CHECK-NEXT: $hl = INC16r $hl
 # CHECK-NEXT: $h = LD8gp $hl

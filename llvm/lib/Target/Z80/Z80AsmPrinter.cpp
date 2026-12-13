@@ -17,7 +17,9 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "MCTargetDesc/Z80TargetStreamer.h"
 #include "Z80.h"
+#include "Z80JumpTable.h"
 #include "Z80Subtarget.h"
+#include "llvm/CodeGen/MachineJumpTableInfo.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCStreamer.h"
@@ -76,6 +78,51 @@ void Z80AsmPrinter::emitEndOfAsmFile(Module &M) {
     if (MCSymbol *Sym = Entry.second.Symbol)
       if (!Sym->isDefined())
         TS->emitExtern(Sym);
+}
+
+void Z80AsmPrinter::emitJumpTableInfo() {
+  const auto *Info = MF->getJumpTableInfo();
+  if (!Info)
+    return;
+  const auto &Tables = Info->getJumpTables();
+  if (llvm::none_of(llvm::seq<unsigned>(Tables.size()), [&](unsigned Index) {
+        return Z80::getJumpTableLayout(*MF, Index) !=
+               Z80::JumpTableLayout::Words;
+      }))
+    return AsmPrinter::emitJumpTableInfo();
+
+  const auto &TLOF = getObjFileLowering();
+  const Function &F = MF->getFunction();
+  for (auto [Index, JT] : llvm::enumerate(Tables)) {
+    const auto &Entries = JT.MBBs;
+    if (Entries.empty())
+      continue;
+    OutStreamer->switchSection(TM.Options.EnableStaticDataPartitioning
+                                   ? TLOF.getSectionForJumpTable(F, TM, &JT)
+                                   : TLOF.getSectionForJumpTable(F, TM));
+    auto Layout = Z80::getJumpTableLayout(*MF, Index);
+    emitAlignment(Layout == Z80::JumpTableLayout::AlignedSplit
+                      ? Align(256)
+                      : Align(Info->getEntryAlignment(MF->getDataLayout())));
+    MCSymbol *Table = GetJTISymbol(Index);
+    OutStreamer->emitSymbolAttribute(Table, MCSA_ELF_TypeObject);
+    OutStreamer->emitLabel(Table);
+    if (Layout == Z80::JumpTableLayout::Words) {
+      for (auto *MBB : Entries)
+        emitJumpTableEntry(*Info, MBB, Index);
+    } else {
+      for (unsigned Shift : {0u, 8u})
+        for (auto *MBB : Entries) {
+          auto *Addr = MCSymbolRefExpr::create(MBB->getSymbol(), OutContext);
+          OutStreamer->emitValue(
+              MCBinaryExpr::createLShr(
+                  Addr, MCConstantExpr::create(Shift, OutContext), OutContext),
+              1);
+        }
+    }
+    auto Size = Entries.size() * Info->getEntrySize(MF->getDataLayout());
+    OutStreamer->emitELFSize(Table, MCConstantExpr::create(Size, OutContext));
+  }
 }
 
 void Z80AsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {

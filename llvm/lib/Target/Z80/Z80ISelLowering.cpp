@@ -14,6 +14,7 @@
 
 #include "Z80ISelLowering.h"
 #include "MCTargetDesc/Z80MCTargetDesc.h"
+#include "Z80JumpTable.h"
 #include "Z80TargetMachine.h"
 #include "llvm/CodeGen/GlobalISel/GISelValueTracking.h"
 #include "llvm/CodeGen/MachineJumpTableInfo.h"
@@ -96,6 +97,28 @@ Z80TargetLowering::Z80TargetLowering(const Z80TargetMachine &TM,
 
   setOperationAction(ISD::UDIV, MVT::i16, LibCall);
 
+}
+
+static cl::opt<bool> AlignByteJumpTables(
+    "z80-align-byte-jump-tables", cl::Hidden,
+    cl::desc("Page-align full byte jump tables for direct indexing"));
+
+Z80::JumpTableLayout Z80::getJumpTableLayout(const MachineFunction &MF,
+                                             unsigned Index) {
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  const auto &Info = *MF.getJumpTableInfo();
+  if (!ST.is16Bit() || ST.hasEZ80Ops() ||
+      Info.getEntryKind() != MachineJumpTableInfo::EK_BlockAddress ||
+      Info.getJumpTables()[Index].MBBs.size() != 256)
+    return JumpTableLayout::Words;
+
+  // A full byte domain puts the high bytes exactly one page above the
+  // low bytes even when the table starts partway through a page. Alignment
+  // eliminates the base addition but can cost up to 255 bytes of padding.
+  bool Align = AlignByteJumpTables.getNumOccurrences()
+                   ? AlignByteJumpTables.getValue()
+                   : !MF.getFunction().hasOptSize();
+  return Align ? JumpTableLayout::AlignedSplit : JumpTableLayout::Split;
 }
 
 unsigned Z80TargetLowering::getJumpTableEncoding() const {

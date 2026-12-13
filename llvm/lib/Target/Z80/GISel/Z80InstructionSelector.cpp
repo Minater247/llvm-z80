@@ -13,6 +13,7 @@
 #include "GISel/Z80CallLowering.h"
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
+#include "Z80JumpTable.h"
 #include "Z80MachineFunctionInfo.h"
 #include "Z80RegisterBankInfo.h"
 #include "Z80Subtarget.h"
@@ -4229,13 +4230,28 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
   Register IndexReg = I.getOperand(2).getReg();
   MachineIRBuilder MIB(I);
 
+  auto Layout = Z80::getJumpTableLayout(MF, I.getOperand(1).getIndex());
   unsigned AddressAdds = EntrySize;
-  if (STI.is16Bit() && !STI.hasEZ80Ops() && EntrySize == 2 &&
-      MF.getJumpTableInfo()
-              ->getJumpTables()[I.getOperand(1).getIndex()]
-              .MBBs.size() <= 128) {
-    // Every valid entry's byte offset fits in a byte. Scale it before
-    // adding to the table address, so a second register pair stays free.
+  if (Layout == Z80::JumpTableLayout::AlignedSplit) {
+    Register Byte = IndexReg;
+    if (MRI.getType(Byte) != LLT::scalar(8)) {
+      Byte = createGenericVirtualRegister(MRI, LLT::scalar(8));
+      if (!select(*MIB.buildTrunc(Byte, IndexReg)))
+        return false;
+    }
+    MIB.buildCopy(Z80::L, Byte);
+    MIB.buildInstr(Z80::LD8ri, {Register(Z80::H)}, {}).add(I.getOperand(1));
+    AddrReg = Z80::HL;
+    AddressAdds = 0;
+  } else if (Layout == Z80::JumpTableLayout::Split &&
+             MRI.getType(IndexReg) != LLT::scalar(8)) {
+    AddressAdds = 1;
+  } else if (STI.is16Bit() && !STI.hasEZ80Ops() && EntrySize == 2 &&
+             (Layout == Z80::JumpTableLayout::Split ||
+              MF.getJumpTableInfo()
+                      ->getJumpTables()[I.getOperand(1).getIndex()]
+                      .MBBs.size() <= 128)) {
+    // Form the byte offset in A to keep a second register pair free.
     // After writing the low-byte sum to L, ADC A,H followed by SUB L leaves
     // H plus the low-byte carry in A, including address-space wrapping.
     Register ByteReg = IndexReg;
@@ -4256,7 +4272,12 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
       if (Amount && Amount->ult(8))
         Bits = Amount->getZExtValue();
     }
-    if (Bits) {
+    if (Layout == Z80::JumpTableLayout::Split) {
+      if (!RBI.constrainGenericRegister(ByteReg, Z80::R8RegClass, MRI))
+        return false;
+      MIB.buildCopy(Z80::HL, AddrReg);
+      MIB.buildCopy(Z80::A, ByteReg);
+    } else if (Bits) {
       Register Source = Shift->getOperand(1).getReg();
       if (!RBI.constrainGenericRegister(Source, Z80::R8RegClass, MRI))
         return false;
@@ -4303,13 +4324,16 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
     // A, then replace H and L in place. Making the scratch byte explicit
     // before allocation avoids a hidden pair save when expanding a word
     // load whose source and destination both occupy HL.
-    MIB.buildCopy(Z80::HL, AddrReg);
-    auto Low = MIB.buildInstr(Z80::LD8ap, {Register(Z80::A)},
-                             {Register(Z80::HL)});
-    auto Step = MIB.buildInstr(Z80::INC16r, {Register(Z80::HL)},
-                              {Register(Z80::HL)});
-    auto High = MIB.buildInstr(Z80::LD8gp, {Register(Z80::H)},
-                              {Register(Z80::HL)});
+    if (AddrReg != Z80::HL)
+      MIB.buildCopy(Z80::HL, AddrReg);
+    auto Low =
+        MIB.buildInstr(Z80::LD8ap, {Register(Z80::A)}, {Register(Z80::HL)});
+    bool Split = Layout != Z80::JumpTableLayout::Words;
+    Register StepReg = Split ? Z80::H : Z80::HL;
+    auto Step =
+        MIB.buildInstr(Split ? Z80::INC8r : Z80::INC16r, {StepReg}, {StepReg});
+    auto High =
+        MIB.buildInstr(Z80::LD8gp, {Register(Z80::H)}, {Register(Z80::HL)});
     MIB.buildCopy(Z80::L, Register(Z80::A));
     auto Jump = MIB.buildInstr(Z80::JP16r, {}, {Register(Z80::HL)});
     constrainSelectedInstRegOperands(*Low, TII, TRI, RBI);

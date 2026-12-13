@@ -1,4 +1,34 @@
 ; RUN: %python %S/Inputs/dispatch-fields.py llc %s %t.dir
+; RUN: llc -verify-machineinstrs -filetype=obj %t.dir/dispatch.ll -o %t.o
+; RUN: llvm-readobj -S -r %t.o | FileCheck %s --check-prefix=OBJ
+; RUN: llvm-mc -triple=z80 -filetype=obj %t.dir/z80-False-True.s -o %t.mc.o
+; RUN: llvm-readobj -S -r %t.mc.o | FileCheck %s --check-prefix=OBJ
+; RUN: llc -run-pass=instruction-select -verify-machineinstrs %t.dir/byte.mir -o - | FileCheck %s --check-prefix=BYTE
+; RUN: llc -run-pass=instruction-select -verify-machineinstrs -z80-align-byte-jump-tables %t.dir/byte.mir -o - | FileCheck %s --check-prefix=PAGE
+;
+; BYTE: ADD8ar $l
+; BYTE: ADC8ar $h
+; BYTE: SUB8ar $l
+; BYTE: $h = INC8r $h
+; BYTE: JP16r $hl
+;
+; PAGE: $l = COPY
+; PAGE-NEXT: $h = LD8ri %jump-table.0
+; PAGE-NEXT: $a = LD8ap $hl
+; PAGE-NEXT: $h = INC8r $h
+; PAGE: JP16r $hl
+;
+; OBJ: Name: .rodata.jumptable
+; OBJ: AddressAlignment: 256
+; OBJ: R_Z80_BYTE1 .rodata.jumptable 0x[[#%X,TABLEPAGE:]]00
+; OBJ: 0x[[#%X,BASE:]] R_Z80_BYTE0 .text [[FIRST:0x[0-9A-F]+]]
+; OBJ: 0x[[#BASE+255]] R_Z80_BYTE0 .text [[LAST:0x[0-9A-F]+]]
+; OBJ-NEXT: 0x[[#BASE+256]] R_Z80_BYTE1 .text [[FIRST]]
+; OBJ: 0x[[#BASE+511]] R_Z80_BYTE1 .text [[LAST]]
+; OBJ: 0x[[#TABLEPAGE]]00 R_Z80_BYTE0 .text [[LOW:0x[0-9A-F]+]]
+; OBJ: 0x[[#TABLEPAGE+1]]00 R_Z80_BYTE1 .text [[LOW]]
+; OBJ: 0x[[#TABLEPAGE+1]]FF R_Z80_BYTE1 .text
+
 target triple = "z80"
 
 ; The raw byte is used in every handler, while decoded fields are shared by

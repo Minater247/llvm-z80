@@ -38,6 +38,7 @@ public:
                         const MCSubtargetInfo *EndInfo,
                         const MachineInstr *MI) override;
   void emitEndOfAsmFile(Module &M) override;
+  void emitJumpTableInfo() override;
   void emitGlobalVariable(const GlobalVariable *GV) override;
   void emitGlobalAlias(const Module &M, const GlobalAlias &GA) override;
   void emitInstruction(const MachineInstr *MI) override;

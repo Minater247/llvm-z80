@@ -25,9 +25,10 @@ def large_switch(size):
     for value in range(-128, size - 128):
         if has_case(size, value):
             cases.append(f'    i8 {value}, label %case{value % 19}')
+    attrs = '' if size == 255 else 'minsize optsize'
     handlers = [f'case{i}: ret i8 {i}' for i in range(2, 19)]
     return '\n'.join([
-        f'define i8 @large{size}(i8 %x) minsize optsize {{',
+        f'define i8 @large{size}(i8 %x) {attrs} {{',
         '  %field = and i8 %x, 7',
         '  switch i8 %x, label %default [', *cases, '  ]',
         'case0: %a = add i8 %x, %field',
@@ -37,6 +38,37 @@ def large_switch(size):
         *handlers,
         'default: ret i8 253',
         '}', ''])
+
+
+# A legal byte index can reach instruction selection without a word extension.
+targets = ', '.join(f"'%bb.{1 + (i % 2)}'" for i in range(256))
+(directory / 'byte.mir').write_text(f"""--- |
+  target triple = "z80"
+  define void @byte() minsize optsize {{ ret void }}
+...
+---
+name: byte
+legalized: true
+regBankSelected: true
+tracksRegLiveness: true
+jumpTable:
+  kind: block-address
+  entries:
+    - id: 0
+      blocks: [ {targets} ]
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $c
+    %0:gpr(s8) = COPY $c
+    %1:gpr(p0) = G_JUMP_TABLE %jump-table.0
+    G_BRJT %1(p0), %jump-table.0, %0(s8)
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+""")
 
 
 module = directory / 'dispatch.ll'
@@ -67,6 +99,7 @@ for allocator in ('z80', 'greedy'):
                     assert ('and i8' in entry) != enabled
             assembly = out.read_text()
             tables = {}
+            split = set()
             for line in assembly.splitlines():
                 line = line.split(';', 1)[0].strip()
                 if re.fullmatch(r'\.LJTI\d+_\d+:', line):
@@ -74,21 +107,40 @@ for allocator in ('z80', 'greedy'):
                     tables[table] = []
                 elif re.match(r'(?:dw|d16)\s', line):
                     tables[table].append(line.split()[1])
+                elif re.match(r'db\s', line):
+                    target, shift = line.split()[1].split('>>')
+                    split.add(table)
+                    entries = tables[table]
+                    assert int(shift) == (0 if len(entries) < 256 else 8)
+                    entries.append(target)
+
             lengths = [len(entries) for entries in tables.values()]
             assert 252 in lengths and 254 in lengths, lengths
-            assert lengths.count(256) == 2, lengths
-            addresses = {name: 0x8000 + i * 512 for i, name in enumerate(tables)}
-            body = re.sub(r'^\s*(?:dw|d16)\s+.*$', '', assembly, flags=re.M)
-            body = re.sub(r'(\bld\s+\w+,\s*)(\.LJTI\d+_\d+)',
-                          lambda m: m[1]+str(addresses[m[2]]), body)
+            assert lengths.count(512) == len(split) == 2, lengths
+            for name in split:
+                assert tables[name][:256] == tables[name][256:]
+            aligned = set(re.findall(r'(\.LJTI\d+_\d+)>>8', assembly))
+            assert len(aligned) == 1 and aligned <= split
+            addresses = {name: 0x8000 + i * 1024 + (0 if name in aligned else 173)
+                         for i, name in enumerate(tables)}
+            body = re.sub(r'^\s*(?:db|dw|d16)\s+.*$', '', assembly, flags=re.M)
+            body = re.sub(r'(\bld\s+\w+,\s*)(\.LJTI\d+_\d+)(>>8)?',
+                          lambda m: m[1]+str(addresses[m[2]] >> (8 if m[3] else 0)), body)
             program = x.Program(body)
+            memory = {}
+            for name, entries in tables.items():
+                if name in split:
+                    data = bytes((program.labels[target] >> (8 if i >= 256 else 0)) & 255
+                                 for i, target in enumerate(entries))
+                else:
+                    data = b''.join(program.labels[target].to_bytes(2, 'little')
+                                    for target in entries)
+                memory[addresses[name]] = data
 
             def new_cpu(command):
                 cpu = x.CPU(random.Random(command))
-                for name, entries in tables.items():
-                    for i, target in enumerate(entries):
-                        at = addresses[name] + i * 2
-                        cpu.mem[at:at+2] = program.labels[target].to_bytes(2, 'little')
+                for at, data in memory.items():
+                    cpu.mem[at:at+len(data)] = data
                 return cpu
 
             for command in range(256):

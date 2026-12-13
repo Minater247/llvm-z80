@@ -95,8 +95,13 @@ Z80MCInstLower::LowerMachineOperand(const MachineInstr *MI,
     return LowerSymbolOperand(MO, GetGlobalAddressSymbol(MO));
   case MachineOperand::MO_ExternalSymbol:
     return LowerSymbolOperand(MO, GetExternalSymbolSymbol(MO));
-  case MachineOperand::MO_JumpTableIndex:
-    return LowerSymbolOperand(MO, AsmPrinter.GetJTISymbol(MO.getIndex()));
+  case MachineOperand::MO_JumpTableIndex: {
+    auto Target = LowerSymbolOperand(MO, AsmPrinter.GetJTISymbol(MO.getIndex()));
+    if (MI->getOpcode() == Z80::LD8ri)
+      return MCOperand::createExpr(MCBinaryExpr::createLShr(
+          Target.getExpr(), MCConstantExpr::create(8, Ctx), Ctx));
+    return Target;
+  }
   case MachineOperand::MO_RegisterMask:
     return std::nullopt; // Ignore call clobbers.
   }
