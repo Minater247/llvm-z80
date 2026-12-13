@@ -1,0 +1,50 @@
+# RUN: llc -mtriple=z80 -run-pass=prolog-epilog -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @update() optsize nounwind { ret void }
+  define void @live_results() optsize nounwind { ret void }
+...
+---
+name: update
+tracksRegLiveness: true
+# CHECK-LABEL: name: update
+# CHECK: SET8ob $ix, -1, 7 {{.*}}(load store (s8) on %stack.0 + 1)
+# CHECK-NEXT: RES8ob $ix, -2, 3
+body: |
+  bb.0:
+    $hl = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    $a = COPY $h
+    OR8ai -128, implicit-def $a, implicit-def dead $f, implicit $a
+    $h = COPY $a
+    LD88or %stack.0, 0, killed $hl :: (store (s16) into %stack.0, align 1)
+    $de = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    $a = COPY $e
+    AND8ai -9, implicit-def $a, implicit-def dead $f, implicit $a
+    $e = COPY $a
+    LD88or %stack.0, 0, killed $de :: (store (s16) into %stack.0, align 1)
+    RET16 implicit-def $sps, implicit $sps
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+...
+---
+name: live_results
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_results
+# CHECK: OR8ai 1
+# CHECK: AND8ai -5
+body: |
+  bb.0:
+    $bc = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    $a = COPY $b
+    OR8ai 1, implicit-def $a, implicit-def dead $f, implicit $a
+    $b = COPY $a
+    LD88or %stack.0, 0, $bc :: (store (s16) into %stack.0, align 1)
+    $hl = LD88ro %stack.0, 0 :: (load (s16) from %stack.0, align 1)
+    $a = COPY $l
+    AND8ai -5, implicit-def $a, implicit-def $f, implicit $a
+    $l = COPY $a
+    LD88or %stack.0, 0, killed $hl :: (store (s16) into %stack.0, align 1)
+    RET16 implicit-def $sps, implicit $sps, implicit $bc, implicit $f
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+...

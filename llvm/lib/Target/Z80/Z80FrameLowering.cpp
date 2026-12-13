@@ -822,10 +822,85 @@ static void foldInitialSpill(MachineFunction &MF, int LocalArea) {
   }
 }
 
+// SET and RES can update a byte of a private spill in place. They leave
+// the flags unchanged and do not produce the register copies of the result.
+static void foldSpillBits(MachineFunction &MF, const Z80InstrInfo &TII,
+                          const TargetRegisterInfo &TRI) {
+  const auto &MFI = MF.getFrameInfo();
+  for (auto &MBB : MF) {
+    if (llvm::none_of(MBB,
+                      [](auto &MI) { return MI.getOpcode() == Z80::LD88or; }))
+      continue;
+    LiveRegUnits Live(TRI);
+    Live.addLiveOuts(MBB);
+    for (auto I = MBB.end(); I != MBB.begin();) {
+      auto Store = --I;
+      if (Store->getOpcode() != Z80::LD88or || Store->isBundled() ||
+          !Live.available(Z80::AF) ||
+          !Live.available(Store->getOperand(2).getReg())) {
+        Live.stepBackward(*Store);
+        continue;
+      }
+      Live.stepBackward(*Store);
+      int FI = wordSpill(*Store, MFI);
+      if (FI < 0 || Store->getOperand(2).isUndef())
+        continue;
+      auto First = Store;
+      unsigned Distance = 0;
+      while (Distance < 4 && First != MBB.begin()) {
+        --First;
+        ++Distance;
+      }
+      Register Pair = Store->getOperand(2).getReg();
+      if (Distance != 4 || First->getOpcode() != Z80::LD88ro ||
+          wordSpill(*First, MFI) != FI || First->getOperand(0).getReg() != Pair)
+        continue;
+      auto Copy = std::next(First);
+      auto Op = std::next(Copy);
+      auto Result = std::next(Op);
+      auto PlainCopy = [](const MachineInstr &MI) {
+        return MI.isFullCopy() && !MI.isBundled() && MI.getNumOperands() == 2 &&
+               !MI.getOperand(1).isUndef();
+      };
+      if (!PlainCopy(*Copy) || !PlainCopy(*Result) ||
+          Copy->getOperand(0).getReg() != Z80::A ||
+          Result->getOperand(1).getReg() != Z80::A ||
+          (Op->getOpcode() != Z80::OR8ai && Op->getOpcode() != Z80::AND8ai) ||
+          Op->isBundled() || Op->getNumOperands() != 4 ||
+          !Op->getOperand(0).isImm())
+        continue;
+      bool Set = Op->getOpcode() == Z80::OR8ai;
+      uint8_t Mask = Op->getOperand(0).getImm();
+      if (!Set)
+        Mask = ~Mask;
+      Register Byte = Copy->getOperand(1).getReg();
+      bool High = Byte == TRI.getSubReg(Pair, Z80::sub_high);
+      if (!isPowerOf2_32(Mask) || Result->getOperand(0).getReg() != Byte ||
+          (!High && Byte != TRI.getSubReg(Pair, Z80::sub_low)))
+        continue;
+      auto *MMO = MF.getMachineMemOperand(
+          MachinePointerInfo::getFixedStack(MF, FI, High),
+          MachineMemOperand::MOLoad | MachineMemOperand::MOStore, 1, Align(1));
+      auto Update = BuildMI(MBB, First, Op->getDebugLoc(),
+                            TII.get(Set ? Z80::SET8ob : Z80::RES8ob))
+                        .addFrameIndex(FI)
+                        .addImm(High)
+                        .addImm(Log2_32(Mask))
+                        .addMemOperand(MMO);
+      MBB.erase(First, std::next(Store));
+      I = Update->getIterator();
+      Live.removeReg(Pair);
+    }
+  }
+}
+
 void Z80FrameLowering::processFunctionBeforeFrameIndicesReplaced(
     MachineFunction &MF, RegScavenger *RS) const {
   const auto &MFI = MF.getFrameInfo();
-  if (!canUseStackTop(MF) || MFI.getStackSize() < 2 || !isFPSaved(MF))
+  if (!canUseStackTop(MF) || MFI.getStackSize() < 2 || !hasFP(MF))
+    return;
+  foldSpillBits(MF, TII, *TRI);
+  if (!isFPSaved(MF))
     return;
   foldInitialSpill(MF, getOffsetOfLocalArea());
   int Top = -1;
