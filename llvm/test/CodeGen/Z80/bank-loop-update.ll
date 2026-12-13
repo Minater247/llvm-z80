@@ -6,6 +6,11 @@
 ; CHECK-NEXT: inc hl
 ; CHECK-NOT: call
 ; CHECK: ret
+; CHECK-LABEL: clipped:
+; CHECK-NOT: call
+; CHECK: ld (hl), 7
+; CHECK-NOT: call
+; CHECK: ret
 ; CHECK-LABEL: latch:
 ; CHECK-NOT: call
 ; CHECK: ld (hl), 7
@@ -39,6 +44,22 @@ loop:
   %i = phi i8 [ %n, %entry ], [ %next, %loop ]
   call fastcc void @advance()
   %next = add i8 %i, -1
+  %more = icmp ne i8 %next, 0
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void
+}
+
+declare i8 @llvm.umax.i8(i8, i8)
+
+define internal fastcc void @clipped(i8 %n) nounwind minsize optsize {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ %n, %entry ], [ %next, %loop ]
+  call fastcc void @advance()
+  %limit = call i8 @llvm.umax.i8(i8 %i, i8 1)
+  %next = add i8 %limit, -1
   %more = icmp ne i8 %next, 0
   br i1 %more, label %loop, label %exit
 exit:
@@ -90,6 +111,7 @@ exit:
 
 define void @run(i8 %n) nounwind minsize optsize {
   call fastcc void @repeat(i8 %n)
+  call fastcc void @clipped(i8 %n)
   call fastcc void @latch(i8 %n)
   call fastcc void @unlikely(i8 %n)
   call fastcc void @keep_call(i8 %n)

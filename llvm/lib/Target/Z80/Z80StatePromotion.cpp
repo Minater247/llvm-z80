@@ -286,6 +286,9 @@ static void inlineBankUpdates(const Functions &Bodies) {
       CallInst *C = nullptr;
       for (Instruction &I : BB)
         if (isa<CallBase>(I)) {
+          if (isa<IntrinsicInst>(I) && !I.mayReadOrWriteMemory() &&
+              !I.mayHaveSideEffects())
+            continue;
           if (C) {
             C = nullptr;
             break;
