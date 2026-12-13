@@ -115,6 +115,32 @@ bool Z80PostLegalizerCombinerImpl::tryCombineAll(MachineInstr &I) const {
       }
     }
   }
+  if (Opc == TargetOpcode::G_ASHR &&
+      MRI.getType(I.getOperand(0).getReg()) == LLT::scalar(8)) {
+    Register Src = I.getOperand(1).getReg();
+    auto *Left = getOpcodeDef(TargetOpcode::G_SHL, Src, MRI);
+    if (Left && MRI.hasOneNonDBGUse(Src)) {
+      auto Count = getIConstantVRegVal(I.getOperand(2).getReg(), MRI);
+      auto LCount = getIConstantVRegVal(Left->getOperand(2).getReg(), MRI);
+      if (Count && LCount && Count->uge(3) && Count->ult(7) &&
+          *LCount == Count->getZExtValue()) {
+        // Flipping the sign bit biases the field into unsigned order.
+        // Subtracting that bias recovers the signed byte in three ALU
+        // operations including the mask, independent of the field width.
+        unsigned Sign = 0x80 >> Count->getZExtValue();
+        LLT Byte = LLT::scalar(8);
+        B.setInstrAndDebugLoc(I);
+        auto Bias = B.buildConstant(Byte, Sign);
+        auto Field = B.buildAnd(Byte, Left->getOperand(1).getReg(),
+                                B.buildConstant(Byte, 2 * Sign - 1));
+        auto Biased = B.buildXor(Byte, Field, Bias);
+        B.buildSub(I.getOperand(0).getReg(), Biased, Bias);
+        Observer.erasingInstr(I);
+        I.eraseFromParent();
+        return true;
+      }
+    }
+  }
   if ((Opc == TargetOpcode::G_SHL || Opc == TargetOpcode::G_LSHR ||
        Opc == TargetOpcode::G_ASHR) &&
       MRI.getType(I.getOperand(0).getReg()) == LLT::scalar(8) &&
