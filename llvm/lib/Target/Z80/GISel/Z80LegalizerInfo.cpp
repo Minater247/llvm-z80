@@ -22,6 +22,7 @@
 #include "llvm/CodeGen/GlobalISel/MIPatternMatch.h"
 #include "llvm/CodeGen/GlobalISel/MachineIRBuilder.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1276,6 +1277,57 @@ Z80LegalizerInfo::legalizeCtlz(LegalizerHelper &Helper, MachineInstr &MI,
   return Result;
 }
 
+// A preceding range check can exclude zero even when the count is a field
+// extracted after the branch. Follow only edges required to reach the copy.
+static bool hasNonzeroLength(const MachineInstr &MI, Register Length,
+                             const MachineRegisterInfo &MRI) {
+  if (!Length.isVirtual())
+    return false;
+  Register Input = Length;
+  if (auto *Def = MRI.getVRegDef(Input); Def && Def->getOpcode() == G_ZEXT)
+    Input = getSrcRegIgnoringCopies(Def->getOperand(1).getReg(), MRI);
+  if (!Input.isVirtual())
+    return false;
+  unsigned Shift = 0;
+  if (auto *Def = MRI.getVRegDef(Input); Def && Def->getOpcode() == G_LSHR) {
+    auto Amount = getIConstantVRegVal(Def->getOperand(2).getReg(), MRI);
+    if (!Amount || Amount->uge(MRI.getType(Input).getScalarSizeInBits()))
+      return false;
+    Shift = Amount->getZExtValue();
+    Input = getSrcRegIgnoringCopies(Def->getOperand(1).getReg(), MRI);
+    if (!Input.isVirtual())
+      return false;
+  }
+
+  auto *Block = MI.getParent();
+  for (unsigned Depth = 0; Depth != 4 && Block->pred_size() == 1; ++Depth) {
+    if (Block->isEntryBlock() || Block->hasAddressTaken() || Block->isEHPad())
+      break;
+    auto *Pred = *Block->pred_begin();
+    auto *Succ = Block;
+    Block = Pred;
+    if (Pred->succ_size() != 2 || Pred->hasEHPadSuccessor())
+      continue;
+    auto Br = Pred->getFirstTerminator();
+    if (Br == Pred->end() || Br->getOpcode() != G_BRCOND)
+      continue;
+    auto *Cmp = dyn_cast_or_null<GICmp>(
+        getDefIgnoringCopies(Br->getOperand(0).getReg(), MRI));
+    if (!Cmp || getSrcRegIgnoringCopies(Cmp->getLHSReg(), MRI) != Input)
+      continue;
+    auto Bound = getIConstantVRegVal(Cmp->getRHSReg(), MRI);
+    if (!Bound)
+      continue;
+    auto CC = Cmp->getCond();
+    if (Br->getOperand(1).getMBB() != Succ)
+      CC = CmpInst::getInversePredicate(CC);
+    auto Range = ConstantRange::makeExactICmpRegion(CC, *Bound);
+    if (!Range.isEmptySet() && !Range.getUnsignedMin().lshr(Shift).isZero())
+      return true;
+  }
+  return false;
+}
+
 LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
     LegalizerHelper &Helper, MachineInstr &MI,
     LostDebugLocObserver &LocObserver) const {
@@ -1517,41 +1569,46 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
         Ends.push_back(
             {&*It, Base, Base == DstInteger ? Z80::DE : Z80::HL, Register()});
     }
-    auto *Copy = MF.CreateMachineBasicBlock(Head->getBasicBlock());
-    auto *Tail = MF.CreateMachineBasicBlock(Head->getBasicBlock());
-    MF.insert(std::next(Head->getIterator()), Copy);
-    MF.insert(std::next(Copy->getIterator()), Tail);
-    Tail->splice(Tail->end(), Head, std::next(MI.getIterator()), Head->end());
-    Tail->transferSuccessorsAndUpdatePHIs(Head);
-    Head->addSuccessor(Copy);
-    Head->addSuccessor(Tail);
-    Copy->addSuccessor(Tail);
-    auto Zero = MIRBuilder.buildConstant(LenTy, 0);
-    auto Empty =
-        MIRBuilder.buildICmp(CmpInst::ICMP_EQ, LLT::scalar(1), LenReg, Zero);
-    MIRBuilder.buildBrCond(Empty, *Tail);
-    MIRBuilder.buildBr(*Copy);
-    MIRBuilder.setInsertPt(*Copy, Copy->end());
+    MachineBasicBlock *Copy = nullptr, *Tail = nullptr;
+    if (!hasNonzeroLength(MI, Length, MRI)) {
+      Copy = MF.CreateMachineBasicBlock(Head->getBasicBlock());
+      Tail = MF.CreateMachineBasicBlock(Head->getBasicBlock());
+      MF.insert(std::next(Head->getIterator()), Copy);
+      MF.insert(std::next(Copy->getIterator()), Tail);
+      Tail->splice(Tail->end(), Head, std::next(MI.getIterator()), Head->end());
+      Tail->transferSuccessorsAndUpdatePHIs(Head);
+      Head->addSuccessor(Copy);
+      Head->addSuccessor(Tail);
+      Copy->addSuccessor(Tail);
+      auto Zero = MIRBuilder.buildConstant(LenTy, 0);
+      auto Empty =
+          MIRBuilder.buildICmp(CmpInst::ICMP_EQ, LLT::scalar(1), LenReg, Zero);
+      MIRBuilder.buildBrCond(Empty, *Tail);
+      MIRBuilder.buildBr(*Copy);
+      MIRBuilder.setInsertPt(*Copy, Copy->end());
+    }
     MIRBuilder.buildCopy(Z80::DE, DstReg);
     MIRBuilder.buildCopy(Z80::HL, SrcReg);
     MIRBuilder.buildCopy(Z80::BC, LenReg);
     MIRBuilder.buildInstr(Z80::LDIR16).cloneMemRefs(MI);
     for (auto &End : Ends) {
-      End.Updated = MRI.createGenericVirtualRegister(LenTy);
+      End.Updated = Tail ? MRI.createGenericVirtualRegister(LenTy)
+                         : End.Add->getOperand(0).getReg();
       MIRBuilder.buildCopy(End.Updated, End.Physical);
     }
-    MIRBuilder.buildBr(*Tail);
-    MIRBuilder.setInsertPt(*Tail, Tail->begin());
-    // LDIR computes both end addresses. Preserve them for post-copy additions,
-    // using the original inputs on the empty-copy edge.
-    for (auto &End : Ends) {
-      MIRBuilder.buildInstr(G_PHI, {End.Add->getOperand(0).getReg()}, {})
-          .addReg(End.Initial)
-          .addMBB(Head)
-          .addReg(End.Updated)
-          .addMBB(Copy);
+    if (Tail) {
+      MIRBuilder.buildBr(*Tail);
+      MIRBuilder.setInsertPt(*Tail, Tail->begin());
+      // LDIR computes both end addresses. Preserve them for post-copy additions,
+      // using the original inputs on the empty-copy edge.
+      for (auto &End : Ends) {
+        MIRBuilder.buildInstr(G_PHI, {End.Add->getOperand(0).getReg()}, {})
+            .addReg(End.Initial)
+            .addMBB(Head)
+            .addReg(End.Updated)
+            .addMBB(Copy);
+      }
     }
-    MIRBuilder.setInsertPt(*Tail, Tail->begin());
     for (auto &End : Ends)
       End.Add->eraseFromParent();
     MI.eraseFromParent();
