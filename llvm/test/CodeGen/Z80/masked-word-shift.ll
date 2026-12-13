@@ -22,3 +22,13 @@
 ; CHECK: rlca
 ; CHECK: and -128
 ; CHECK: ret
+;
+; Only two high-byte bits contribute to the six-bit field.
+; CHECK-LABEL: field_4_63:
+; CHECK: srl
+; CHECK-NEXT: rra
+; CHECK-NEXT: srl
+; CHECK-NEXT: rra
+; CHECK-NEXT: rrca
+; CHECK-NEXT: rrca
+; CHECK-NEXT: and 63

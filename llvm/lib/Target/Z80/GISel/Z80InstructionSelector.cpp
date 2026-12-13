@@ -112,6 +112,8 @@ private:
   bool selectConditionalPageStep(MachineInstr &I, MachineRegisterInfo &MRI) const;
   bool selectConditionalStep(MachineInstr &I, MachineRegisterInfo &MRI) const;
   bool selectBitfieldMerge(MachineInstr &I, MachineRegisterInfo &MRI) const;
+  bool selectMaskedWordShift(MachineInstr &I, MachineRegisterInfo &MRI,
+                             Register Truncated, const APInt &Mask) const;
   bool selectALU8(MachineInstr &I, MachineRegisterInfo &MRI, unsigned OpcReg,
                   unsigned OpcImm, bool IsCommutative) const;
 
@@ -2378,6 +2380,73 @@ bool Z80InstructionSelector::selectBitfieldMerge(
   return true;
 }
 
+bool Z80InstructionSelector::selectMaskedWordShift(MachineInstr &I,
+                                                   MachineRegisterInfo &MRI,
+                                                   Register Truncated,
+                                                   const APInt &Mask) const {
+  auto *Trunc = MRI.getVRegDef(Truncated);
+  if (!Trunc || Trunc->getOpcode() != TargetOpcode::G_TRUNC ||
+      !MRI.hasOneNonDBGUse(Truncated))
+    return false;
+  Register Shifted = Trunc->getOperand(1).getReg();
+  auto *Shift = MRI.getVRegDef(Shifted);
+  if (!Shift || Shift->getOpcode() != TargetOpcode::G_LSHR ||
+      MRI.getType(Shifted) != LLT::scalar(16) || !MRI.hasOneNonDBGUse(Shifted))
+    return false;
+  auto Amt = getIConstantVRegVal(Shift->getOperand(2).getReg(), MRI);
+  if (!Amt || Amt->isZero() || Amt->uge(8))
+    return false;
+
+  // The mask discards the bits rotated into A after the last required bit
+  // of the high byte has crossed the carry flag.
+  unsigned Count = Amt->getZExtValue();
+  unsigned Rotates = std::min(Count, Mask.countl_zero());
+  unsigned CarryBits = Count - Rotates;
+  if (CarryBits == Count)
+    return false;
+  Register Dst = I.getOperand(0).getReg();
+  if (!RBI.constrainGenericRegister(Dst, Z80::R8RegClass, MRI))
+    return false;
+  Register Word = Shift->getOperand(1).getReg();
+  MachineIRBuilder B(I);
+  Register Lo, Hi;
+  auto *Merge = MRI.getVRegDef(Word);
+  if (Merge && Merge->getOpcode() == TargetOpcode::G_MERGE_VALUES &&
+      MRI.getType(Merge->getOperand(1).getReg()) == LLT::scalar(8)) {
+    Lo = Merge->getOperand(1).getReg();
+    Hi = Merge->getOperand(2).getReg();
+    if (!RBI.constrainGenericRegister(Lo, Z80::R8RegClass, MRI) ||
+        !RBI.constrainGenericRegister(Hi, Z80::R8RegClass, MRI))
+      return false;
+  } else {
+    const auto &RC =
+        STI.hasIndexHalfRegs() ? Z80::R16RegClass : Z80::G16RegClass;
+    if (!RBI.constrainGenericRegister(Word, RC, MRI))
+      return false;
+    Lo = MRI.createVirtualRegister(&Z80::R8RegClass);
+    B.buildInstr(TargetOpcode::COPY, {Lo}, {})
+        .addReg(Word, RegState::NoFlags, Z80::sub_low);
+    if (CarryBits) {
+      Hi = MRI.createVirtualRegister(&Z80::R8RegClass);
+      B.buildInstr(TargetOpcode::COPY, {Hi}, {})
+          .addReg(Word, RegState::NoFlags, Z80::sub_high);
+    }
+  }
+  B.buildCopy(Z80::A, Lo);
+  for (unsigned N = 0; N < CarryBits; ++N) {
+    auto S = B.buildInstr(Z80::SRL8g, {LLT::scalar(8)}, {Hi});
+    constrainSelectedInstRegOperands(*S, TII, TRI, RBI);
+    Hi = S.getReg(0);
+    B.buildInstr(Z80::RRA);
+  }
+  for (unsigned N = 0; N < std::min(Rotates, 8 - Rotates); ++N)
+    B.buildInstr(Rotates <= 4 ? Z80::RRCA : Z80::RLCA);
+  B.buildInstr(Z80::AND8ai, {}, {Mask.getSExtValue()});
+  B.buildCopy(Dst, Register(Z80::A));
+  I.eraseFromParent();
+  return true;
+}
+
 bool Z80InstructionSelector::selectALU8(MachineInstr &I,
                                         MachineRegisterInfo &MRI,
                                         unsigned OpcReg, unsigned OpcImm,
@@ -2461,6 +2530,9 @@ bool Z80InstructionSelector::selectALU8(MachineInstr &I,
 
   unsigned RotateOpc = 0, RotateCount = 0;
   if (OpcReg == Z80::AND8ar && RHSConst) {
+    if (STI.is16Bit() && !STI.hasEZ80Ops() &&
+        selectMaskedWordShift(I, MRI, LHSReg, *RHSConst))
+      return true;
     Register Source = LHSReg;
     unsigned ShiftOpc = 0, Count = 0;
     SmallPtrSet<const MachineInstr *, 8> Folded;

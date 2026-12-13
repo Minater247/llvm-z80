@@ -10,6 +10,7 @@ cases = [(16, 'lshr', 6, 2), (16, 'ashr', 6, 2),
          (16, 'ashr', 15, 3), (16, 'lshr', 6, 255),
          (16, 'lshr', 3, 0xff00), (32, 'lshr', 22, 2),
          (32, 'ashr', 23, 128), (32, 'lshr', 15, 0xa0)]
+fields = [(2, 0x7f), (3, 0x71), (4, 0x3f), (4, 0x0f), (4, 0xff)]
 if sys.argv[1] == '--emit':
     ir = 'target triple = "z80"\n'
     for width, op, count, mask in cases:
@@ -28,6 +29,15 @@ define i16 @shared(i16 %x, ptr %out) {
   %r = and i16 %s, 2
   ret i16 %r
 }
+'''
+    for count, mask in fields:
+        ir += f'''
+define i8 @field_{count}_{mask}(i16 %x) minsize optsize {{
+  %shift = lshr i16 %x, {count}
+  %lo = trunc i16 %shift to i8
+  %result = and i8 %lo, {mask}
+  ret i8 %result
+}}
 '''
     Path(sys.argv[2]).write_text(ir)
     sys.exit()
@@ -55,6 +65,13 @@ for width, op, count, mask in cases:
         assert cpu.get('hl') == expected, (width, op, count, mask, value)
         assert cpu.sp == sp + 2 and cpu.get('ix') == ix
         assert cpu.writes <= set(range(sp - 256, sp))
+        checks += 1
+for count, mask in fields:
+    for value in range(0, 65536, 61):
+        cpu = execution.CPU(rng)
+        cpu.put('de', value)
+        cpu.run(program, entry=f'field_{count}_{mask}')
+        assert cpu.get('a') == (value >> count) & mask, (value, count, mask)
         checks += 1
 for value in range(0, 65536, 61):
     cpu = execution.CPU(rng)
