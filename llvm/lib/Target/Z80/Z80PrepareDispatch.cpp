@@ -10,7 +10,6 @@
 #include "Z80Subtarget.h"
 #include "Z80TargetMachine.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -118,16 +117,19 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
         Fields.push_back(&I);
     if (Fields.empty())
       continue;
-    SmallSetVector<BasicBlock *, 16> Roots;
     if (!DT) {
       DT = std::make_unique<DominatorTree>(F);
       Loops = std::make_unique<LoopInfo>(*DT);
     }
-    if (auto *Node = DT->getNode(&BB))
-      for (auto *Child : *Node)
-        if (Loops->getLoopDepth(Child->getBlock()) <= Loops->getLoopDepth(&BB))
-          Roots.insert(Child->getBlock());
-    if (Roots.size() < 2 || Roots.size() > 16)
+    auto *Dispatch = DT->getNode(&BB);
+    if (!Dispatch)
+      continue;
+    unsigned Depth = Loops->getLoopDepth(&BB);
+    unsigned Handlers = 0;
+    for (auto *Child : *Dispatch)
+      if (Loops->getLoopDepth(Child->getBlock()) <= Depth && ++Handlers == 2)
+        break;
+    if (Handlers < 2)
       continue;
     for (Instruction *I : llvm::reverse(Fields)) {
       if (isInstructionTriviallyDead(I)) {
@@ -159,13 +161,18 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
           Valid = false;
           break;
         }
-        BasicBlock *Root = nullptr;
-        for (BasicBlock *R : Roots)
-          if (DT->dominates(R, User->getParent())) {
-            Root = R;
-            break;
-          }
-        if (!Root) {
+        // Find the handler on the path to this use without scanning every
+        // destination of a large switch.
+        auto *Node = DT->getNode(User->getParent());
+        if (!Node || !DT->dominates(Dispatch, Node)) {
+          Valid = false;
+          break;
+        }
+        while (Node->getIDom() != Dispatch)
+          Node = Node->getIDom();
+        BasicBlock *Root = Node->getBlock();
+        if (Loops->getLoopDepth(Root) > Depth ||
+            Root->getFirstInsertionPt() == Root->end()) {
           Valid = false;
           break;
         }

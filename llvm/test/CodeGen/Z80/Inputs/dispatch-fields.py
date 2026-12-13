@@ -13,6 +13,37 @@ spec.loader.exec_module(x)
 llc, source, directory = sys.argv[1:]
 directory = Path(directory)
 directory.mkdir(exist_ok=True)
+
+
+def has_case(size, value):
+    # Only the dense switch reaches its default exclusively through the guard.
+    return value < size - 128 and (size == 254 or value % 11 != 0)
+
+
+def large_switch(size):
+    cases = []
+    for value in range(-128, size - 128):
+        if has_case(size, value):
+            cases.append(f'    i8 {value}, label %case{value % 19}')
+    handlers = [f'case{i}: ret i8 {i}' for i in range(2, 19)]
+    return '\n'.join([
+        f'define i8 @large{size}(i8 %x) minsize optsize {{',
+        '  %field = and i8 %x, 7',
+        '  switch i8 %x, label %default [', *cases, '  ]',
+        'case0: %a = add i8 %x, %field',
+        '  ret i8 %a',
+        'case1: %b = xor i8 %x, %field',
+        '  ret i8 %b',
+        *handlers,
+        'default: ret i8 253',
+        '}', ''])
+
+
+module = directory / 'dispatch.ll'
+sizes = (252, 253, 254, 255)
+module.write_text(Path(source).read_text() + '\n' +
+                  ''.join(large_switch(size) for size in sizes))
+source = str(module)
 checks = 0
 for allocator in ('z80', 'greedy'):
     for bank in (False, True):
@@ -30,6 +61,10 @@ for allocator in ('z80', 'greedy'):
                 branch = ir.read_text().split('@branch_dispatch(', 1)[1]
                 entry = branch.split('br i1', 1)[0]
                 assert ('lshr i8' in entry) != enabled
+                for size in sizes:
+                    large = ir.read_text().split(f'@large{size}(', 1)[1]
+                    entry = large.split('switch i8', 1)[0]
+                    assert ('and i8' in entry) != enabled
             assembly = out.read_text()
             tables = {}
             for line in assembly.splitlines():
@@ -44,12 +79,30 @@ for allocator in ('z80', 'greedy'):
             body = re.sub(r'(\bld\s+\w+,\s*)(\.LJTI\d+_\d+)',
                           lambda m: m[1]+str(addresses[m[2]]), body)
             program = x.Program(body)
-            for command in range(256):
+
+            def new_cpu(command):
                 cpu = x.CPU(random.Random(command))
                 for name, entries in tables.items():
                     for i, target in enumerate(entries):
                         at = addresses[name] + i * 2
                         cpu.mem[at:at+2] = program.labels[target].to_bytes(2, 'little')
+                return cpu
+
+            for command in range(256):
+                for size in sizes:
+                    cpu = new_cpu(command)
+                    cpu.put('e', command)
+                    cpu.run(program, entry=f'large{size}')
+                    value = command if command < 128 else command - 256
+                    dest = value % 19
+                    expected = (253 if not has_case(size, value)
+                                else command + (command & 7) if dest == 0
+                                else command ^ (command & 7) if dest == 1
+                                else dest) & 255
+                    assert cpu.get('a') == expected, (
+                        allocator, bank, enabled, command, size, cpu.get('a'), expected)
+                    checks += 1
+                cpu = new_cpu(command)
                 cpu.put('e', command)
                 sp, ix = cpu.sp, cpu.get('ix')
                 cpu.run(program, entry='dispatch')
