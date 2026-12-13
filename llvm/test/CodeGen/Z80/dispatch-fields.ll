@@ -83,8 +83,10 @@ d:
 ; CHECK: [[BIT:%.*]] = and i8 %command, 16
 ; CHECK-NEXT: icmp ne i8 [[BIT]], 0
 ; CHECK: triple:
-; CHECK: [[GROUP:%.*]] = lshr i8 %command, 4
-; CHECK-NEXT: icmp eq i8 [[GROUP]], 9
+; CHECK: [[GROUP:%.*]] = and i8 %command, -16
+; CHECK-NEXT: icmp eq i8 [[GROUP]], -112
+; CHECK: [[UPPER:%.*]] = and i8 %command, 32
+; CHECK-NEXT: icmp ne i8 [[UPPER]], 0
 define i8 @split(i8 %command) minsize optsize {
 entry:
   %group = lshr i8 %command, 4
@@ -101,7 +103,9 @@ pair:
   ret i8 %p
 triple:
   %nine = icmp eq i8 %group, 9
-  %t = select i1 %nine, i8 %command, i8 2
+  %eleven = icmp eq i8 %group, 11
+  %rest = select i1 %eleven, i8 3, i8 2
+  %t = select i1 %nine, i8 %command, i8 %rest
   ret i8 %t
 other:
   ret i8 0

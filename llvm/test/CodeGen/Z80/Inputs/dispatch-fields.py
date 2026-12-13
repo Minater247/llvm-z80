@@ -79,7 +79,7 @@ for allocator in ('z80', 'greedy'):
                 cpu.run(program, entry='split')
                 group = command >> 4
                 expected = (command if group in (5, 9) else 1 if group == 4
-                            else 2 if group in (8, 11) else 0)
+                            else 2 if group == 8 else 3 if group == 11 else 0)
                 assert cpu.get('a') == expected, (
                     allocator, bank, enabled, command, 'split')
                 checks += 1

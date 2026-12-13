@@ -49,7 +49,7 @@ public:
 // A handler reached only by explicit cases may need just one bit of the
 // original byte to identify a case. Every other incoming case must differ
 // from the tested value at that bit.
-static bool testCaseBit(SwitchInst &Switch, BasicBlock *Root, ICmpInst &Cmp) {
+static bool simplifyCaseTest(SwitchInst &Switch, BasicBlock *Root, ICmpInst &Cmp) {
   auto *Shift = dyn_cast<BinaryOperator>(Switch.getCondition());
   auto *Case = dyn_cast<ConstantInt>(Cmp.getOperand(1));
   if (!Case || !Cmp.isEquality() || Cmp.getOperand(0) != Shift || !Shift ||
@@ -70,15 +70,19 @@ static bool testCaseBit(SwitchInst &Switch, BasicBlock *Root, ICmpInst &Cmp) {
     else
       Bits &= Entry.getCaseValue()->getZExtValue() ^ Case->getZExtValue();
   }
-  if (!Found || !Bits || Bits == 255)
+  if (!Found || Bits == 255)
     return false;
-  unsigned Mask = (Bits & -Bits) << Amount->getZExtValue();
-  if (Mask > 255)
+  // If no single bit identifies the case, compare the whole field in
+  // place. One mask costs less than two or more single-bit shifts.
+  unsigned ShiftBy = Amount->getZExtValue();
+  unsigned Mask = Bits ? (Bits & -Bits) << ShiftBy : (255 << ShiftBy) & 255;
+  unsigned Value = Case->getZExtValue() << ShiftBy;
+  if (Value > 255 || Mask > 255 || (!Bits && ShiftBy < 2))
     return false;
   IRBuilder<> B(&Cmp);
   Cmp.setOperand(0, B.CreateAnd(Shift->getOperand(0), Mask));
-  Cmp.setOperand(1, B.getInt8(0));
-  if ((Case->getZExtValue() << Amount->getZExtValue()) & Mask)
+  Cmp.setOperand(1, B.getInt8(Bits ? 0 : Value));
+  if (Bits && (Value & Mask))
     Cmp.setPredicate(Cmp.getInversePredicate());
   Cmp.setSameSign(false);
   return true;
@@ -184,10 +188,15 @@ bool Z80PrepareDispatch::runOnFunction(Function &F) {
         continue;
       RemainingClones -= Clones;
       for (auto &[Root, Users] : Uses) {
-        if (Switch && Switch->getCondition() == I && Users.size() == 1)
-          if (auto *Cmp = dyn_cast<ICmpInst>(Users.front()->getUser()))
-            if (testCaseBit(*Switch, Root, *Cmp))
-              continue;
+        // More tests can amortize a shared extraction across the handler.
+        if (Switch && Switch->getCondition() == I && Users.size() <= 2) {
+          llvm::erase_if(Users, [Switch, Handler = Root](Use *U) {
+            auto *Cmp = dyn_cast<ICmpInst>(U->getUser());
+            return Cmp && simplifyCaseTest(*Switch, Handler, *Cmp);
+          });
+          if (Users.empty())
+            continue;
+        }
         Value *V = Input;
         auto Insert = Root->getFirstInsertionPt();
         for (Instruction *Part : llvm::reverse(Chain)) {
