@@ -312,12 +312,14 @@ void Z80PassConfig::addPreEmitPass() {
   TargetPassConfig::addPreEmitPass();
   addPass(createZ80DanglingRegPass());
   addPass(createZ80ExIncOptPass());
-  addPass(createZ80BankRegionAllocator());
-  addPass(createZ80LateCopyPropagation());
 }
 
 void Z80PassConfig::addPreEmitPass2() {
   TargetPassConfig::addPreEmitPass2();
+  // IPRA needs the logical register definitions. Expanding a bank region
+  // introduces paired EXX instructions that define even the untouched pairs.
+  addPass(createZ80BankRegionAllocator());
+  addPass(createZ80LateCopyPropagation());
   addPass(createZ80StackStream());
   addPass(createZ80BranchSelectorPass());
 }

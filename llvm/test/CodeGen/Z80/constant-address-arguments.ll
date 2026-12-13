@@ -1,8 +1,13 @@
 ; RUN: %python %S/Inputs/constant-address-arguments.py llc %s %t.dir
+; RUN: llc -mattr=+alternate-regs -verify-machineinstrs -print-regusage %s -o %t.s 2>&1 | FileCheck %s --check-prefix=MASK
 ;
 ; Repeated internal device calls share their port addresses while memory
 ; barriers keep the cursor synchronized. The polling wrapper preserves the
 ; same hardware access order and both address arguments on its return.
+; The paired exchanges leave the primary pairs and both address pairs intact.
+; Only the alternate cursor pair changes.
+; MASK-DAG: {{^}}device Clobbered Registers: $a $af $bc_alt $b_alt $c_alt $f $sps $ubc_alt {{$}}
+; MASK-DAG: {{^}}poll Clobbered Registers: $a $af $bc_alt $b_alt $c_alt $f $sps $ubc_alt {{$}}
 target triple = "z80"
 
 define internal fastcc void @device() nounwind {
