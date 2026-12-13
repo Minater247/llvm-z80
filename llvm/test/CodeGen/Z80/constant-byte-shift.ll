@@ -119,6 +119,11 @@ define i8 @ashr7(i8 %x) nounwind {
 }
 
 ; Keep the original byte and a second operand alive across accumulator shifts.
+; CHECK-LABEL: live_shifts:
+; CHECK-COUNT-4: rlca
+; CHECK: and{{[ \t]+}}15
+; CHECK-COUNT-3: rlca
+; CHECK-NEXT: and{{[ \t]+}}7
 define i8 @live_shifts(i8 %x, i8 %y) nounwind {
   %low = lshr i8 %x, 4
   %high = lshr i8 %y, 5

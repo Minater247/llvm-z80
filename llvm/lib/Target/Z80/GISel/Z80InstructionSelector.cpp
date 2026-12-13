@@ -3776,50 +3776,27 @@ bool Z80InstructionSelector::selectShift(MachineInstr &I,
     }
   }
 
-  if (Ty == LLT::scalar(8) && Opc == TargetOpcode::G_LSHR &&
-      Amt->Value == 4 && !ShareShorterShift) {
-    // Four accumulator rotates and a mask cost 23 T-states, compared with 32
-    // for four register shifts. Shared shorter shifts keep their register
-    // chains. Four-bit left shifts can use ADD A,A without a mask.
+  if (Ty == LLT::scalar(8) &&
+      (Opc == TargetOpcode::G_SHL || Opc == TargetOpcode::G_LSHR) &&
+      Amt->Value.ult(8) &&
+      (Amt->Value.uge(5) || (Opc == TargetOpcode::G_LSHR && Amt->Value == 4 &&
+                             !ShareShorterShift))) {
+    // The final mask requires A. Rotating there saves a prefix on each
+    // instruction and lets the input stay in its register across other uses.
+    // Four left shifts can use ADD A,A without a mask.
     if (!RBI.constrainGenericRegister(SrcReg, Z80::R8RegClass, MRI))
       return false;
     MachineIRBuilder MIB(I);
+    unsigned Count = Amt->Value.getZExtValue();
+    bool Left = Opc == TargetOpcode::G_SHL;
     MIB.buildCopy(Z80::A, SrcReg);
-    for (unsigned N = 0; N != 4; ++N)
-      MIB.buildInstr(Z80::RLCA);
-    MIB.buildInstr(Z80::AND8ai, {}, {int64_t(15)});
+    for (unsigned N = Count; N < 8; ++N)
+      MIB.buildInstr(Left ? Z80::RRCA : Z80::RLCA);
+    int64_t Mask = Left ? (0xff << Count) & 0xff : 0xff >> Count;
+    MIB.buildInstr(Z80::AND8ai, {}, {Mask});
     MIB.buildCopy(DstReg, Register(Z80::A));
     I.eraseFromParent();
     return RBI.constrainGenericRegister(DstReg, Z80::R8RegClass, MRI);
-  }
-
-  if (Ty == LLT::scalar(8) &&
-      (Opc == TargetOpcode::G_SHL || Opc == TargetOpcode::G_LSHR) &&
-      Amt->Value.uge(5) && Amt->Value.ult(8)) {
-    // Rotate in the opposite direction, then clear the wrapped bits. Keeping
-    // the generic shift through legalization lets the combiner fold known
-    // zeros and share smaller shifts before this expansion introduces flags.
-    MachineIRBuilder MIB(I);
-    unsigned Count = Amt->Value.getZExtValue();
-    Register Rotated = SrcReg;
-    for (unsigned N = Count; N < 8; ++N) {
-      auto Rotate =
-          MIB.buildInstr(Opc == TargetOpcode::G_SHL ? Z80::RRC8g : Z80::RLC8g,
-                         {Ty}, {Rotated});
-      constrainSelectedInstRegOperands(*Rotate, TII, TRI, RBI);
-      Rotated = Rotate.getReg(0);
-    }
-    MIB.buildCopy(Z80::A, Rotated);
-    auto Mask = MIB.buildInstr(
-        Z80::AND8ai, {},
-        {int64_t(Opc == TargetOpcode::G_SHL ? (0xff << Count) & 0xff
-                                            : 0xff >> Count)});
-    MIB.buildCopy(DstReg, Register(Z80::A));
-    I.eraseFromParent();
-    constrainSelectedInstRegOperands(*Mask, TII, TRI, RBI);
-    if (!RBI.constrainGenericRegister(DstReg, Z80::R8RegClass, MRI))
-      return false;
-    return true;
   }
 
   if (Opc == TargetOpcode::G_LSHR && Ty == LLT::scalar(16) && Amt->Value == 8) {
