@@ -121,6 +121,52 @@ shareAbsoluteByteAddresses(MachineFunction &MF,
   return Changed;
 }
 
+// Only HL can store an immediate through a primary register pair. With
+// the first address in HL', the second byte can stay in A through both
+// stores and one pair of bank exchanges pays for both accesses.
+static bool foldBankStoreImmediate(MachineInstr &Store, MachineInstr &Second,
+                                   Register Pointer) {
+  auto &MBB = *Store.getParent();
+  auto &MF = *MBB.getParent();
+  auto &MRI = MF.getRegInfo();
+  auto *Def = MRI.getUniqueVRegDef(Pointer);
+  if (!Def || Def->getOpcode() != Z80::BANK_KNOWN16 ||
+      Def->getOperand(1).getReg() != Z80::HL_ALT)
+    return false;
+  auto I = Store.getIterator();
+  if (I == MBB.instr_begin())
+    return false;
+  auto &Next = *std::next(I);
+  if (!Next.isFullCopy() || Next.getOperand(0).getReg() != Z80::A ||
+      Next.getNumOperands() != 2 || Next.getOperand(1).getReg() == Z80::A ||
+      Next.isBundled() || std::next(I, 2) != Second.getIterator())
+    return false;
+  auto &Load = *std::prev(I);
+  if (!Load.isFullCopy() || Load.getOperand(0).getReg() != Z80::A ||
+      Load.getNumOperands() != 2 || Load.isBundled() ||
+      Load.getOperand(1).isUndef() || !Load.getOperand(1).getReg().isVirtual())
+    return false;
+  auto *Value = MRI.getUniqueVRegDef(Load.getOperand(1).getReg());
+  if (!Value || Value->getOpcode() != Z80::LD8ri ||
+      Value->getOperand(0).getSubReg() || !Value->getOperand(1).isImm() ||
+      Value->getNumOperands() != 2 || Value->isBundled() ||
+      !MRI.constrainRegClass(Pointer, &Z80::A16RegClass))
+    return false;
+  BuildMI(MBB, Store.getIterator(), Store.getDebugLoc(),
+          MF.getSubtarget().getInstrInfo()->get(Z80::LD8pi))
+      .addReg(Pointer)
+      .addImm(Value->getOperand(1).getImm())
+      .cloneMemRefs(Store)
+      .setMIFlags(Store.getFlags());
+  Load.eraseFromParent();
+  Store.eraseFromParent();
+  if (MRI.use_nodbg_empty(Value->getOperand(0).getReg())) {
+    MRI.markUsesInDebugValueAsUndef(Value->getOperand(0).getReg());
+    Value->eraseFromParent();
+  }
+  return true;
+}
+
 // A caller can reuse constant pointers that it supplies in preserved bank
 // registers. Group nearby accesses so the savings repay both bank exchanges.
 static bool
@@ -129,16 +175,20 @@ reuseBankAddressArguments(MachineFunction &MF,
   auto &MRI = MF.getRegInfo();
   DenseMap<int64_t, Register> Pointers;
   for (auto &MI : MF.front()) {
-    if (MI.getOpcode() != Z80::LD16ri || !MI.getOperand(1).isImm())
+    bool Incoming = MI.getOpcode() == Z80::BANK_KNOWN16;
+    if (!Incoming && MI.getOpcode() != Z80::LD16ri)
       continue;
     Register R = MI.getOperand(0).getReg();
-    if (!R.isVirtual() || !MRI.hasOneDef(R) || MI.getOperand(0).getSubReg())
+    const auto &Value = MI.getOperand(Incoming ? 2 : 1);
+    if (!R.isVirtual() || !MRI.hasOneDef(R) || MI.getOperand(0).getSubReg() ||
+        !Value.isImm())
       continue;
-    if (llvm::any_of(MRI.use_nodbg_instructions(R), [&](const auto &Use) {
+    if (Incoming ||
+        llvm::any_of(MRI.use_nodbg_instructions(R), [](const auto &Use) {
           return Use.isFullCopy() &&
                  Z80::ALT16RegClass.contains(Use.getOperand(0).getReg());
         }))
-      Pointers.try_emplace(MI.getOperand(1).getImm(), R);
+      Pointers.try_emplace(Value.getImm(), R);
   }
   if (Pointers.empty())
     return false;
@@ -148,7 +198,17 @@ reuseBankAddressArguments(MachineFunction &MF,
       continue;
     SmallVector<MachineInstr *, 8> Group;
     auto Flush = [&] {
-      if (Group.size() >= 3) {
+      bool Share = Group.size() >= 3;
+      if (Group.size() == 2 && Group[0]->getOpcode() == Z80::LD8ma &&
+          Group[1]->getOpcode() == Z80::LD8ma) {
+        Register First = Pointers.lookup(Group[0]->getOperand(0).getImm());
+        if (foldBankStoreImmediate(*Group[0], *Group[1], First)) {
+          Extended.insert(First);
+          Group.erase(Group.begin());
+          Share = true;
+        }
+      }
+      if (Share) {
         Regions.insert(&MBB);
         for (auto *MI : Group) {
           Register P = Pointers.lookup(MI->getOperand(0).getImm());
@@ -171,8 +231,10 @@ reuseBankAddressArguments(MachineFunction &MF,
     }
     Flush();
   }
-  for (Register R : Extended)
+  for (Register R : Extended) {
+    MRI.getUniqueVRegDef(R)->getOperand(0).setIsDead(false);
     MRI.clearKillFlags(R);
+  }
   return !Extended.empty();
 }
 
@@ -398,7 +460,9 @@ static bool selectBankInstructions(MachineFunction &MF) {
             // live ranges for preserving them rather than merely promising
             // preservation in a register mask.
             if (MF.getFunction().hasFnAttribute("z80-address-arguments")) {
+              MI.getOperand(0).setIsDead(false);
               Register Address = MI.getOperand(0).getReg();
+              MRI.clearKillFlags(Address);
               for (auto &Block : MF)
                 for (auto &Ret : Block)
                   if (Ret.isReturn()) {
