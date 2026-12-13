@@ -13,7 +13,7 @@ namespace llvm {
 class MachineFunction;
 
 namespace Z80 {
-enum class JumpTableLayout { Words, Split, AlignedSplit };
+enum class JumpTableLayout { Words, Split, RelaxableSplit, AlignedSplit };
 
 /// Return the layout shared by the dispatch sequence and the table emitter.
 JumpTableLayout getJumpTableLayout(const MachineFunction &MF, unsigned Index);

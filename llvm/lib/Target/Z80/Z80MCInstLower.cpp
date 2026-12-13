@@ -118,6 +118,51 @@ void Z80MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
 
 void Z80AsmPrinter::emitInstruction(const MachineInstr *MI) {
   unsigned Opc = MI->getOpcode();
+  if (Opc == Z80::JP16_TABLE || Opc == Z80::JP16_TABLE_LOW) {
+    bool InPlace = Opc == Z80::JP16_TABLE_LOW;
+    // The relocation covers the table address in the LD HL instruction.
+    // The linker can replace the sequence through JP (HL) in place because
+    // the scratch pair and flags have no uses outside the pseudo.
+    auto *Start = OutContext.createTempSymbol();
+    OutStreamer->emitLabel(Start);
+    auto *Offset = MCBinaryExpr::createAdd(
+        MCSymbolRefExpr::create(Start, OutContext),
+        MCConstantExpr::create(InPlace ? 3 : 2, OutContext), OutContext);
+    auto *Table = GetJTISymbol(MI->getOperand(2).getIndex());
+    OutStreamer->emitRelocDirective(*Offset, "R_Z80_JT16",
+                                    MCSymbolRefExpr::create(Table, OutContext));
+    auto Emit = [&](unsigned Code, std::initializer_list<MCOperand> Ops) {
+      MCInst Inst;
+      Inst.setOpcode(Code);
+      for (const auto &Op : Ops)
+        Inst.addOperand(Op);
+      EmitToStreamer(*OutStreamer, Inst);
+    };
+    auto Reg = [](MCRegister R) { return MCOperand::createReg(R); };
+    const auto &TRI = *getSubtarget().getRegisterInfo();
+    Register Pair = MI->getOperand(0).getReg();
+    if (InPlace)
+      Pair = Pair == Z80::B ? Z80::BC : Z80::DE;
+    auto HL = Reg(Z80::HL);
+    auto H = Reg(Z80::H);
+    auto A = Reg(Z80::A);
+    auto High = Reg(TRI.getSubReg(Pair, Z80::sub_high));
+    if (InPlace)
+      Emit(Z80::LD8ri, {High, MCOperand::createImm(0)});
+    else
+      Emit(Z80::LD8gg, {Reg(TRI.getSubReg(Pair, Z80::sub_low)),
+                        Reg(MI->getOperand(1).getReg())});
+    Emit(Z80::LD16ri, {HL, MCOperand::createImm(0)});
+    if (!InPlace)
+      Emit(Z80::LD8ri, {High, MCOperand::createImm(0)});
+    Emit(Z80::ADD16ao, {HL, HL, Reg(Pair)});
+    Emit(Z80::LD8ap, {A, HL});
+    Emit(Z80::INC8r, {H, H});
+    Emit(Z80::LD8gp, {H, HL});
+    Emit(Z80::LD8gg, {Reg(Z80::L), A});
+    Emit(Z80::JP16r, {HL});
+    return;
+  }
   if (Opc == Z80::BANK_PUSH16 || Opc == Z80::BANK_POP16 ||
       Opc == Z80::BANK_PUSH24 || Opc == Z80::BANK_POP24) {
     bool Push = Opc == Z80::BANK_PUSH16 || Opc == Z80::BANK_PUSH24;

@@ -443,6 +443,11 @@ let isBranch = true, isTerminator = true in {
     def JP24 : I24i<  NoPre, 0xC3, "jp", "\t$tgt", "",
                     (outs), (ins jmptarget:$tgt)>;
     let isIndirectBranch = true in {
+      let Defs = [HL, A, F], mayLoad = true, mayStore = false,
+          hasSideEffects = false in {
+        def JP16_TABLE : P<(outs O16:$scratch), (ins G8:$index, i16imm:$table)>;
+        def JP16_TABLE_LOW : P<(outs G8:$high), (ins G8:$index, i16imm:$table)>;
+      }
       def JP16r : I16<Idx0Pre, 0xE9, "jp", "\t($tgt)", "",
                       (outs), (ins A16:$tgt), [(brind A16:$tgt)]>;
       def JP24r : I24<Idx0Pre, 0xE9, "jp", "\t($tgt)", "",

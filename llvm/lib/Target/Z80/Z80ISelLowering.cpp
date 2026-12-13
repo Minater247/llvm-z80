@@ -115,10 +115,14 @@ Z80::JumpTableLayout Z80::getJumpTableLayout(const MachineFunction &MF,
   // A full byte domain puts the high bytes exactly one page above the
   // low bytes even when the table starts partway through a page. Alignment
   // eliminates the base addition but can cost up to 255 bytes of padding.
-  bool Align = AlignByteJumpTables.getNumOccurrences()
-                   ? AlignByteJumpTables.getValue()
-                   : !MF.getFunction().hasOptSize();
-  return Align ? JumpTableLayout::AlignedSplit : JumpTableLayout::Split;
+  if (AlignByteJumpTables.getNumOccurrences())
+    return AlignByteJumpTables ? JumpTableLayout::AlignedSplit
+                               : JumpTableLayout::Split;
+  if (!MF.getFunction().hasOptSize())
+    return JumpTableLayout::AlignedSplit;
+  if (MF.getTarget().getMCSubtargetInfo().hasFeature(Z80::FeatureRelax))
+    return JumpTableLayout::RelaxableSplit;
+  return JumpTableLayout::Split;
 }
 
 unsigned Z80TargetLowering::getJumpTableEncoding() const {

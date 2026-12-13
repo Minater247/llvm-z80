@@ -31,6 +31,8 @@ def FeatureIdxHalf : SubtargetFeature<"idxhalf", "HasIdxHalfRegs", "true",
 // This is an environment permission, not an instruction-set capability.
 def FeatureAlternateRegs : SubtargetFeature<"alternate-regs",
     "UseAlternateRegs", "true", "Allow compiler use of the alternate register bank">;
+def FeatureRelax : SubtargetFeature<"relax", "EnableRelax", "true",
+    "Allow the linker to relax jump table dispatches">;
 def FeatureWholeProgramInterruptABI : SubtargetFeature<"whole-program-interrupt-abi",
     "WholeProgramInterruptABI", "true",
     "Allow a private register convention between foreground and interrupt code">;

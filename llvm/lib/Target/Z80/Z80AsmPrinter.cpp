@@ -22,6 +22,7 @@
 #include "llvm/CodeGen/MachineJumpTableInfo.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
@@ -97,10 +98,16 @@ void Z80AsmPrinter::emitJumpTableInfo() {
     const auto &Entries = JT.MBBs;
     if (Entries.empty())
       continue;
-    OutStreamer->switchSection(TM.Options.EnableStaticDataPartitioning
-                                   ? TLOF.getSectionForJumpTable(F, TM, &JT)
-                                   : TLOF.getSectionForJumpTable(F, TM));
     auto Layout = Z80::getJumpTableLayout(*MF, Index);
+    // Separate input sections let the linker place each table independently.
+    if (Layout == Z80::JumpTableLayout::RelaxableSplit)
+      OutStreamer->switchSection(OutContext.getELFSection(
+          ".rodata.jumptable", ELF::SHT_PROGBITS, ELF::SHF_ALLOC, 0, "", false,
+          NextTableID++, nullptr));
+    else
+      OutStreamer->switchSection(TM.Options.EnableStaticDataPartitioning
+                                     ? TLOF.getSectionForJumpTable(F, TM, &JT)
+                                     : TLOF.getSectionForJumpTable(F, TM));
     emitAlignment(Layout == Z80::JumpTableLayout::AlignedSplit
                       ? Align(256)
                       : Align(Info->getEntryAlignment(MF->getDataLayout())));

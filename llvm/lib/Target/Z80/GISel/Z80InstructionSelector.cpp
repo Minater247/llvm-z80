@@ -4232,12 +4232,20 @@ bool Z80InstructionSelector::selectBrJT(MachineInstr &I,
 
   auto Layout = Z80::getJumpTableLayout(MF, I.getOperand(1).getIndex());
   unsigned AddressAdds = EntrySize;
-  if (Layout == Z80::JumpTableLayout::AlignedSplit) {
+  bool Relax = Layout == Z80::JumpTableLayout::RelaxableSplit;
+  if (Relax || Layout == Z80::JumpTableLayout::AlignedSplit) {
     Register Byte = IndexReg;
     if (MRI.getType(Byte) != LLT::scalar(8)) {
       Byte = createGenericVirtualRegister(MRI, LLT::scalar(8));
       if (!select(*MIB.buildTrunc(Byte, IndexReg)))
         return false;
+    }
+    if (Relax) {
+      auto Jump = MIB.buildInstr(Z80::JP16_TABLE, {LLT::scalar(16)}, {Byte})
+                      .add(I.getOperand(1));
+      constrainSelectedInstRegOperands(*Jump, TII, TRI, RBI);
+      I.eraseFromParent();
+      return true;
     }
     MIB.buildCopy(Z80::L, Byte);
     MIB.buildInstr(Z80::LD8ri, {Register(Z80::H)}, {}).add(I.getOperand(1));

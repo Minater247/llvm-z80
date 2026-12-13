@@ -1,10 +1,19 @@
 ; RUN: %python %S/Inputs/dispatch-fields.py llc %s %t.dir
+; RUN: llc -verify-machineinstrs -mattr=+relax %t.dir/dispatch.ll -o %t.relax.s
+; RUN: llvm-mc -triple=z80 -filetype=obj %t.relax.s -o %t.relax.o
+; RUN: llvm-readobj -r %t.relax.o | FileCheck %s --check-prefix=RELAX
+; RUN: llc -verify-machineinstrs -mattr=+relax -filetype=obj %t.dir/dispatch.ll -o %t.direct.o
+; RUN: llvm-readobj -r %t.direct.o | FileCheck %s --check-prefix=RELAX
 ; RUN: llc -verify-machineinstrs -filetype=obj %t.dir/dispatch.ll -o %t.o
 ; RUN: llvm-readobj -S -r %t.o | FileCheck %s --check-prefix=OBJ
 ; RUN: llvm-mc -triple=z80 -filetype=obj %t.dir/z80-False-True.s -o %t.mc.o
 ; RUN: llvm-readobj -S -r %t.mc.o | FileCheck %s --check-prefix=OBJ
 ; RUN: llc -run-pass=instruction-select -verify-machineinstrs %t.dir/byte.mir -o - | FileCheck %s --check-prefix=BYTE
 ; RUN: llc -run-pass=instruction-select -verify-machineinstrs -z80-align-byte-jump-tables %t.dir/byte.mir -o - | FileCheck %s --check-prefix=PAGE
+;
+; RELAX: R_Z80_JT16 .LJTI
+; RELAX-NOT: R_Z80_JT16
+; RELAX: R_Z80_BYTE1 .rodata.jumptable
 ;
 ; BYTE: ADD8ar $l
 ; BYTE: ADC8ar $h

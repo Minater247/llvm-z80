@@ -19,6 +19,7 @@ class Z80Subtarget;
 
 class LLVM_LIBRARY_VISIBILITY Z80AsmPrinter : public AsmPrinter {
   const Z80Subtarget *Subtarget;
+  unsigned NextTableID = 0;
 
 public:
   explicit Z80AsmPrinter(TargetMachine &TM,
