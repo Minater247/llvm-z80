@@ -1,0 +1,55 @@
+# RUN: llc -run-pass=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @preserved() { ret void }
+  define void @changed() { ret void }
+...
+---
+name: preserved
+tracksRegLiveness: true
+# CHECK-LABEL: name: preserved
+# CHECK: $c = COPY $d
+# CHECK: bb.1:
+# CHECK: liveins: {{.*}}$d
+# CHECK: bb.2:
+# CHECK-NOT: $d = COPY
+# CHECK: RET16
+body: |
+  bb.0:
+    liveins: $d, $hl
+    $c = COPY killed $d
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    liveins: $hl, $c
+    BIT8pb $hl, 1, implicit-def $f :: (volatile load (s8))
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.2:
+    liveins: $c
+    $d = COPY $c
+    RET16 implicit-def $sps, implicit $sps, implicit $c, implicit $d
+...
+---
+name: changed
+tracksRegLiveness: true
+# CHECK-LABEL: name: changed
+# CHECK: $d = COPY $c
+# CHECK: RET16
+body: |
+  bb.0:
+    liveins: $d, $hl
+    $c = COPY killed $d
+    JQ %bb.1
+  bb.1:
+    successors: %bb.1, %bb.2
+    liveins: $hl, $c
+    $c = LD8gp $hl :: (volatile load (s8))
+    BIT8gb $c, 1, implicit-def $f
+    JQCC %bb.1, 1, implicit $f
+    JQ %bb.2
+  bb.2:
+    liveins: $c
+    $d = COPY $c
+    RET16 implicit-def $sps, implicit $sps, implicit $c, implicit $d
+...

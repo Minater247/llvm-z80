@@ -473,6 +473,68 @@ static bool foldAccumulatorCopy(MachineInstr &Last,
   return true;
 }
 
+// The preheader can copy a loop-carried value to another byte while the
+// original register stays untouched through the inner loop. Keep both live
+// until the exit so the next update can use the original register directly.
+static bool reuseLoopInput(MachineBasicBlock &Loop,
+                           const TargetRegisterInfo &TRI) {
+  if (Loop.pred_size() != 2 || Loop.succ_size() != 2 ||
+      !Loop.isSuccessor(&Loop) || Loop.isEntryBlock() ||
+      Loop.hasAddressTaken() || Loop.isEHPad() ||
+      Loop.isInlineAsmBrIndirectTarget())
+    return false;
+  auto *Pre = *llvm::find_if(Loop.predecessors(),
+                             [&](auto *BB) { return BB != &Loop; });
+  auto *Exit =
+      *llvm::find_if(Loop.successors(), [&](auto *BB) { return BB != &Loop; });
+  if (Pre == Exit || Pre->succ_size() != 1 || Exit->pred_size() != 1 ||
+      Exit->isEntryBlock() || Exit->hasAddressTaken() || Exit->isEHPad() ||
+      Exit->isInlineAsmBrIndirectTarget())
+    return false;
+  auto End = Pre->getFirstTerminator();
+  if (End == Pre->begin() ||
+      (End != Pre->end() &&
+       (End->getOpcode() != Z80::JQ || End->isBundled() ||
+        End->getNumOperands() != 1 || std::next(End) != Pre->end())))
+    return false;
+  auto &Copy = *std::prev(End);
+  if (!Copy.isFullCopy() || Copy.isBundled() || Copy.getNumOperands() != 2 ||
+      Copy.getOperand(1).isUndef())
+    return false;
+  Register Src = Copy.getOperand(1).getReg(), Dst = Copy.getOperand(0).getReg();
+  if (Src == Dst || !Z80::G8RegClass.contains(Src, Dst))
+    return false;
+  auto Clobbers = [&](MachineInstr &MI) {
+    return MI.isCall() || MI.isInlineAsm() || MI.isBundled() ||
+           MI.modifiesRegister(Src, &TRI) || MI.modifiesRegister(Dst, &TRI);
+  };
+  if (llvm::any_of(Loop, Clobbers))
+    return false;
+  for (auto &MI : *Exit) {
+    if (MI.isTerminator())
+      return false;
+    if (MI.isFullCopy() && !MI.isBundled() && MI.getNumOperands() == 2 &&
+        MI.getOperand(0).getReg() == Src && MI.getOperand(1).getReg() == Dst &&
+        !MI.getOperand(1).isUndef()) {
+      Copy.getOperand(1).setIsKill(false);
+      for (auto &I : Loop)
+        I.clearRegisterKills(Src, &TRI);
+      for (auto &I : make_range(Exit->begin(), MachineBasicBlock::iterator(MI)))
+        I.clearRegisterKills(Src, &TRI);
+      for (auto *BB : {&Loop, Exit})
+        if (!BB->isLiveIn(Src)) {
+          BB->addLiveIn(Src);
+          BB->sortUniqueLiveIns();
+        }
+      MI.eraseFromParent();
+      return true;
+    }
+    if (Clobbers(MI))
+      return false;
+  }
+  return false;
+}
+
 bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
   bool changed = false;
 
@@ -508,6 +570,9 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
     }
   }
   changed |= reuseZ80SpillLoads(MF);
+  if (MF.getProperties().hasTracksLiveness())
+    for (auto &MBB : MF)
+      changed |= reuseLoopInput(MBB, TRI);
   // When both a primary pair and an index need the same bank value, load the
   // primary pair first. The bank transfer then saves an index prefix, while
   // the remaining primary-to-index copy has the same cost as the reverse.
