@@ -12,18 +12,22 @@
 //===----------------------------------------------------------------------===//
 
 #include "Z80TargetMachine.h"
+#include "GISel/Z80LegalizerInfo.h"
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "TargetInfo/Z80TargetInfo.h"
 #include "Z80.h"
 #include "Z80MachineFunctionInfo.h"
 #include "Z80Subtarget.h"
 #include "Z80TargetObjectFile.h"
+#include "Z80Timing.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/CallGraphSCCPass.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include "llvm/CodeGen/GlobalISel/CSEInfo.h"
 #include "llvm/CodeGen/GlobalISel/CallLowering.h"
@@ -213,6 +217,56 @@ public:
         (L->isInnermost() &&
          ((Count <= 4 && hasScaledBitIndex(L)) || isShortPageLoop(L, Count))))
       UP.OptSizeThreshold = std::max(UP.OptSizeThreshold, 192u);
+  }
+
+  InstructionCost getIntrinsicInstrCost(
+      const IntrinsicCostAttributes &ICA,
+      TargetTransformInfo::TargetCostKind Kind) const override {
+    using TTI = TargetTransformInfo;
+    auto Default = [&] { return BaseT::getIntrinsicInstrCost(ICA, Kind); };
+    if ((ICA.getID() != Intrinsic::memcpy &&
+         ICA.getID() != Intrinsic::memcpy_inline) ||
+        !ST->enableMachineScheduler() || ICA.getArgs().size() != 4 ||
+        (Kind != TTI::TCK_Latency && Kind != TTI::TCK_RecipThroughput))
+      return Default();
+    const auto &Args = ICA.getArgs();
+    auto *Len = Args[2];
+    if (Args[0]->getType()->getPointerAddressSpace() ||
+        Args[1]->getType()->getPointerAddressSpace() ||
+        !Len->getType()->isIntegerTy(16) ||
+        !PatternMatch::match(Args[3], PatternMatch::m_Zero()))
+      return Default();
+
+    Z80::Timing Time(*ST);
+    if (!Time.available())
+      return Default();
+    auto Cost = [](uint64_t Cycles) { return (Cycles + 2) / 4; };
+    if (auto *C = dyn_cast<ConstantInt>(Len)) {
+      uint64_t Count = C->getZExtValue();
+      if (Count == 1)
+        return Cost(Time.cycles(Z80::LD8ap) + Time.cycles(Z80::LD8pa));
+      if (Count <= Z80LegalizerInfo::MaxUnrolledCopy)
+        return Cost(Count * Time.cycles(Z80::LDI16));
+      // Loading the fixed count into BC takes ten T-states.
+      return Cost(10 + Time.repeat(Z80::LDIR16, Count));
+    }
+
+    // A bound gives a latency estimate without assuming a distribution
+    // of transfer sizes for throughput. A zero length bypasses LDIR.
+    if (Kind != TTI::TCK_Latency || !ICA.getInst())
+      return Default();
+    auto Range = computeConstantRangeIncludingKnownBits(
+        Len, false,
+        SimplifyQuery(ICA.getInst()->getDataLayout(), ICA.getInst()));
+    if (Range.isFullSet() || Range.isEmptySet())
+      return Default();
+    unsigned Count = Range.getUnsignedMax().getZExtValue();
+    // LD A,B and OR C test the count before the conditional jump.
+    unsigned Guard = Range.contains(APInt(16, 0))
+                         ? Time.cycles(Z80::LD8gg) + Time.cycles(Z80::OR8aa) +
+                               Time.conditional(Z80::JRCC, 0)
+                         : 0;
+    return Cost(Guard + Time.repeat(Z80::LDIR16, Count));
   }
 
   InstructionCost

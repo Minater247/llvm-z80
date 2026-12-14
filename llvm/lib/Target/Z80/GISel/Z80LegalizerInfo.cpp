@@ -1447,7 +1447,7 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
             MIRBuilder.buildCopy(DE, DstReg);
             MIRBuilder.buildCopy(HL, SrcReg);
             MachineInstr *LastTransfer = nullptr;
-            if (ConstLen->Value.ule(6)) {
+            if (ConstLen->Value.ule(MaxUnrolledCopy)) {
               unsigned count = ConstLen->Value.getZExtValue();
               while (count--) {
                 auto LDI = MIRBuilder.buildInstr(Is24Bit ? Z80::LDI24 : Z80::LDI16);

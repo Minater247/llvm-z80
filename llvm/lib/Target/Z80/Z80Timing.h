@@ -55,6 +55,14 @@ public:
     }
     return Skip + Taken * (cycles(Opcode) - Skip);
   }
+
+  /// Return the time for the number of iterations actually executed.
+  /// The final iteration falls through without rewinding the program counter.
+  uint64_t repeat(unsigned Opcode, uint64_t Iterations) const {
+    if (!Iterations)
+      return 0;
+    return (Iterations - 1) * cycles(Opcode) + cycles(LDI16);
+  }
 };
 
 } // namespace llvm::Z80

@@ -29,6 +29,8 @@ private:
   const Z80Subtarget &Subtarget;
 
 public:
+  static constexpr unsigned MaxUnrolledCopy = 6;
+
   Z80LegalizerInfo(const Z80Subtarget &STI, const Z80TargetMachine &TM);
 
   bool legalizeCustom(LegalizerHelper &Helper, MachineInstr &MI,
