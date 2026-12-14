@@ -1,0 +1,75 @@
+# RUN: llc -run-pass=z80-machine-early-opt -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  declare void @callee()
+  define void @frequent() { ret void }
+  define void @infrequent() { ret void }
+  define void @guarded_store() { ret void }
+...
+---
+name: frequent
+tracksRegLiveness: true
+selected: true
+# CHECK-LABEL: name: frequent
+# CHECK: CALL16CC @callee
+body: |
+  bb.0:
+    successors: %bb.1(0x70000000), %bb.2(0x10000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    successors: %bb.2
+    ADJCALLSTACKDOWN16 0, 0, 0, implicit-def $sps, implicit $sps
+    %0:r8 = LD8ri 42
+    $a = COPY %0
+    CALL16 @callee, csr_z80_c, implicit $sps, implicit $a
+    ADJCALLSTACKUP16 0, 0, implicit-def $sps, implicit $sps
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: infrequent
+tracksRegLiveness: true
+selected: true
+# CHECK-LABEL: name: infrequent
+# CHECK: CALL16 @callee
+body: |
+  bb.0:
+    successors: %bb.1(0x10000000), %bb.2(0x70000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    successors: %bb.2
+    ADJCALLSTACKDOWN16 0, 0, 0, implicit-def $sps, implicit $sps
+    %0:r8 = LD8ri 42
+    $a = COPY %0
+    CALL16 @callee, csr_z80_c, implicit $sps, implicit $a
+    ADJCALLSTACKUP16 0, 0, implicit-def $sps, implicit $sps
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: guarded_store
+tracksRegLiveness: true
+selected: true
+# CHECK-LABEL: name: guarded_store
+# CHECK: CALL16 @callee
+body: |
+  bb.0:
+    successors: %bb.1(0x70000000), %bb.2(0x10000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    successors: %bb.2
+    ADJCALLSTACKDOWN16 0, 0, 0, implicit-def $sps, implicit $sps
+    %0:r8 = LD8ri 42
+    $a = COPY %0
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    CALL16 @callee, csr_z80_c, implicit $sps, implicit $a
+    ADJCALLSTACKUP16 0, 0, implicit-def $sps, implicit $sps
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...

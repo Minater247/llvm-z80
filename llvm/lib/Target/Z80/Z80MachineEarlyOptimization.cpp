@@ -15,6 +15,7 @@
 #include "Z80.h"
 #include "Z80InstrInfo.h"
 #include "Z80Subtarget.h"
+#include "Z80Timing.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
@@ -260,70 +261,74 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
       Def->eraseFromParent();
     }
 
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  Z80::Timing Time(ST);
+  bool PriceCalls = ST.enableMachineScheduler() && Time.available() &&
+                    !MF.getFunction().hasOptSize();
+  auto CopyCost = [&](Register R) {
+    return TRI.getRegSizeInBits(R, MRI).getFixedValue() / 8 *
+           Time.cycles(Z80::LD8gg);
+  };
   for (MachineBasicBlock &MBB : MF) {
     MachineBasicBlock *TrueMBB = nullptr, *FalseMBB = nullptr;
     SmallVector<MachineOperand, 1> Cond;
     if (TII.analyzeBranch(MBB, TrueMBB, FalseMBB, Cond, false) || Cond.empty())
       continue;
     if (!FalseMBB)
-      FalseMBB = &*std::next(MBB.getIterator());
-    assert(TrueMBB && FalseMBB && "Expected to be nonnull");
-    for (int I = 0; I != 2; ++I) {
-      if (TrueMBB->succ_empty() && TrueMBB->isReturnBlock()) {
-        auto II = TrueMBB->begin();
-        while (II->isCopy() || II->isMetaInstruction())
-          ++II;
-        if (++II == TrueMBB->end()) {
-          // Unimplemented until FPE works.
-          //Changed = true;
-        }
-      }
-      if (TII.reverseBranchCondition(Cond))
-        break;
-      std::swap(TrueMBB, FalseMBB);
-    }
-    // Separate loop because we want to prefer the above optimization.
+      FalseMBB = MBB.getNextNode();
+    if (!TrueMBB || !FalseMBB || TrueMBB == FalseMBB || MBB.succ_size() != 2 ||
+        !MBB.isSuccessor(TrueMBB) || !MBB.isSuccessor(FalseMBB))
+      continue;
     for (int I = 0; I != 2; ++I) {
       if (TrueMBB->pred_size() == 1 && TrueMBB->succ_size() == 1 &&
           TrueMBB->isSuccessor(FalseMBB)) {
         MachineBasicBlock::iterator I = TrueMBB->begin();
         MachineBasicBlock::iterator E = TrueMBB->getFirstTerminator();
-        if (I != E && TII.isFrameSetup(*I) && TII.isFrameInstr(*--E) &&
-            I != E) {
-          unsigned Cost = 0;
+        if (I != E && TII.isFrameSetup(*I) &&
+            (--E)->getOpcode() == TII.getCallFrameDestroyOpcode() && I != E &&
+            !TII.getFrameTotalSize(*I) && !TII.getFrameSize(*E) &&
+            !TrueMBB->hasAddressTaken() && !TrueMBB->isEHPad()) {
+          unsigned Cost = 0, Setup = 0, Preload = 0;
           MachineInstr *CallMI = nullptr;
           struct Result {
-            Register PhysReg, TrueReg, FalseReg, ResReg;
+            Register PhysReg, TrueReg, FalseReg;
           };
           SmallVector<Result, 4> Results;
           while (++I != E) {
+            if (I->isDebugInstr())
+              continue;
             ++Cost;
             unsigned Opc = I->getOpcode();
-            if (Opc == Z80::CALL16 || Opc == Z80::CALL24) {
-              if (CallMI) {
-                CallMI = nullptr;
-                break;
-              }
-              CallMI = &*I;
-            }
-            if (TII.isFrameInstr(*I) ||
-                (!CallMI && I->modifiesRegister(Z80::F, &TRI))) {
+            if (I->isBundled()) {
               CallMI = nullptr;
               break;
             }
-            if (CallMI && Opc == TargetOpcode::COPY) {
-              Register DstReg = I->getOperand(0).getReg();
-              Register SrcReg = I->getOperand(1).getReg();
-              if (DstReg.isVirtual() && SrcReg.isPhysical()) {
-                if (Results.size() == 4) {
-                  CallMI = nullptr;
-                  break;
-                }
-                Result &Res = Results.emplace_back();
-                Res.TrueReg = DstReg;
-                Res.PhysReg = SrcReg;
-              }
+            if (!CallMI && (Opc == Z80::CALL16 || Opc == Z80::CALL24) &&
+                I->getNumOperands() >= 2 && I->getOperand(1).isRegMask()) {
+              CallMI = &*I;
+              continue;
             }
+            // The bypass path executes argument setup too. Only register
+            // moves that preserve the condition can run on both paths.
+            if (!CallMI) {
+              if ((!I->isCopy() && !I->isMoveImmediate()) ||
+                  I->modifiesRegister(Z80::F, &TRI))
+                break;
+              if (PriceCalls)
+                Setup += I->isCopy() ? CopyCost(I->getOperand(0).getReg())
+                                     : Time.cycles(*I);
+              continue;
+            }
+            if (!isPlainCopy(&*I) || !I->getOperand(0).getReg().isVirtual() ||
+                !I->getOperand(1).getReg().isPhysical()) {
+              CallMI = nullptr;
+              break;
+            }
+            Result &Res = Results.emplace_back();
+            Res.TrueReg = I->getOperand(0).getReg();
+            Res.PhysReg = I->getOperand(1).getReg();
+            if (PriceCalls)
+              Preload += CopyCost(Res.PhysReg);
           }
           for (I = FalseMBB->begin(), E = FalseMBB->end(); CallMI && I != E && I->isPHI();
                ++I) {
@@ -349,7 +354,6 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
               if (Res.FalseReg.isValid())
                 break;
               Res.FalseReg = FalseReg;
-              Res.ResReg = I->getOperand(0).getReg();
               Found = true;
               break;
             }
@@ -358,12 +362,24 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
           }
           if (CallMI) {
             for (Result &Res : Results) {
-                if (!Res.FalseReg.isValid() ||
+              if (!Res.FalseReg.isValid() ||
                   CallMI->readsRegister(Res.PhysReg, &TRI)) {
                 CallMI = nullptr;
                 break;
               }
             }
+          }
+          if (CallMI && PriceCalls) {
+            double P = Time.probability(MBB, *TrueMBB);
+            double Branch = Time.cycles(Z80::JP16CC);
+            if (Cond[0].getImm() <= Z80::LAST_SIMPLE_COND)
+              Branch = std::min(Branch, Time.conditional(Z80::JRCC, 1 - P));
+            // Predication adds argument moves on a skipped call and a
+            // fallback value on a taken call. The other moves are common.
+            double Extra = (1 - P) * Setup + P * Preload;
+            if (Time.conditional(Z80::CALL16CC, P) + Extra >=
+                Branch + P * Time.cycles(Z80::CALL16))
+              CallMI = nullptr;
           }
           if (CallMI && Cost < CondCallThreshold) {
             Register TempReg = MRI.createVirtualRegister(&Z80::F8RegClass);
@@ -414,7 +430,6 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
           return !Succ->empty() && Succ->front().isPHI();
         }) > 1)
       Candidates.push_back(&MBB);
-  const auto &ST = MF.getSubtarget<Z80Subtarget>();
   bool CheckCalls = MF.getFrameInfo().hasCalls() && MF.getRegInfo().isSSA() &&
                     ST.enableMachineScheduler();
   if (Candidates.empty() && !CheckCalls)
