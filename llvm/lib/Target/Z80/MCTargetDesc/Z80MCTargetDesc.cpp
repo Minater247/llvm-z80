@@ -23,6 +23,7 @@
 #include "llvm/MC/MCObjectWriter.h"
 #include "Z80TargetStreamer.h"
 #include "llvm/MC/MCDwarf.h"
+#include "llvm/MC/MCInstrAnalysis.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -177,6 +178,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeZ80TargetMC() {
 
     // Register the MC instruction info.
     TargetRegistry::RegisterMCInstrInfo(*T, createZ80MCInstrInfo);
+    RegisterMCInstrAnalysis<MCInstrAnalysis> Analysis(*T);
 
     // Register the MC register info.
     TargetRegistry::RegisterMCRegInfo(*T, createZ80MCRegisterInfo);

@@ -51,18 +51,6 @@ def Mode16Bit : SubtargetFeature<"16bit-mode", "In16BitMode", "true",
                                   "16-bit mode (z80)">;
 
 //===----------------------------------------------------------------------===//
-// Z80 processors supported
-//===----------------------------------------------------------------------===//
-
-let CompleteModel = 0 in def GenericModel : SchedMachineModel;
-class Proc<string Name, list<SubtargetFeature> Features>
-  : ProcessorModel<Name, GenericModel, Features>;
-def : Proc<"generic",     []>;
-def : Proc<"z80",         [FeatureUndoc, FeatureIdxHalf, FeatureSli]>;
-def : Proc<"z180",        [FeatureZ180]>;
-def : Proc<"ez80",        [FeatureZ180, FeatureEZ80, FeatureIdxHalf]>;
-
-//===----------------------------------------------------------------------===//
 // Register File Description
 //===----------------------------------------------------------------------===//
 
@@ -77,6 +65,20 @@ include "Z80InstrInfo.td"
 include "Z80Combine.td"
 
 def Z80InstrInfo : InstrInfo;
+
+//===----------------------------------------------------------------------===//
+// Z80 processors supported
+//===----------------------------------------------------------------------===//
+
+include "Z80Schedule.td"
+
+let CompleteModel = 0 in def GenericModel : SchedMachineModel;
+def : ProcessorModel<"generic", Z80Model, []>;
+def : ProcessorModel<"z80", Z80Model,
+                     [FeatureUndoc, FeatureIdxHalf, FeatureSli]>;
+def : ProcessorModel<"z180", GenericModel, [FeatureZ180]>;
+def : ProcessorModel<"ez80", GenericModel,
+                     [FeatureZ180, FeatureEZ80, FeatureIdxHalf]>;
 
 //===----------------------------------------------------------------------===//
 // Calling Conventions
