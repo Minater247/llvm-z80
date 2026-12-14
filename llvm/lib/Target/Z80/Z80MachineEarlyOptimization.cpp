@@ -69,7 +69,8 @@ static Register accumulatorResult(const MachineInstr *MI) {
   return Register();
 }
 
-static uint8_t getByteMask(Register R, MachineRegisterInfo &MRI) {
+static uint8_t getByteMask(Register R, MachineRegisterInfo &MRI,
+                           Register *Src = nullptr) {
   auto *Def = R ? MRI.getVRegDef(R) : nullptr;
   if (!accumulatorResult(Def))
     return 0xff;
@@ -77,7 +78,49 @@ static uint8_t getByteMask(Register R, MachineRegisterInfo &MRI) {
   if (!And || And->isBundled() || And->getOpcode() != Z80::AND8ai ||
       !And->getOperand(0).isImm())
     return 0xff;
+  if (Src)
+    *Src = accumulatorInput(And->getPrevNode());
   return And->getOperand(0).getImm();
+}
+
+// Both masks can be reconstructed from the same surviving byte. Combining
+// them at their use avoids carrying two partial values through a call.
+static bool foldMaskedMerge(MachineInstr &MI, MachineDominatorTree &DT,
+                            const Z80Subtarget &ST) {
+  if (MI.getOpcode() != Z80::OR8ar || MI.isBundled() ||
+      MI.getNumOperands() != 4 || MI.getOperand(0).getSubReg() ||
+      MI.getOperand(0).isUndef() ||
+      !MI.registerDefIsDead(Z80::F, ST.getRegisterInfo()))
+    return false;
+  auto *Input = MI.getPrevNode();
+  Register L = accumulatorInput(Input);
+  Register R = MI.getOperand(0).getReg();
+  if (!L || !R.isVirtual())
+    return false;
+  auto &MRI = MI.getMF()->getRegInfo();
+  auto *Left = MRI.getVRegDef(L);
+  auto *Right = MRI.getVRegDef(R);
+  if (!Left || !Right || Left->getParent() != Right->getParent() ||
+      Left->getParent() == MI.getParent())
+    return false;
+  Register Src, Other;
+  unsigned Mask = getByteMask(L, MRI, &Src) | getByteMask(R, MRI, &Other);
+  if (Mask == 255 || !Src || Src != Other ||
+      !llvm::any_of(MRI.use_nodbg_instructions(Src), [&](MachineInstr &Use) {
+        return !Use.isPHI() && DT.dominates(&MI, &Use);
+      }))
+    return false;
+  auto *Last = DT.dominates(Left, Right) ? Right : Left;
+  if (llvm::none_of(make_range(std::next(Last->getIterator()),
+                               Last->getParent()->instr_end()),
+                    [](const MachineInstr &I) { return I.isCall(); }))
+    return false;
+  Input->getOperand(1).setReg(Src);
+  MRI.clearKillFlags(Src);
+  MI.setDesc(ST.getInstrInfo()->get(Z80::AND8ai));
+  MI.getOperand(0).ChangeToImmediate(Mask);
+  MI.clearFlag(MachineInstr::Disjoint);
+  return true;
 }
 
 // When a packed byte survives a call, a bit it inherited from a masked
@@ -451,11 +494,15 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
     return Changed;
   MachineDominatorTree DomTree(MF);
   MachineLoopInfo Loops(DomTree);
-  if (CheckCalls)
+  if (CheckCalls) {
+    for (auto &MBB : MF)
+      for (auto &MI : MBB)
+        Changed |= foldMaskedMerge(MI, DomTree, ST);
     for (auto &MBB : MF) {
       Changed |= sinkAcrossCalls(MBB, DomTree, Loops, TRI);
       Changed |= reusePackedBit(MBB, DomTree, ST);
     }
+  }
   SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 16> Entries;
   for (auto *Entry : Candidates) {
     auto &MBB = *Entry;
