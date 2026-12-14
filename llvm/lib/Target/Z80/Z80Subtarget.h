@@ -100,6 +100,10 @@ public:
 	const Z80RegisterInfo *getRegisterInfo() const override {
 		return &getInstrInfo()->getRegisterInfo();
 	}
+	bool enableMachineScheduler() const override {
+		return is16Bit() && !hasZ180Ops() && !hasEZ80Ops();
+	}
+	bool enableJoinGlobalCopies() const override { return false; }
 	bool enableSubRegLiveness() const override { return true; }
 
 	/// ParseSubtargetFeatures - Parses features string setting specified

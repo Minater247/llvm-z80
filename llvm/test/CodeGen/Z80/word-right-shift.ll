@@ -14,16 +14,18 @@ target triple = "z80"
 
 define i16 @lshr1(i16 %x) {
 ; CHECK-LABEL: lshr1:
-; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK: srl h
+; CHECK-NEXT: ld l, e
+; CHECK-NEXT: rr l
   %r = lshr i16 %x, 1
   ret i16 %r
 }
 
 define i16 @lshr2(i16 %x) {
 ; CHECK-LABEL: lshr2:
-; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK: srl h
+; CHECK-NEXT: ld a, e
+; CHECK-NEXT: rr a
 ; CHECK: srl
 ; CHECK-NEXT: rr
   %r = lshr i16 %x, 2
@@ -32,8 +34,9 @@ define i16 @lshr2(i16 %x) {
 
 define i16 @lshr3(i16 %x) {
 ; CHECK-LABEL: lshr3:
-; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK: srl h
+; CHECK-NEXT: ld a, e
+; CHECK-NEXT: rr a
 ; CHECK: srl
 ; CHECK-NEXT: rr
 ; CHECK: srl
@@ -44,8 +47,9 @@ define i16 @lshr3(i16 %x) {
 
 define i16 @lshr4(i16 %x) {
 ; CHECK-LABEL: lshr4:
-; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK: srl h
+; CHECK-NEXT: ld a, e
+; CHECK-NEXT: rr a
 ; CHECK: srl
 ; CHECK-NEXT: rr
 ; CHECK: srl
@@ -78,16 +82,18 @@ define i16 @lshr15(i16 %x) {
 
 define i16 @ashr1(i16 %x) {
 ; CHECK-LABEL: ashr1:
-; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK: sra h
+; CHECK-NEXT: ld l, e
+; CHECK-NEXT: rr l
   %r = ashr i16 %x, 1
   ret i16 %r
 }
 
 define i16 @ashr2(i16 %x) {
 ; CHECK-LABEL: ashr2:
-; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK: sra h
+; CHECK-NEXT: ld a, e
+; CHECK-NEXT: rr a
 ; CHECK: sra
 ; CHECK-NEXT: rr
   %r = ashr i16 %x, 2
@@ -96,8 +102,9 @@ define i16 @ashr2(i16 %x) {
 
 define i16 @ashr3(i16 %x) {
 ; CHECK-LABEL: ashr3:
-; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK: sra h
+; CHECK-NEXT: ld a, e
+; CHECK-NEXT: rr a
 ; CHECK: sra
 ; CHECK-NEXT: rr
 ; CHECK: sra
@@ -108,8 +115,9 @@ define i16 @ashr3(i16 %x) {
 
 define i16 @ashr4(i16 %x) {
 ; CHECK-LABEL: ashr4:
-; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK: sra h
+; CHECK-NEXT: ld a, e
+; CHECK-NEXT: rr a
 ; CHECK: sra
 ; CHECK-NEXT: rr
 ; CHECK: sra

@@ -1313,6 +1313,13 @@ static Register createIfVirtual(Register Reg, MachineRegisterInfo &MRI) {
 bool Z80InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
                                        const MachineBasicBlock *MBB,
                                        const MachineFunction &MF) const {
+  // Keep register bank switches and interrupt boundaries in place. In
+  // particular, EI defers interrupts until the next instruction completes.
+  if (MI.isInlineAsm() || MI.getOpcode() == Z80::DI ||
+      MI.getOpcode() == Z80::EI || MI.getOpcode() == Z80::EXX16 ||
+      MI.getOpcode() == Z80::EXX24 || MI.getOpcode() == Z80::EXAF)
+    return true;
+
   // Import ABI inputs before computing addresses. An address addition
   // alongside two incoming byte pairs can occupy every legal source pair.
   // Spilling virtual values cannot release these fixed physical lifetimes.
