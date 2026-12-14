@@ -14,10 +14,12 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
 #include "Z80InstrInfo.h"
+#include "Z80Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineDominators.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
@@ -46,6 +48,89 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 } // end anonymous namespace
+
+static bool isPlainCopy(const MachineInstr *MI) {
+  return MI && MI->isFullCopy() && !MI->isBundled() &&
+         MI->getNumOperands() == 2 && !MI->getOperand(1).isUndef();
+}
+
+static Register accumulatorInput(const MachineInstr *MI) {
+  if (isPlainCopy(MI) && MI->getOperand(0).getReg() == Z80::A &&
+      MI->getOperand(1).getReg().isVirtual())
+    return MI->getOperand(1).getReg();
+  return Register();
+}
+
+static Register accumulatorResult(const MachineInstr *MI) {
+  if (isPlainCopy(MI) && MI->getOperand(1).getReg() == Z80::A &&
+      MI->getOperand(0).getReg().isVirtual())
+    return MI->getOperand(0).getReg();
+  return Register();
+}
+
+// Calls divide local scheduling regions. Delay a single-use accumulator
+// expression until its consumer when the input already spans that interval.
+static bool sinkAcrossCalls(MachineBasicBlock &MBB, MachineDominatorTree &DT,
+                            MachineLoopInfo &Loops,
+                            const TargetRegisterInfo &TRI) {
+  auto &MRI = MBB.getParent()->getRegInfo();
+  bool Changed = false;
+  bool SawCall = false;
+  SmallVector<MachineInstr *, 8> Candidates;
+  for (auto &MI : llvm::reverse(MBB)) {
+    SawCall |= MI.isCall();
+    if (SawCall && accumulatorResult(&MI))
+      Candidates.push_back(&MI);
+  }
+  for (auto *Out : Candidates) {
+    Register R = Out->getOperand(0).getReg();
+    if (!MRI.hasOneNonDBGUse(R))
+      continue;
+    auto *Op = Out->getPrevNode();
+    if (!Op || Op->isBundled() || Op->getNumOperands() != 4 ||
+        !Op->getOperand(0).isImm() || !Op->registerDefIsDead(Z80::F, &TRI))
+      continue;
+    switch (Op->getOpcode()) {
+    default:
+      continue;
+    case Z80::AND8ai:
+    case Z80::OR8ai:
+    case Z80::XOR8ai:
+    case Z80::ADD8ai:
+    case Z80::SUB8ai:
+      break;
+    }
+    auto *In = Op->getPrevNode();
+    Register Src = accumulatorInput(In);
+    if (!Src)
+      continue;
+    auto *Use = &*MRI.use_instr_nodbg_begin(R);
+    auto *Dst = Use->getParent();
+    if (Dst == &MBB || Dst->isEHPad() || Use->isPHI() || Use->isBundled() ||
+        Use->isTerminator() || Use->isCall() || Use->isInlineAsm() ||
+        !DT.dominates(&MBB, Dst) ||
+        Loops.getLoopFor(Dst) != Loops.getLoopFor(&MBB))
+      continue;
+    if (!llvm::any_of(MRI.use_nodbg_instructions(Src),
+                      [&](MachineInstr &Other) {
+                        return !Other.isPHI() && DT.dominates(Use, &Other);
+                      }))
+      continue;
+    auto End = std::next(MachineBasicBlock::iterator(Out));
+    if (MBB.computeRegisterLiveness(&TRI, Z80::A, End) !=
+            MachineBasicBlock::LQR_Dead ||
+        Dst->computeRegisterLiveness(&TRI, Z80::A, Use) !=
+            MachineBasicBlock::LQR_Dead ||
+        Dst->computeRegisterLiveness(&TRI, Z80::F, Use) !=
+            MachineBasicBlock::LQR_Dead)
+      continue;
+    MRI.markUsesInDebugValueAsUndef(R);
+    MRI.clearKillFlags(Src);
+    Dst->splice(Use, &MBB, In->getIterator(), End);
+    Changed = true;
+  }
+  return Changed;
+}
 
 bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
@@ -244,10 +329,16 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
           return !Succ->empty() && Succ->front().isPHI();
         }) > 1)
       Candidates.push_back(&MBB);
-  if (Candidates.empty())
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  bool CheckCalls = MF.getFrameInfo().hasCalls() && MF.getRegInfo().isSSA() &&
+                    ST.enableMachineScheduler();
+  if (Candidates.empty() && !CheckCalls)
     return Changed;
   MachineDominatorTree DomTree(MF);
   MachineLoopInfo Loops(DomTree);
+  if (CheckCalls)
+    for (auto &MBB : MF)
+      Changed |= sinkAcrossCalls(MBB, DomTree, Loops, TRI);
   SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 16> Entries;
   for (auto *Entry : Candidates) {
     auto &MBB = *Entry;

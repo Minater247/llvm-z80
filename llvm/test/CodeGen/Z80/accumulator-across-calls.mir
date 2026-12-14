@@ -1,0 +1,85 @@
+# RUN: llc -run-pass=z80-machine-early-opt -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  declare void @clobber()
+  define void @defer_result() nounwind { ret void }
+  define void @last_input_use() nounwind { ret void }
+  define void @live_flags() nounwind { ret void }
+...
+---
+name: defer_result
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: defer_result
+# CHECK: CALL16
+# CHECK: bb.1:
+# CHECK: $a = COPY %0
+# CHECK-NEXT: OR8ai 32
+# CHECK-NEXT: %1:g8 = COPY $a
+body: |
+  bb.0:
+    liveins: $a
+    %0:g8 = COPY $a
+    $a = COPY %0
+    OR8ai 32, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:g8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    JQ %bb.1
+  bb.1:
+    $b = COPY %1
+    $a = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $a, implicit $b
+...
+---
+name: last_input_use
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: last_input_use
+# CHECK: OR8ai 32
+# CHECK: CALL16
+# CHECK-NOT: OR8ai
+# CHECK: RET16
+body: |
+  bb.0:
+    liveins: $a
+    %0:g8 = COPY $a
+    $a = COPY %0
+    OR8ai 32, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:g8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    JQ %bb.1
+  bb.1:
+    $b = COPY %1
+    $a = LD8ri 1
+    RET16 implicit-def $sps, implicit $sps, implicit $a, implicit $b
+...
+---
+name: live_flags
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: live_flags
+# CHECK: OR8ai 32
+# CHECK: CALL16
+# CHECK-NOT: OR8ai
+# CHECK: RET16
+body: |
+  bb.0:
+    liveins: $a
+    %0:g8 = COPY $a
+    $a = COPY %0
+    OR8ai 32, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:g8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    JQ %bb.1
+  bb.1:
+    $a = LD8ri 1
+    OR8aa implicit-def $f, implicit $a
+    $b = COPY %1
+    $a = COPY %0
+    ADC8ai 1, implicit-def $a, implicit-def dead $f, implicit $a, implicit $f
+    RET16 implicit-def $sps, implicit $sps, implicit $a, implicit $b
+...
