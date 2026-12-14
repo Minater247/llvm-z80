@@ -15,6 +15,7 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
 #include "Z80Subtarget.h"
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -44,6 +45,21 @@ Z80InstrInfo::Z80InstrInfo(Z80Subtarget &STI)
                       (STI.is24Bit() ? Z80::ADJCALLSTACKUP24
                                      : Z80::ADJCALLSTACKUP16)),
       Subtarget(STI), RI(STI.getTargetTriple(), STI) {
+}
+
+unsigned Z80InstrInfo::getTailMergeSize(const MachineFunction &MF) const {
+  if (!Subtarget.is16Bit() || Subtarget.hasEZ80Ops() || !MF.getJumpTableInfo())
+    return TargetInstrInfo::getTailMergeSize(MF);
+
+  // Sharing short tails in a dispatch loop can add a jump on every trip.
+  // A JP costs three bytes and ten cycles. Require four single-byte
+  // instructions to cover it, plus the branch counted by BranchFolding.
+  for (auto I = scc_begin(&MF); !I.isAtEnd(); ++I)
+    if (I.hasCycle() && llvm::any_of(*I, [](const MachineBasicBlock *BB) {
+          return !BB->empty() && BB->back().isIndirectBranch();
+        }))
+      return 5;
+  return TargetInstrInfo::getTailMergeSize(MF);
 }
 
 int Z80InstrInfo::getSPAdjust(const MachineInstr &MI) const {

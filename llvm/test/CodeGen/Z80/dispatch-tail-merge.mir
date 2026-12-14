@@ -1,0 +1,84 @@
+# RUN: llc -run-pass=branch-folder -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -run-pass=branch-folder -tail-merge-size=3 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=MERGE
+
+# CHECK-LABEL: name: stream
+# CHECK: LD8pg $hl, $a
+# CHECK: LD8pg $hl, $a
+# CHECK-LABEL: name: once
+# CHECK: LD8pg $hl, $a
+# CHECK-NOT: LD8pg
+
+# MERGE-LABEL: name: stream
+# MERGE: LD8pg $hl, $a
+# MERGE-NOT: LD8pg
+# MERGE-LABEL: name: once
+
+--- |
+  target triple = "z80"
+  define void @stream() minsize optsize { ret void }
+  define void @once() minsize optsize { ret void }
+...
+---
+name: stream
+tracksRegLiveness: true
+jumpTable:
+  kind: block-address
+  entries:
+    - id: 0
+      blocks: [ '%bb.2', '%bb.3' ]
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $hl
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $hl
+    JP16r $hl
+  bb.2:
+    successors: %bb.1
+    liveins: $hl
+    $a = LD8ri 5
+    $a = INC8r $a, implicit-def $f
+    LD8pg $hl, $a :: (volatile store (s8))
+    $l = INC8r $l, implicit-def $f
+    JQ %bb.1
+  bb.3:
+    successors: %bb.1
+    liveins: $hl
+    $a = LD8ri 6
+    $a = INC8r $a, implicit-def $f
+    LD8pg $hl, $a :: (volatile store (s8))
+    $l = INC8r $l, implicit-def $f
+    JQ %bb.1
+...
+---
+name: once
+tracksRegLiveness: true
+jumpTable:
+  kind: block-address
+  entries:
+    - id: 0
+      blocks: [ '%bb.2', '%bb.3' ]
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $hl
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $hl
+    JP16r $hl
+  bb.2:
+    liveins: $hl
+    $a = LD8ri 5
+    $a = INC8r $a, implicit-def $f
+    LD8pg $hl, $a :: (volatile store (s8))
+    $l = INC8r $l, implicit-def $f
+    RET16 implicit-def $sps, implicit $sps
+  bb.3:
+    liveins: $hl
+    $a = LD8ri 6
+    $a = INC8r $a, implicit-def $f
+    LD8pg $hl, $a :: (volatile store (s8))
+    $l = INC8r $l, implicit-def $f
+    RET16 implicit-def $sps, implicit $sps
+...

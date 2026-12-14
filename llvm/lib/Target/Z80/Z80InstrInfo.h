@@ -90,6 +90,8 @@ public:
 	bool shouldSink(const MachineInstr &MI) const override;
 	unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
 
+  unsigned getTailMergeSize(const MachineFunction &MF) const override;
+
   bool isFunctionSafeToOutlineFrom(MachineFunction &MF,
                                    bool OutlineFromLinkOnceODRs) const override;
   bool shouldOutlineFromFunctionByDefault(MachineFunction &MF) const override;
