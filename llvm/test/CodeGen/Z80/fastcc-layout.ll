@@ -1,5 +1,6 @@
 ; RUN: llc -verify-machineinstrs -stop-after=ir-translator %s -o - | FileCheck %s
 ; RUN: llc -verify-machineinstrs %s -o /dev/null
+; RUN: %python %S/Inputs/fastcc.py llc
 target triple = "z80"
 @out = external global i8
 @escape = global ptr @indirect

@@ -473,6 +473,12 @@ shouldUseAltFP(MachineFunction &MF, MCRegister AltFPReg,
       MF.getFunction().hasOptSize() || MFI.hasVarSizedObjects() ||
       MF.disableFramePointerElim())
     return Z80MachineFunctionInfo::AFPM_None;
+  // The prologue writes the frame pointer before any argument copies.
+  // Even a partial frame would destroy an incoming index register or lane.
+  if (llvm::any_of(MF.front().liveins(), [&](const auto &LiveIn) {
+        return TRI->regsOverlap(AltFPReg, LiveIn.PhysReg);
+      }))
+    return Z80MachineFunctionInfo::AFPM_None;
   if (!MF.getRegInfo().isPhysRegUsed(AltFPReg))
     return Z80MachineFunctionInfo::AFPM_Full;
   MachineBasicBlock::iterator LastFrameIdx;
