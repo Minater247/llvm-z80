@@ -765,7 +765,7 @@ static bool selectBankInstructions(MachineFunction &MF) {
     SmallVector<MachineOperand *, 2> ByteUses;
     bool WholeCopy = false;
     bool WholeDef = false;
-    bool NeedsTerminalByte = false;
+    bool NeedsTerminalByte = false, DropsHighByte = false;
     bool GenericStore = false, AccumulatorStore = false;
     for (auto &MO : MRI.reg_nodbg_operands(R)) {
       const auto &MI = *MO.getParent();
@@ -776,12 +776,12 @@ static bool selectBankInstructions(MachineFunction &MF) {
       unsigned Opc = MI.getOpcode();
       if (MO.getSubReg()) {
         if ((Opc == Z80::INC8r || Opc == Z80::DEC8r) &&
-            MO.getSubReg() == Z80::sub_low &&
-            MI.getOperand(0).getReg() == R &&
+            MO.getSubReg() == Z80::sub_low && MI.getOperand(0).getReg() == R &&
             MI.getOperand(1).getReg() == R &&
             MI.getOperand(0).getSubReg() == Z80::sub_low &&
             MI.getOperand(1).getSubReg() == Z80::sub_low &&
-            !MI.getOperand(0).isUndef() && !MI.getOperand(1).isUndef()) {
+            !MI.getOperand(1).isUndef()) {
+          DropsHighByte |= MI.getOperand(0).isUndef();
           NeedsTerminalByte |= !BankArguments.contains(R);
           HasBankOperation = true;
           continue;
@@ -867,6 +867,12 @@ static bool selectBankInstructions(MachineFunction &MF) {
             return Before.contains(MO.getParent());
           });
     }
+    // Lane liveness may mark the high byte dead at the final low-byte
+    // update. The bank instruction can preserve it when the pair was
+    // defined as a word and only the low byte remains observable.
+    if (DropsHighByte && (!WholeDef || !TerminalByte ||
+                          ByteUses.front()->getSubReg() != Z80::sub_low))
+      continue;
     // Widen mixed accumulator and ordinary stores together so existing
     // accumulator traffic can amortize scratch transfers. Cursors serving only
     // ordinary stores keep their direct-address placement choices.
@@ -1047,6 +1053,7 @@ static bool selectBankInstructions(MachineFunction &MF) {
         if (Bankable.contains(MI.getOperand(0).getReg())) {
           MI.setDesc(TII->get(Opc == Z80::INC8r ? Z80::BANK_INCL16
                                               : Z80::BANK_DECL16));
+          MI.getOperand(0).setIsUndef(false);
           MI.getOperand(0).setSubReg(0);
           MI.getOperand(1).setSubReg(0);
           changed = true;
