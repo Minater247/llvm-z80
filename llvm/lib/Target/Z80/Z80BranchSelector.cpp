@@ -18,15 +18,14 @@
 #include "Z80.h"
 #include "Z80InstrInfo.h"
 #include "Z80Subtarget.h"
+#include "Z80Timing.h"
 #include <optional>
 #include <utility>
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
-#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
-#include "llvm/CodeGen/TargetSchedule.h"
 using namespace llvm;
 
 #define DEBUG_TYPE "z80-branch-select"
@@ -367,7 +366,6 @@ public:
   static char ID;
   Z80BranchSelector() : MachineFunctionPass(ID) {}
   MachineFunctionProperties getRequiredProperties() const override;
-  void getAnalysisUsage(AnalysisUsage &AU) const override;
 
   bool runOnMachineFunction(MachineFunction &MF) override;
   StringRef getPassName() const override { return "Z80 Branch Selector"; }
@@ -378,11 +376,6 @@ public:
 MachineFunctionProperties Z80BranchSelector::getRequiredProperties() const {
   return MachineFunctionProperties().set(
       MachineFunctionProperties::Property::NoVRegs);
-}
-
-void Z80BranchSelector::getAnalysisUsage(AnalysisUsage &AU) const {
-  AU.setPreservesCFG();
-  MachineFunctionPass::getAnalysisUsage(AU);
 }
 
 // CP and SUB set the same branch flags. A successor can save the difference
@@ -579,6 +572,92 @@ static bool foldCountedBranch(MachineBasicBlock &MBB, const Z80InstrInfo &TII,
   return true;
 }
 
+static bool isCountdown(const MachineInstr &MI) {
+  // A relative NZ branch following a countdown can become DJNZ once
+  // the final displacement is known.
+  if (MI.getOperand(1).getImm() == Z80::COND_NZ) {
+    auto *Prev = MI.getPrevNode();
+    if (Prev && Prev->getOpcode() == Z80::DEC8r &&
+        Prev->getOperand(0).getReg() == Z80::B)
+      return true;
+    if (Prev && Prev->getOpcode() == Z80::OR8aa) {
+      auto *Load = Prev->getPrevNode();
+      if (Load && Load->getOpcode() == Z80::LD8gg &&
+          Load->getOperand(1).getReg() == Z80::B)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Frame lowering has already emitted all restores. Only a bare return can
+// execute directly on the branch edge without skipping any of them.
+static bool foldConditionalReturns(MachineFunction &MF, const Z80InstrInfo &TII,
+                                   const Z80::Timing &Time) {
+  SmallVector<MachineBasicBlock *, 4> Dead;
+  bool Changed = false;
+  for (auto &BB : MF) {
+    if (BB.succ_size() != 2 || BB.isEHPad() || BB.empty())
+      continue;
+    auto Br = BB.getFirstTerminator();
+    if (Br == BB.end() || Br->getOpcode() != Z80::JQCC || Br->isBundled() ||
+        Br->getNumOperands() != 3 || !Br->getOperand(0).isMBB() ||
+        std::next(Br) != BB.end() || isCountdown(*Br))
+      continue;
+    auto *Target = Br->getOperand(0).getMBB();
+    auto *Next = BB.getNextNode();
+    if (!Next || !BB.isSuccessor(Next) || !BB.isSuccessor(Target) ||
+        Target == Next)
+      continue;
+    auto IsReturn = [](MachineBasicBlock *Exit) {
+      return Exit->size() == 1 && Exit->front().getOpcode() == Z80::RET16 &&
+             !Exit->front().isBundled() && Exit->succ_empty() &&
+             !Exit->isEHPad() && !Exit->hasAddressTaken() &&
+             !Exit->isInlineAsmBrIndirectTarget() && !Exit->isBeginSection() &&
+             !Exit->isEndSection();
+    };
+    bool Invert = !IsReturn(Target);
+    auto *Exit = Invert ? Next : Target;
+    if (!IsReturn(Exit) || Exit == &MF.front() || !BB.sameSection(Exit))
+      continue;
+    bool Drop = Exit->pred_size() == 1;
+    bool Jump = Invert && !(Drop && Next->getNextNode() == Target);
+    if (Jump && MF.getFunction().hasOptSize())
+      continue;
+    auto CC = Z80::CondCode(Br->getOperand(1).getImm());
+    double Taken = Time.probability(BB, *Target);
+    double Return = Invert ? 1 - Taken : Taken;
+    // A jump after RET cc adds an instruction to each continuing iteration.
+    if (Jump && Target->getNumber() <= BB.getNumber() && Return <= 0.5)
+      continue;
+    double Branch = Time.cycles(Z80::JP16CC);
+    if (CC <= Z80::LAST_SIMPLE_COND)
+      Branch = std::min(Branch, Time.conditional(Z80::JRCC, Taken));
+    double Old = Branch + Return * Time.cycles(Z80::RET16);
+    double New = Time.conditional(Z80::RET16CC, Return) +
+                 (Jump ? Taken * Time.cycles(Z80::JR) : 0);
+    if (New >= Old)
+      continue;
+    auto Ret = BuildMI(BB, Br, Br->getDebugLoc(), TII.get(Z80::RET16CC))
+                   .addImm(Invert ? Z80::GetOppositeBranchCondition(CC) : CC);
+    for (const MachineOperand &MO : Exit->front().implicit_operands())
+      if (!MO.isReg() || MO.getReg() != Z80::SPS)
+        Ret.add(MO);
+    if (Jump)
+      BuildMI(BB, Br, Br->getDebugLoc(), TII.get(Z80::JQ)).addMBB(Target);
+    Br->eraseFromParent();
+    BB.removeSuccessor(Exit, true);
+    if (Drop)
+      Dead.push_back(Exit);
+    Changed = true;
+  }
+  for (auto *Exit : Dead)
+    Exit->eraseFromParent();
+  if (!Dead.empty())
+    MF.RenumberBlocks();
+  return Changed;
+}
+
 bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   auto &STI = MF.getSubtarget<Z80Subtarget>();
@@ -607,47 +686,24 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
   if (MF.getProperties().hasTracksLiveness())
     for (auto &MBB : MF)
       Changed |= foldGuardedSubtract(MBB, TII, *STI.getRegisterInfo());
+  Z80::Timing Time(STI);
+  bool UseTiming = STI.enableMachineScheduler() && Time.available() &&
+                   !MF.getFunction().hasOptNone();
+  if (UseTiming && MF.getProperties().hasTracksLiveness())
+    Changed |= foldConditionalReturns(MF, TII, Time);
   BranchTracker Tracker(MF);
-  BranchProbability RelativeLimit = BranchProbability::getOne();
-  if (!MF.getFunction().hasOptSize() && !MF.getFunction().hasOptNone() &&
-      STI.enableMachineScheduler()) {
-    TargetSchedModel Model;
-    Model.init(&STI);
-    if (Model.hasInstrSchedModel()) {
-      // JR takes seven T-states on fallthrough. JP costs the same on
-      // either path. Prefer the smaller encoding at the break-even point.
-      constexpr unsigned Fallthrough = 7;
-      unsigned Taken = Model.computeInstrLatency(Z80::JRCC);
-      unsigned Absolute = Model.computeInstrLatency(Z80::JP16CC);
-      if (Taken > Absolute && Absolute >= Fallthrough)
-        RelativeLimit =
-            BranchProbability(Absolute - Fallthrough, Taken - Fallthrough);
-    }
-  }
+  bool PreferSpeed = UseTiming && !MF.getFunction().hasOptSize();
   auto PreferAbsolute = [&](MachineInstr &MI) {
-    if (RelativeLimit.isOne() || !MI.getOperand(0).isMBB())
+    if (!PreferSpeed || !MI.getOperand(0).isMBB())
       return false;
     auto &BB = *MI.getParent();
     auto *Target = MI.getOperand(0).getMBB();
     if (BB.succ_size() != 2 || !BB.hasSuccessorProbabilities() ||
         !BB.isSuccessor(Target) || &*BB.getFirstTerminator() != &MI)
       return false;
-    // A relative NZ branch following a countdown can become DJNZ once
-    // the final displacement is known.
-    if (MI.getOperand(1).getImm() == Z80::COND_NZ) {
-      auto *Prev = MI.getPrevNode();
-      if (Prev && Prev->getOpcode() == Z80::DEC8r &&
-          Prev->getOperand(0).getReg() == Z80::B)
-        return false;
-      if (Prev && Prev->getOpcode() == Z80::OR8aa) {
-        auto *Load = Prev->getPrevNode();
-        if (Load && Load->getOpcode() == Z80::LD8gg &&
-            Load->getOperand(1).getReg() == Z80::B)
-          return false;
-      }
-    }
-    return MachineBranchProbabilityInfo().getEdgeProbability(&BB, Target) >
-           RelativeLimit;
+    return !isCountdown(MI) &&
+           Time.conditional(Z80::JRCC, Time.probability(BB, *Target)) >
+               Time.cycles(Z80::JP16CC);
   };
 
   // Phase 1: Collect all basic blocks and branches in reverse.

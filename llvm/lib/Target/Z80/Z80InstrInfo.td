@@ -398,7 +398,7 @@ let isTerminator = true, isReturn = true, isBarrier = true in {
                       [(Z80retnflag)]>;
     def RETI16  : I16<EDPre, 0x4D, "reti">;
   }
-  let Defs = [SPS], Uses = [F, SPS] in
+  let isBarrier = false, Defs = [SPS], Uses = [F, SPS] in
     def RET16CC : I16<NoPre, 0xC0, "ret", "\t$cc", "", (outs), (ins cc:$cc)>;
   let Defs = [SPL], Uses = [SPL] in {
     def RET24   : I24<NoPre, 0xC9, "ret",  "", "", (outs), (ins),

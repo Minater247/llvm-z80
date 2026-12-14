@@ -348,22 +348,25 @@ class CPU:
                     self.max_call_depth = max(self.max_call_depth, len(returns))
                 self.cycles += 17 if take else 10
             elif op in ('ret', 'reti', 'retn'):
-                assert not args, ('Unsupported conditional return', args)
-                self.cycles += 10 if op == 'ret' else 14
-                if op != 'ret':
-                    self.interrupts_enabled = self.saved_interrupts_enabled
-                if returns:
-                    pc = self.read('(sp)', 2)
-                    assert pc == returns.pop(), 'Corrupted return address'
-                    self.sp = (self.sp + 2) & 65535
+                assert not args or (op == 'ret' and len(args) == 1)
+                if args and not self.condition(args[0]):
+                    self.cycles += 5
                 else:
-                    self.sp = (self.sp + 2) & 65535
-                    self.stop_reason = 'return'
-                    if exclude:
-                        self.excluded_cycles += self.cycles - before
-                        self.cycles = before
-                    self.instruction_complete()
-                    return
+                    self.cycles += 11 if args else 10 if op == 'ret' else 14
+                    if op != 'ret':
+                        self.interrupts_enabled = self.saved_interrupts_enabled
+                    if returns:
+                        pc = self.read('(sp)', 2)
+                        assert pc == returns.pop(), 'Corrupted return address'
+                        self.sp = (self.sp + 2) & 65535
+                    else:
+                        self.sp = (self.sp + 2) & 65535
+                        self.stop_reason = 'return'
+                        if exclude:
+                            self.excluded_cycles += self.cycles - before
+                            self.cycles = before
+                        self.instruction_complete()
+                        return
             else:
                 raise AssertionError(f'Unsupported instruction: {op} {args}')
             if exclude:

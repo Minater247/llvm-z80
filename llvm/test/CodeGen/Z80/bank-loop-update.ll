@@ -18,14 +18,14 @@
 ; CHECK-NOT: call
 ; CHECK: ret
 ; CHECK-LABEL: unlikely:
+; CHECK: ret z
 ; CHECK: call advance
-; CHECK: ret
 
 ; CHECK-LABEL: guarded:
+; CHECK: ret z
 ; CHECK-NOT: call
 ; CHECK: ld (hl), 7
 ; CHECK: call advance
-; CHECK: ret
 
 ; CHECK-LABEL: nested:
 ; CHECK-NOT: call

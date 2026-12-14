@@ -5,7 +5,7 @@ tracksRegLiveness: true
 # CHECK-LABEL: name: chunks
 # CHECK: $a = LD8gg $c
 # CHECK-NEXT: SUB8ai 12
-# CHECK-NEXT: JRCC %bb.3, 3
+# CHECK-NEXT: RET16CC 3, implicit-def $sps, implicit $f, implicit $sps, implicit $c
 # CHECK: bb.2:
 # CHECK: $c = LD8gg $a
 # CHECK-NEXT: $a = LD8ap $hl
@@ -148,7 +148,7 @@ name: poll
 tracksRegLiveness: true
 # CHECK-LABEL: name: poll
 # CHECK: SUB8ai 7
-# CHECK-NEXT: JRCC %bb.4
+# CHECK-NEXT: RET16CC 3, implicit-def $sps, implicit $f, implicit $sps, implicit $c
 # CHECK: bb.1:
 # CHECK: $c = LD8gg $a
 # CHECK-NEXT: $a = LD8ap $de

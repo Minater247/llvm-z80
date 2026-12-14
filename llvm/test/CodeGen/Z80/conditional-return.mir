@@ -1,0 +1,88 @@
+# RUN: llc -run-pass=z80-branch-select -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @direct() { ret void }
+  define void @inverted() { ret void }
+  define void @likely_exit() { ret void }
+  define void @unlikely_exit() { ret void }
+...
+---
+name: direct
+tracksRegLiveness: true
+# CHECK-LABEL: name: direct
+# CHECK: RET16CC 0, implicit-def $sps, implicit $f, implicit $sps, implicit $a
+body: |
+  bb.0:
+    successors: %bb.1(0x70000000), %bb.2(0x10000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    liveins: $a
+    NOP
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: inverted
+tracksRegLiveness: true
+# CHECK-LABEL: name: inverted
+# CHECK: RET16CC 1, implicit-def $sps, implicit $f, implicit $sps, implicit $a
+body: |
+  bb.0:
+    successors: %bb.1(0x70000000), %bb.2(0x10000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    liveins: $a
+    NOP
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: likely_exit
+tracksRegLiveness: true
+# CHECK-LABEL: name: likely_exit
+# CHECK: RET16CC 1, implicit-def $sps, implicit $f, implicit $sps, implicit $a
+body: |
+  bb.0:
+    successors: %bb.1(0x70000000), %bb.3(0x10000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.3, 0, implicit $f
+  bb.1:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+  bb.3:
+    liveins: $a
+    NOP
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: unlikely_exit
+tracksRegLiveness: true
+# CHECK-LABEL: name: unlikely_exit
+# CHECK: JP16CC
+body: |
+  bb.0:
+    successors: %bb.1(0x10000000), %bb.3(0x70000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.3, 0, implicit $f
+  bb.1:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+  bb.3:
+    liveins: $a
+    NOP
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...

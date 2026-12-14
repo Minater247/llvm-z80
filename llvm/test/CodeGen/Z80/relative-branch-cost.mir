@@ -22,8 +22,10 @@ body: |
     OR8aa implicit-def $f, implicit $a
     JQCC %bb.2, 0, implicit $f
   bb.1:
+    NOP
     RET16 implicit-def $sps, implicit $sps
   bb.2:
+    NOP
     RET16 implicit-def $sps, implicit $sps
 ...
 ---
@@ -40,8 +42,10 @@ body: |
     OR8aa implicit-def $f, implicit $a
     JQCC %bb.2, 0, implicit $f
   bb.1:
+    NOP
     RET16 implicit-def $sps, implicit $sps
   bb.2:
+    NOP
     RET16 implicit-def $sps, implicit $sps
 ...
 ---
@@ -58,8 +62,10 @@ body: |
     OR8aa implicit-def $f, implicit $a
     JQCC %bb.2, 0, implicit $f
   bb.1:
+    NOP
     RET16 implicit-def $sps, implicit $sps
   bb.2:
+    NOP
     RET16 implicit-def $sps, implicit $sps
 ...
 ---
