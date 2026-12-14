@@ -1,0 +1,160 @@
+# RUN: llc -mtriple=z80 -start-before=z80-regalloc -regalloc=z80 -verify-machineinstrs -verify-regalloc %s -o %t.s
+# RUN: FileCheck %s < %t.s
+# RUN: %python %S/Inputs/regalloc-accumulator.py %t.s
+
+# CHECK-LABEL: sum:
+# CHECK: ld a, (200)
+# CHECK-NEXT: add a, e
+---
+name: sum
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $e
+    %0:r8 = COPY $e
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    $a = COPY %0
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: carry:
+# CHECK: ld a, (200)
+# CHECK-NEXT: scf
+# CHECK-NEXT: adc a, e
+---
+name: carry
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $e
+    %0:r8 = COPY $e
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    SCF implicit-def $f
+    $a = COPY %0
+    ADC8ar %1, implicit-def $a, implicit-def dead $f, implicit $a, implicit $f
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: mask:
+# CHECK: ld a, (200)
+# CHECK-NEXT: and e
+---
+name: mask
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $e
+    %0:r8 = COPY $e
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    $a = COPY %0
+    AND8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: merge:
+# CHECK: ld a, (200)
+# CHECK-NEXT: or e
+---
+name: merge
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $e
+    %0:r8 = COPY $e
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    $a = COPY %0
+    OR8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: subtract:
+# CHECK: ld a, e
+# CHECK-NEXT: sub
+---
+name: subtract
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $e
+    %0:r8 = COPY $e
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    $a = COPY %0
+    SUB8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: reuse:
+# CHECK: ld a, (200)
+# CHECK-NEXT: ld [[SAVED:[a-z]+]], a
+# CHECK-NEXT: add a, e
+# CHECK-NEXT: ld (100), a
+# CHECK-NEXT: ld a, [[SAVED]]
+---
+name: reuse
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $e
+    %0:r8 = COPY $e
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    $a = COPY %0
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    $a = COPY %1
+    LD8ma 102, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: clobbered:
+# CHECK: ld a, (202)
+# CHECK-NEXT: ld a, e
+# CHECK-NEXT: add a,
+---
+name: clobbered
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $e
+    %0:r8 = COPY $e
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    LD8am 202, implicit-def $a :: (volatile load (s8))
+    $a = COPY %0
+    ADD8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: lane:
+# CHECK: ld a, (200)
+# CHECK-NEXT: xor e
+# CHECK-NEXT: ld (100), a
+# CHECK-NEXT: ld a, d
+---
+name: lane
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de
+    %0:r16 = COPY $de
+    LD8am 200, implicit-def $a :: (volatile load (s8))
+    %1:r8 = COPY $a
+    $a = COPY %0.sub_low
+    XOR8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    $a = COPY %0.sub_high
+    LD8ma 102, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...

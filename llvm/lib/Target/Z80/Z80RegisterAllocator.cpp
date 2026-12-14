@@ -330,6 +330,8 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
     return Cost - 1;
   }
 
+  void chooseAccumulatorInputs();
+
   bool LRE_CanEraseVirtReg(Register R) override {
     auto &LI = LIS->getInterval(R);
     if (VRM->hasPhys(R)) {
@@ -433,6 +435,102 @@ public:
   }
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
+
+void Z80RegisterAllocator::chooseAccumulatorInputs() {
+  auto CanUseA = [&](const LiveInterval &LI) {
+    return MRI->getRegClass(LI.reg())->contains(Z80::A) &&
+           !Matrix->checkRegUnitInterference(LI, Z80::A) &&
+           !Matrix->checkRegMaskInterference(LI, Z80::A);
+  };
+  auto PreviousCopy = [](MachineInstr &MI) -> MachineInstr * {
+    auto *Prev = MI.getPrevNode();
+    while (Prev && Prev->isDebugInstr())
+      Prev = Prev->getPrevNode();
+    if (!Prev || !Prev->isCopy() || Prev->isBundled() ||
+        Prev->getNumOperands() != 2)
+      return nullptr;
+    return Prev;
+  };
+
+  for (MachineBasicBlock &MBB : *MF) {
+    for (MachineInstr &MI : MBB) {
+      switch (MI.getOpcode()) {
+      case Z80::ADD8ar:
+      case Z80::ADC8ar:
+      case Z80::AND8ar:
+      case Z80::OR8ar:
+      case Z80::XOR8ar:
+        break;
+      default:
+        continue;
+      }
+
+      auto *Input = PreviousCopy(MI);
+      if (!Input || Input->getOperand(0).getReg() != Z80::A || MI.isBundled() ||
+          MI.getNumOperands() != 1 + MI.getDesc().implicit_defs().size() +
+                                     MI.getDesc().implicit_uses().size())
+        continue;
+      auto &LHS = Input->getOperand(1);
+      auto &RHS = MI.getOperand(0);
+      Register X = LHS.getReg(), Y = RHS.getReg();
+      if (!X.isVirtual() || !Y.isVirtual() || X == Y || LHS.isUndef() ||
+          RHS.isUndef() || RHS.getSubReg())
+        continue;
+      unsigned Sub = LHS.getSubReg();
+      auto *RC = MRI->getRegClass(X);
+      if (Sub ? TRI->getMatchingSuperRegClass(RC, &Z80::R8RegClass, Sub) != RC
+              : !Z80::R8RegClass.hasSubClassEq(RC))
+        continue;
+
+      auto &Left = LIS->getInterval(X);
+      auto &Right = LIS->getInterval(Y);
+      SlotIndex Before = LIS->getInstructionIndex(*Input).getRegSlot();
+      SlotIndex At = LIS->getInstructionIndex(MI).getRegSlot();
+      auto *Src = Right.getSegmentContaining(Before);
+      if (!Src || Right.hasSubRanges())
+        continue;
+
+      // A byte just saved from A is still available there even if its
+      // saved copy has other uses. Otherwise the new accumulator input
+      // must die here and fit in A up to the copy.
+      auto *Capture = PreviousCopy(*Input);
+      bool Captured = Capture && Capture->isFullCopy() &&
+                      Capture->getOperand(0).getReg() == Y &&
+                      Capture->getOperand(1).getReg() == Z80::A &&
+                      !Capture->getOperand(1).isUndef();
+      if (!Captured && (Src->end != At || (!Sub && CanUseA(Left))))
+        continue;
+      if (Src->end == At) {
+        Src->end = Before;
+        if (!Captured && !CanUseA(Right)) {
+          Src->end = At;
+          continue;
+        }
+      }
+
+      // Only the two adjacent uses move. A word can stay live through
+      // its other lane even when the selected byte dies at the copy.
+      auto Extend = [&](LiveRange &LR) {
+        auto *S = LR.getSegmentContaining(Before.getBaseIndex());
+        if (S && S->end == Before)
+          S->end = At;
+      };
+      Extend(Left);
+      LaneBitmask Lanes =
+          Sub ? TRI->getSubRegIndexLaneMask(Sub) : LaneBitmask::getAll();
+      for (auto &SR : Left.subranges())
+        if ((SR.LaneMask & Lanes).any())
+          Extend(SR);
+      LHS.setSubReg(0);
+      LHS.setReg(Y);
+      RHS.setReg(X);
+      RHS.setSubReg(Sub);
+      LHS.setIsKill(false);
+      RHS.setIsKill(false);
+      Matrix->invalidateVirtRegs();
+    }
+  }
+}
 
 // Allocate untouched ranges before deferred splits, prioritizing spill weight.
 // Whole-interval placement counts can overvalue entry constraints that
@@ -3045,6 +3143,7 @@ bool Z80RegisterAllocator::runOnMachineFunction(MachineFunction &Func) {
       getAnalysis<LiveIntervalsWrapperPass>().getLIS(),
       getAnalysis<LiveRegMatrixWrapperLegacy>().getLRM(),
       getAnalysis<MachineRegisterClassInfoWrapperPass>().getRCI());
+  chooseAccumulatorInputs();
   VirtRegAuxInfo VRAI(*MF, *LIS, *VRM, Loops, *MBFI,
                       &getAnalysis<ProfileSummaryInfoWrapperPass>().getPSI());
   VRAI.calculateSpillWeightsAndHints();
