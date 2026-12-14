@@ -495,14 +495,23 @@ bool Z80CallLowering::isEligibleForTailCallOptimization(
 
   LLVM_DEBUG(dbgs() << "Attempting to lower call as tail call\n");
 
-  if (CalleeCC == CallingConv::Z80_BankState ||
-      (CalleeF && CalleeF->hasFnAttribute("z80-bank-layout") &&
-       CalleeF->getAttributes().hasRetAttr(Attribute::InReg))) {
-    LLVM_DEBUG(
-        dbgs()
-        << "... Callee returns its private state in an alternate register.\n");
+  // A sibling jump forwards the bank result directly to the original
+  // caller. No return copy remains to switch pairs or restore a region.
+  bool BankCall = CalleeCC == CallingConv::Z80_BankState;
+  if (BankCall || CallerF.getCallingConv() == CallingConv::Z80_BankState) {
+    if (!BankCall || CallerF.getCallingConv() != CalleeCC || !CalleeF ||
+        !CallerF.getAttributes().hasRetAttr(Attribute::InReg) ||
+        !CalleeF->getAttributes().hasRetAttr(Attribute::InReg) ||
+        !CallerF.getReturnType()->isIntegerTy(16) ||
+        CallerF.getReturnType() != CalleeF->getReturnType() ||
+        CallerF.hasFnAttribute("z80-save-region-bank") ||
+        CallerF.hasFnAttribute("z80-address-arguments") ||
+        getZ80BankLayout(CallerF) != getZ80BankLayout(*CalleeF) ||
+        CallerMF.getTarget().Options.GuaranteedTailCallOpt)
+      return false;
+  } else if (CalleeF && CalleeF->hasFnAttribute("z80-bank-layout") &&
+             CalleeF->getAttributes().hasRetAttr(Attribute::InReg))
     return false;
-  }
 
   if (CallerF.hasFnAttribute("interrupt") ||
       (CalleeF && CalleeF->hasFnAttribute("interrupt"))) {
@@ -535,8 +544,9 @@ bool Z80CallLowering::isEligibleForTailCallOptimization(
   // When the caller has a swifterror argument, we don't want to tail call
   // because would have to move into the swifterror register before the
   // tail call.
-  if (any_of(CallerF.args(), [](const Argument &A) {
-        return A.hasByValAttr() || A.hasInRegAttr() || A.hasSwiftErrorAttr();
+  if (any_of(CallerF.args(), [BankCall](const Argument &A) {
+        return A.hasByValAttr() || (A.hasInRegAttr() && !BankCall) ||
+               A.hasSwiftErrorAttr();
       })) {
     LLVM_DEBUG(dbgs() << "... Cannot tail call from callers with byval, "
                          "inreg, or swifterror arguments\n");

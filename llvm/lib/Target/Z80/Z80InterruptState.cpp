@@ -49,8 +49,13 @@ static bool opaque(const MachineInstr &MI) {
              [](const MachineOperand &MO) { return MO.isMetadata(); });
 }
 
+static bool isTailJump(const MachineInstr &MI) {
+  return MI.getOpcode() == Z80::JP16 && MI.getOperand(0).isGlobal();
+}
+
 static MachineFunction *callee(MachineInstr &MI, MachineModuleInfo &MMI) {
-  if ((MI.getOpcode() != Z80::CALL16 && MI.getOpcode() != Z80::CALL16CC) ||
+  if ((MI.getOpcode() != Z80::CALL16 && MI.getOpcode() != Z80::CALL16CC &&
+       !isTailJump(MI)) ||
       !MI.getOperand(0).isGlobal() || MI.getOperand(0).getOffset())
     return nullptr;
   auto *F = dyn_cast<Function>(MI.getOperand(0).getGlobal());
@@ -225,7 +230,7 @@ bool Plan::checkHandler(MachineFunction &IRQ, MachineModuleInfo &MMI) {
     for (auto &MI : *BB) {
       if (MI.isDebugInstr())
         continue;
-      if (MI.isCall())
+      if (MI.isCall() || isTailJump(MI))
         if (auto *C = callee(MI, MMI))
           Work.push_back(&C->front());
       if (!references(MI, Word) || llvm::is_contained(Erase, &MI))
@@ -662,7 +667,7 @@ bool Z80InterruptState::runOnModule(Module &M) {
             (MI.getOpcode() == Z80::EI &&
              (!nextCode(MI) || nextCode(MI)->getOpcode() != Z80::RETI16)))
           return false;
-        if (MI.isCall()) {
+        if (MI.isCall() || isTailJump(MI)) {
           if (auto *C = callee(MI, MMI))
             Work.push_back(C);
           else if (!MI.getOperand(0).isSymbol() ||
