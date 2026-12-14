@@ -313,6 +313,47 @@ static bool reuseByteRotates(MachineFunction &MF) {
   return Changed;
 }
 
+// Legalization can expose a word PHI whose incoming values are extended
+// bytes and whose users only read the low byte. Keep the recurrence at byte
+// width so that address updates can feed the next iteration directly.
+static bool narrowBytePhi(MachineInstr &MI, MachineRegisterInfo &MRI) {
+  Register Dst = MI.getOperand(0).getReg();
+  if (MRI.getType(Dst) != LLT::scalar(16) || MRI.use_nodbg_empty(Dst))
+    return false;
+  SmallVector<MachineInstr *, 4> Truncs;
+  for (MachineInstr &Use : MRI.use_nodbg_instructions(Dst)) {
+    if (Use.getOpcode() != TargetOpcode::G_TRUNC ||
+        MRI.getType(Use.getOperand(0).getReg()) != LLT::scalar(8))
+      return false;
+    Truncs.push_back(&Use);
+  }
+
+  SmallVector<MachineInstr *, 4> Exts;
+  for (unsigned I = 1, E = MI.getNumExplicitOperands(); I < E; I += 2) {
+    auto *Def = MRI.getVRegDef(MI.getOperand(I).getReg());
+    if (!Def ||
+        (Def->getOpcode() != TargetOpcode::G_ZEXT &&
+         Def->getOpcode() != TargetOpcode::G_SEXT &&
+         Def->getOpcode() != TargetOpcode::G_ANYEXT) ||
+        MRI.getType(Def->getOperand(1).getReg()) != LLT::scalar(8))
+      return false;
+    Exts.push_back(Def);
+  }
+
+  MRI.markUsesInDebugValueAsUndef(Dst);
+  MRI.setType(Dst, LLT::scalar(8));
+  for (auto [I, Ext] : enumerate(Exts)) {
+    MI.getOperand(2 * I + 1).setReg(Ext->getOperand(1).getReg());
+    if (MRI.use_empty(Ext->getOperand(0).getReg()))
+      Ext->eraseFromParent();
+  }
+  for (auto *Trunc : Truncs) {
+    MRI.replaceRegWith(Trunc->getOperand(0).getReg(), Dst);
+    Trunc->eraseFromParent();
+  }
+  return true;
+}
+
 /// Reuse preceding byte updates in address construction and PHI inputs.
 /// Equivalent truncations share a base, and additions wrap at byte width.
 /// Address uses require local single-use values. PHI inputs can also use
@@ -327,6 +368,14 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
   };
   DenseMap<Register, SmallVector<Offset, 8>> Offsets;
   SmallVector<std::pair<Register, Offset>, 16> Inputs;
+  bool Changed = false;
+  // Removing a truncation can invalidate the end of MBB.phis().
+  for (auto &MBB : MF)
+    for (auto &MI : MBB) {
+      if (MI.getOpcode() != TargetOpcode::G_PHI)
+        break;
+      Changed |= narrowBytePhi(MI, MRI);
+    }
   for (auto &MBB : MF)
     for (auto &MI : MBB) {
       if (MI.getOpcode() != TargetOpcode::G_ADD ||
@@ -352,7 +401,6 @@ static bool reuseByteOffsets(MachineFunction &MF, MachineDominatorTree &MDT) {
           }))
         Inputs.emplace_back(Base, Item);
     }
-  bool Changed = false;
   SmallVector<MachineInstr *, 16> Updated;
   for (auto [Base, Input] : Inputs) {
     auto &MI = *Input.MI;
