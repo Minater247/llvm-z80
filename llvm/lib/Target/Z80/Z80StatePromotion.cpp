@@ -841,7 +841,8 @@ char Z80StatePromotion::ID;
 /// Synchronize mutable state at memory barriers. Constant address arguments
 /// follow ordinary call liveness.
 bool Z80StatePromotion::runOnModule(Module &M) {
-  bool Changed = promoteState(M);
+  bool Changed = promoteZ80FastCallResults(M, TM);
+  Changed |= promoteState(M);
   if (PassConstantAddresses) {
     // The second bounded round includes wrappers exposed by the first.
     Changed |= specializeAddressArguments(M, TM);
@@ -869,14 +870,7 @@ static bool canReturnWithState(const Function &F) {
       llvm::any_of(F.args(),
                    [](const Argument &A) { return A.hasReturnedAttr(); }))
     return false;
-  auto Scalar = [](Type *Ty) {
-    return Ty->isIntegerTy(8) || Ty->isIntegerTy(16) ||
-           (Ty->isPointerTy() && !Ty->getPointerAddressSpace());
-  };
-  if (auto *ST = dyn_cast<StructType>(T))
-    return ST->getNumElements() && ST->getNumElements() <= 3 &&
-           llvm::all_of(ST->elements(), Scalar);
-  return Scalar(T);
+  return fitsZ80FastCallResult(T);
 }
 
 /// Carry a private word and frequent constant addresses through internal calls.

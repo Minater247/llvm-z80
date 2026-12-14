@@ -8,7 +8,9 @@
 
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
+#include "Z80CallingConv.h"
 #include "Z80TargetMachine.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
@@ -291,4 +293,204 @@ void Z80TargetMachine::planFastCalls(Module &M) {
     if (plan(F, *getSubtargetImpl(F)->getRegisterInfo(), Layout))
       FastCalls.try_emplace(&F, std::move(Layout));
   }
+}
+
+bool llvm::fitsZ80FastCallResult(Type *Ty) {
+  auto *ST = dyn_cast<StructType>(Ty);
+  if (!ST)
+    return isScalar(Ty);
+
+  // The return order fills A first for bytes and then packs both lanes of
+  // HL, DE and BC. A word skips a partially occupied pair.
+  unsigned Bytes = 0;
+  for (Type *Field : ST->elements()) {
+    if (!isScalar(Field))
+      return false;
+    Bytes += Field->isIntegerTy(8) ? 1 : 2;
+  }
+  return Bytes && Bytes <= 7;
+}
+
+namespace {
+struct OutputField {
+  int64_t Offset;
+  StoreInst *Store;
+};
+
+struct OutputCall {
+  CallInst *Call;
+  SmallVector<Instruction *, 4> Dead;
+  SmallVector<std::pair<LoadInst *, unsigned>, 4> Loads;
+};
+} // namespace
+
+// Check the complete use graph on both sides. The result buffer may only
+// communicate fixed fields from this invocation to its own caller.
+template <typename Check>
+static bool checkBuffer(Value &Base, SmallVectorImpl<Instruction *> &Dead,
+                        Check CheckAccess) {
+  for (Use &U : Base.uses()) {
+    auto *GEP = dyn_cast<GetElementPtrInst>(U.getUser());
+    if (!GEP) {
+      if (!CheckAccess(U, 0))
+        return false;
+      continue;
+    }
+    const auto &DL = GEP->getDataLayout();
+    APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+    if (!GEP->accumulateConstantOffset(DL, Offset) || Offset.isNegative())
+      return false;
+    for (Use &Field : GEP->uses())
+      if (!CheckAccess(Field, Offset.getSExtValue()))
+        return false;
+    Dead.push_back(GEP);
+  }
+  return true;
+}
+
+static bool promoteOutput(Function &F, const Z80TargetMachine &TM) {
+  if (F.getCallingConv() != CallingConv::Fast ||
+      !F.getReturnType()->isVoidTy() || F.arg_empty() ||
+      !F.getArg(0)->getType()->isPointerTy() ||
+      F.getArg(0)->getType()->getPointerAddressSpace() ||
+      llvm::any_of(drop_begin(F.args()),
+                   [](const Argument &A) { return A.hasStructRetAttr(); }) ||
+      F.hasFnAttribute(Attribute::AllocSize) ||
+      F.getMetadata(LLVMContext::MD_callback) ||
+      !F.getArg(0)->hasNoAliasAttr() || F.getArg(0)->hasByValAttr() ||
+      !eligible(F, TM))
+    return false;
+  ReturnInst *Exit = nullptr;
+  for (auto &BB : F)
+    if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator())) {
+      if (Exit)
+        return false;
+      Exit = R;
+    }
+  if (!Exit || F.getArg(0)->use_empty())
+    return false;
+
+  SmallVector<Instruction *, 4> Dead;
+  SmallVector<OutputField, 4> Fields;
+  if (!checkBuffer(
+          *F.getArg(0), Dead,
+          [&](Use &U, int64_t Offset) {
+            auto *S = dyn_cast<StoreInst>(U.getUser());
+            if (!S || U.getOperandNo() != StoreInst::getPointerOperandIndex() ||
+                !S->isSimple() || S->getParent() != Exit->getParent() ||
+                !isScalar(S->getValueOperand()->getType()))
+              return false;
+            Fields.push_back({Offset, S});
+            return true;
+          }) ||
+      Fields.empty() || Fields.size() > 7)
+    return false;
+  llvm::sort(Fields,
+             [](const auto &A, const auto &B) { return A.Offset < B.Offset; });
+  SmallVector<Type *, 4> Types;
+  int64_t End = 0;
+  for (const auto &Field : Fields) {
+    if (Field.Offset < End)
+      return false;
+    Type *Ty = Field.Store->getValueOperand()->getType();
+    Types.push_back(Ty);
+    End = Field.Offset + F.getDataLayout().getTypeStoreSize(Ty).getFixedValue();
+  }
+
+  LLVMContext &Ctx = F.getContext();
+  auto *Result = StructType::get(Ctx, Types);
+  if (!fitsZ80FastCallResult(Result))
+    return false;
+  SmallVector<OutputCall, 4> Sites;
+  for (User *U : F.users()) {
+    auto *C = cast<CallInst>(U);
+    auto *Buffer = dyn_cast<AllocaInst>(C->getArgOperand(0));
+    if (!Buffer || !Buffer->isStaticAlloca() || C->getFunction() == &F ||
+        C->hasFnAttr(Attribute::AllocSize) ||
+        C->paramHasAttr(0, Attribute::ByVal))
+      return false;
+    auto &Site = Sites.emplace_back();
+    Site.Call = C;
+    if (!checkBuffer(
+            *Buffer, Site.Dead,
+            [&](Use &U, int64_t Offset) {
+              if (&U == &C->getArgOperandUse(0))
+                return true;
+              if (auto *LI = dyn_cast<LifetimeIntrinsic>(U.getUser())) {
+                Site.Dead.push_back(LI);
+                return true;
+              }
+              auto *L = dyn_cast<LoadInst>(U.getUser());
+              if (!L || !L->isSimple() || L->getParent() != C->getParent() ||
+                  !C->comesBefore(L))
+                return false;
+              for (auto [I, Field] : enumerate(Fields))
+                if (Offset == Field.Offset && L->getType() == Types[I]) {
+                  Site.Loads.emplace_back(L, I);
+                  return true;
+                }
+              return false;
+            }) ||
+        Site.Loads.empty())
+      return false;
+    Site.Dead.push_back(Buffer);
+  }
+
+  auto *FT = FunctionType::get(
+      Result, F.getFunctionType()->params().drop_front(), false);
+  auto *New = Function::Create(FT, F.getLinkage(), F.getAddressSpace(), "",
+                               F.getParent());
+  auto Remap = [&](AttributeList Attrs) {
+    SmallVector<AttributeSet, 4> Params;
+    for (unsigned I = 1; I < F.arg_size(); ++I)
+      Params.push_back(Attrs.getParamAttrs(I));
+    return AttributeList::get(Ctx, Attrs.getFnAttrs(), {}, Params);
+  };
+  New->takeName(&F);
+  New->copyAttributesFrom(&F);
+  New->setAttributes(Remap(F.getAttributes()));
+  New->setSubprogram(F.getSubprogram());
+  New->splice(New->end(), &F);
+  for (Argument &A : New->args()) {
+    Argument *Old = F.getArg(A.getArgNo() + 1);
+    A.takeName(Old);
+    Old->replaceAllUsesWith(&A);
+  }
+  IRBuilder<> B(Exit);
+  Value *V = PoisonValue::get(Result);
+  for (auto [I, Field] : enumerate(Fields)) {
+    V = B.CreateInsertValue(V, Field.Store->getValueOperand(), I);
+    Field.Store->eraseFromParent();
+  }
+  B.CreateRet(V);
+  Exit->eraseFromParent();
+  for (auto *I : Dead)
+    I->eraseFromParent();
+  for (auto &Site : Sites) {
+    CallInst *C = Site.Call;
+    IRBuilder<> Builder(C);
+    SmallVector<Value *, 4> Args(C->arg_begin() + 1, C->arg_end());
+    auto *Call = Builder.CreateCall(New, Args);
+    Call->setCallingConv(F.getCallingConv());
+    Call->setAttributes(Remap(C->getAttributes()));
+    if (C->isNoTailCall())
+      Call->setTailCallKind(CallInst::TCK_NoTail);
+    Call->copyMetadata(*C, {LLVMContext::MD_prof});
+    for (auto [L, Index] : Site.Loads) {
+      L->replaceAllUsesWith(Builder.CreateExtractValue(Call, Index));
+      L->eraseFromParent();
+    }
+    C->eraseFromParent();
+    for (auto *I : Site.Dead)
+      I->eraseFromParent();
+  }
+  F.eraseFromParent();
+  return true;
+}
+
+bool llvm::promoteZ80FastCallResults(Module &M, const Z80TargetMachine &TM) {
+  bool Changed = false;
+  for (auto &F : make_early_inc_range(M))
+    Changed |= promoteOutput(F, TM);
+  return Changed;
 }

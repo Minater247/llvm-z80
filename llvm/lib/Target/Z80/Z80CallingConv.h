@@ -20,6 +20,15 @@
 
 namespace llvm {
 
+class Z80TargetMachine;
+
+/// Check whether the result fits in the primary general-purpose registers.
+bool fitsZ80FastCallResult(Type *Ty);
+
+/// Return private output fields in registers when every call communicates
+/// them through an unobserved stack buffer.
+bool promoteZ80FastCallResults(Module &M, const Z80TargetMachine &TM);
+
 /// Return the alternate pairs in private argument order. Functions with a
 /// public interface can carry the same layout for their internal calls.
 SmallVector<MCPhysReg, 3> getZ80BankLayout(const Function &F);
