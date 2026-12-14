@@ -381,8 +381,11 @@ Z80TargetMachine::getSubtargetImpl(const Function &F) const {
   Attribute FSAttr = F.getFnAttribute("target-features");
 
   StringRef CPU = CPUAttr.isValid() ? CPUAttr.getValueAsString() : TargetCPU;
-  StringRef TuneCPU =
-      TuneAttr.isValid() ? TuneAttr.getValueAsString() : CPU;
+  if (CPU.empty())
+    CPU = TargetTriple.getArchName();
+  StringRef TuneCPU = TuneAttr.isValid() ? TuneAttr.getValueAsString() : CPU;
+  if (TuneCPU.empty())
+    TuneCPU = CPU;
   StringRef FS = FSAttr.isValid() ? FSAttr.getValueAsString() : TargetFS;
 
   SmallString<512> Key;

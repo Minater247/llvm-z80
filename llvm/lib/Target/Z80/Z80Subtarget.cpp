@@ -30,8 +30,6 @@ using namespace llvm;
 Z80Subtarget &Z80Subtarget::initializeSubtargetDependencies(StringRef CPU,
                                                             StringRef TuneCPU,
                                                             StringRef FS) {
-  if (CPU.empty())
-    CPU = TargetTriple.getArchName();
   ParseSubtargetFeatures(CPU, TuneCPU, FS);
   // MC encoding consumes feature bits, while code generation queries the
   // mode fields initialized from the triple. Publish that same mode without
