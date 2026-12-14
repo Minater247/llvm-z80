@@ -40,7 +40,14 @@ define void @integer_backward(i16 %base) nounwind minsize optsize {
 }
 
 ; CHECK-LABEL: name: pointer_forward
-; CHECK-COUNT-4: INC16r
+; CHECK: LDI16
+; CHECK-NEXT: LDI16
+; CHECK-NEXT: [[SRC:%[0-9]+]]:r16 = COPY $hl
+; CHECK-NEXT: [[DST:%[0-9]+]]:r16 = COPY $de
+; CHECK-NEXT: $de = COPY [[DST]]
+; CHECK-NEXT: $hl = COPY [[SRC]]
+; CHECK-NEXT: LDI16
+; CHECK-NEXT: LDI16
 define void @pointer_forward(ptr %base) nounwind minsize optsize {
   %src0 = getelementptr i8, ptr %base, i16 514
   %dst0 = getelementptr i8, ptr %base, i16 1026

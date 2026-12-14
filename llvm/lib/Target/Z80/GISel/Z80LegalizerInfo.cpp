@@ -1477,14 +1477,36 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
                       .addMemOperand(LoadMMO);
             }
             if (Opc == G_MEMCPY || Opc == G_MEMCPY_INLINE) {
-              auto IntegerAddress = [&](Register R) {
-                auto *Def = getDefIgnoringCopies(R, MRI);
-                return Def && Def->getOpcode() == G_INTTOPTR
-                           ? Def->getOperand(1).getReg()
-                           : Register();
+              // A pointer advanced before the copy and its final address
+              // can both be relative to the original cursor. Compare offsets
+              // at the pointer width so that wrapping additions agree.
+              unsigned Width = LenTy.getSizeInBits();
+              auto Address = [&](Register R, APInt Offset) {
+                for (unsigned Depth = 0; Depth != 8; ++Depth) {
+                  auto *Def = getDefIgnoringCopies(R, MRI);
+                  if (!Def)
+                    break;
+                  if (Def->getOpcode() == G_INTTOPTR &&
+                      MRI.getType(Def->getOperand(1).getReg())
+                              .getSizeInBits() == Width) {
+                    R = Def->getOperand(1).getReg();
+                    continue;
+                  }
+                  if (Def->getOpcode() != G_PTR_ADD &&
+                      Def->getOpcode() != G_ADD)
+                    break;
+                  auto Add = getIConstantVRegValWithLookThrough(
+                      Def->getOperand(2).getReg(), MRI);
+                  if (!Add)
+                    break;
+                  Offset += Add->Value.zextOrTrunc(Width);
+                  R = Def->getOperand(1).getReg();
+                }
+                return std::make_pair(getSrcRegIgnoringCopies(R, MRI), Offset);
               };
-              Register SrcInteger = IntegerAddress(SrcReg);
-              Register DstInteger = IntegerAddress(DstReg);
+              auto Length = ConstLen->Value.zextOrTrunc(Width);
+              auto SrcEnd = Address(SrcReg, Length);
+              auto DstEnd = Address(DstReg, Length);
               SmallVector<MachineInstr *, 4> Ends;
               unsigned Budget = 128;
               for (auto It = std::next(MI.getIterator());
@@ -1500,14 +1522,13 @@ LegalizerHelper::LegalizeResult Z80LegalizerInfo::legalizeMemIntrinsic(
                 }
                 if (!Offset ||
                     MRI.getType(It->getOperand(0).getReg()).getSizeInBits() !=
-                        LenTy.getSizeInBits() ||
-                    Offset->Value.zextOrTrunc(LenTy.getSizeInBits()) !=
-                        ConstLen->Value.zextOrTrunc(LenTy.getSizeInBits()))
+                        Width)
                   continue;
+                auto End = Address(Base, Offset->Value.zextOrTrunc(Width));
                 Register EndReg;
-                if (Base == SrcReg || Base == SrcInteger)
+                if (End == SrcEnd)
                   EndReg = HL;
-                else if (Base == DstReg || Base == DstInteger)
+                else if (End == DstEnd)
                   EndReg = DE;
                 if (!EndReg)
                   continue;
