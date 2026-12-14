@@ -417,6 +417,18 @@ static bool isByteALU(unsigned Opc) {
   }
 }
 
+// Pseudos lowered by the assembly printer may exchange all pairs even
+// when only one alternate register appears in their operands.
+static bool usesAlternatePair(const MachineInstr &MI,
+                              const TargetRegisterInfo &TRI) {
+  return llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+    return MO.isReg() && MO.getReg() &&
+           (TRI.regsOverlap(MO.getReg(), Z80::BC_ALT) ||
+            TRI.regsOverlap(MO.getReg(), Z80::DE_ALT) ||
+            TRI.regsOverlap(MO.getReg(), Z80::HL_ALT));
+  });
+}
+
 bool Plan::checkBlock(MachineBasicBlock &BB, Mode State, const Poll *Wait) {
   bool Swapped = false, Loaded = false, Dirty = false, HighChanged = false;
   MachineInstr *Copy = nullptr;
@@ -462,15 +474,7 @@ bool Plan::checkBlock(MachineBasicBlock &BB, Mode State, const Poll *Wait) {
       Loaded = false;
       continue;
     }
-    // Some late pseudos expand to an EXX pair in the assembly printer.
-    // Even a transfer through another pair would expose the wrong bank.
-    if (State == Mode::Enabled &&
-        llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
-          return MO.isReg() && MO.getReg() &&
-                 (TRI.regsOverlap(MO.getReg(), Z80::BC_ALT) ||
-                  TRI.regsOverlap(MO.getReg(), Z80::DE_ALT) ||
-                  TRI.regsOverlap(MO.getReg(), Z80::HL_ALT));
-        }))
+    if (State == Mode::Enabled && usesAlternatePair(MI, TRI))
       return false;
     // Each masked update must both start and end with the memory value in
     // the pair. A byte store is sufficient only if the high lane is unchanged.
@@ -550,6 +554,18 @@ static void exchange(MachineInstr &Before, const Z80InstrInfo &TII) {
       MO.setIsUndef(true);
 }
 
+static void eraseTransfers(ArrayRef<MachineInstr *> Erase) {
+  for (auto *MI : Erase) {
+    auto &BB = *MI->getParent();
+    auto I = MI->eraseFromParent();
+    if (I != BB.end() && I != BB.begin() && I->getOpcode() == Z80::EXX16 &&
+        std::prev(I)->getOpcode() == Z80::EXX16) {
+      std::prev(I)->eraseFromParent();
+      I->eraseFromParent();
+    }
+  }
+}
+
 void Plan::apply(const Foreground &FG, const Z80InstrInfo &TII) {
   for (auto *MI : FG.Publish) {
     auto &BB = *MI->getParent();
@@ -574,15 +590,144 @@ void Plan::apply(const Foreground &FG, const Z80InstrInfo &TII) {
     Load->eraseFromParent();
     Use->eraseFromParent();
   }
-  for (auto *MI : Erase) {
-    auto &BB = *MI->getParent();
-    auto I = MI->eraseFromParent();
-    if (I != BB.end() && I != BB.begin() && I->getOpcode() == Z80::EXX16 &&
-        std::prev(I)->getOpcode() == Z80::EXX16) {
-      std::prev(I)->eraseFromParent();
-      I->eraseFromParent();
+  eraseTransfers(Erase);
+}
+
+// Track the physical location of an invariant across EXX. At a join only
+// locations agreed on by every predecessor remain available. A call's mask
+// describes the result at its return, while its body can itself be interrupted.
+static bool holdsConstant(MachineFunction &Root, const Foreground *FG,
+                          MachineModuleInfo &MMI, MCRegister Pair,
+                          MCRegister Alt, int64_t Value,
+                          ArrayRef<MachineInstr *> Erase) {
+  const auto &TRI = *Root.getSubtarget().getRegisterInfo();
+  struct Locations {
+    bool Primary, Alternate;
+  };
+  DenseMap<MachineBasicBlock *, Locations> Incoming;
+  SmallVector<MachineBasicBlock *, 16> Work;
+  auto Visit = [&](MachineBasicBlock *BB, Locations L) {
+    auto [It, New] = Incoming.try_emplace(BB, L);
+    auto &Old = It->second;
+    if (!New && (!Old.Primary || L.Primary) && (!Old.Alternate || L.Alternate))
+      return;
+    Old.Primary &= L.Primary;
+    Old.Alternate &= L.Alternate;
+    Work.push_back(BB);
+  };
+  Visit(&Root.front(), {false, !FG});
+  while (!Work.empty()) {
+    auto *BB = Work.pop_back_val();
+    auto Known = Incoming.lookup(BB);
+    bool Enabled = FG && FG->Blocks.lookup(BB) == Mode::Enabled;
+    MachineInstr *Delay = nullptr;
+    for (auto &MI : *BB) {
+      if (MI.isDebugInstr() || MI.isInlineAsm())
+        continue;
+      if (llvm::is_contained(Erase, &MI)) {
+        if (MI.getOpcode() == Z80::LD16ri ? !Known.Primary : !Known.Alternate)
+          return false;
+        continue;
+      }
+      if (Enabled && !Known.Alternate && Delay != &MI)
+        return false;
+      if (MI.getOpcode() == Z80::EXX16) {
+        std::swap(Known.Primary, Known.Alternate);
+        continue;
+      }
+      if (MI.getOpcode() == Z80::EI && FG) {
+        // An EXX in the delay slot restores the alternate bank before the
+        // first possible interrupt.
+        Enabled = true;
+        if (auto *Next = nextCode(MI);
+            Next && Next->getOpcode() == Z80::EXX16) {
+          Delay = Next;
+          if (!Known.Primary)
+            return false;
+          continue;
+        }
+        if (!Known.Alternate)
+          return false;
+      }
+      if (MI.getOpcode() == Z80::DI)
+        Enabled = false;
+      if (MI.isCall()) {
+        if (FG) {
+          auto *C = callee(MI, MMI);
+          if (!C)
+            return false;
+          if (!starting(FG->Blocks.lookup(&C->front())))
+            Visit(&C->front(), Known);
+        }
+        if (llvm::none_of(MI.operands(), [](const MachineOperand &MO) {
+              return MO.isRegMask();
+            }))
+          return false;
+      }
+      if (Enabled && !MI.isCall() && !MI.isReturn() &&
+          usesAlternatePair(MI, TRI))
+        return false;
+      if (MI.modifiesRegister(Pair, &TRI))
+        Known.Primary = MI.getOpcode() == Z80::LD16ri &&
+                        MI.getOperand(0).getReg() == Pair &&
+                        MI.getOperand(1).isImm() &&
+                        MI.getOperand(1).getImm() == Value;
+      if (MI.modifiesRegister(Alt, &TRI))
+        Known.Alternate = false;
+      if (!FG && MI.isReturn() && !Known.Alternate)
+        return false;
+    }
+    for (auto *Succ : BB->successors())
+      Visit(Succ, Known);
+  }
+  return true;
+}
+
+static bool shareConstant(MachineFunction &Root, MachineFunction &IRQ,
+                          const Foreground &FG, MachineModuleInfo &MMI,
+                          MCRegister Pair, MCRegister Alt) {
+  MachineInstr *Save = nullptr, *Init = nullptr;
+  bool Swapped = false;
+  for (auto &MI : IRQ.front()) {
+    if (MI.isCall() || MI.isTerminator())
+      break;
+    if (!Swapped && MI.getOpcode() == Z80::BANK_PUSH16 &&
+        MI.getOperand(0).getReg() == Alt &&
+        MI.getFlag(MachineInstr::FrameSetup))
+      Save = &MI;
+    if (MI.getOpcode() == Z80::EXX16)
+      Swapped = !Swapped;
+    if (Swapped && MI.getOpcode() == Z80::LD16ri &&
+        MI.getOperand(0).getReg() == Pair && MI.getOperand(1).isImm()) {
+      Init = &MI;
+      break;
     }
   }
+  if (!Save || !Init || !IRQ.front().pred_empty())
+    return false;
+  SmallVector<MachineInstr *, 4> Erase{Save, Init};
+  for (auto &BB : IRQ) {
+    if (BB.empty() || !BB.back().isReturn()) {
+      if (BB.succ_empty())
+        return false;
+      continue;
+    }
+    auto Restore = llvm::find_if(BB, [&](MachineInstr &MI) {
+      return MI.getOpcode() == Z80::BANK_POP16 &&
+             MI.getOperand(0).getReg() == Alt &&
+             MI.getFlag(MachineInstr::FrameDestroy);
+    });
+    if (Restore == BB.end() || BB.back().getOpcode() != Z80::RETI16)
+      return false;
+    Erase.push_back(&*Restore);
+  }
+  int64_t Value = Init->getOperand(1).getImm();
+  if (Erase.size() == 2 ||
+      !holdsConstant(Root, &FG, MMI, Pair, Alt, Value, {}) ||
+      !holdsConstant(IRQ, nullptr, MMI, Pair, Alt, Value, Erase))
+    return false;
+  eraseTransfers(Erase);
+  return true;
 }
 
 /// Keep private words in the pairs selected by the interrupt handler when
@@ -719,15 +864,23 @@ bool Z80InterruptState::runOnModule(Module &M) {
       Plans.push_back(std::move(P));
     }
   }
-  if (Plans.empty())
-    return false;
-  for (auto &[MF, P] : Polls)
-    P.apply(TII);
+  SmallVector<MCRegister, 3> Shared;
+  if (!Plans.empty())
+    for (auto &[MF, P] : Polls)
+      P.apply(TII);
   for (auto &P : Plans) {
     for (auto *MI : P.Erase)
       FG.Active.insert(MI->getMF());
     P.apply(FG, TII);
+    Shared.push_back(P.Alt);
   }
+  for (auto [Pair, Alt] :
+       {std::pair{Z80::HL, Z80::HL_ALT}, std::pair{Z80::DE, Z80::DE_ALT},
+        std::pair{Z80::BC, Z80::BC_ALT}})
+    if (shareConstant(*Root, *IRQ, FG, MMI, Pair, Alt))
+      Shared.push_back(Alt);
+  if (Shared.empty())
+    return false;
   // Removing a push also moves each later save nearer the return address.
   auto &Saves = Frame.getCalleeSavedInfo();
   unsigned Removed = 0;
@@ -735,8 +888,7 @@ bool Z80InterruptState::runOnModule(Module &M) {
     int FI = Save.getFrameIdx();
     if (Save.isSpilledToReg() || Frame.getStackID(FI) != TargetStackID::NoAlloc)
       continue;
-    if (llvm::any_of(Plans,
-                     [&](const Plan &P) { return P.Alt == Save.getReg(); })) {
+    if (llvm::is_contained(Shared, Save.getReg())) {
       Removed += Frame.getObjectSize(FI);
       Frame.RemoveStackObject(FI);
     } else if (Removed)

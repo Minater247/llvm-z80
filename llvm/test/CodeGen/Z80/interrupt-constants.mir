@@ -1,0 +1,80 @@
+# RUN: llc -mattr=+alternate-regs,+whole-program-interrupt-abi -start-before=z80-interrupt-state -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=BOTH
+# RUN: sed 's/NOP/$c = INC8r $c, implicit-def $f/' %s > %t.change.mir
+# RUN: llc -mattr=+alternate-regs,+whole-program-interrupt-abi -start-before=z80-interrupt-state -verify-machineinstrs %t.change.mir -o - | FileCheck %s --check-prefix=ONE
+# RUN: sed 's/NOP/$bc = LD16ri 8193/' %s > %t.different.mir
+# RUN: llc -mattr=+alternate-regs,+whole-program-interrupt-abi -start-before=z80-interrupt-state -verify-machineinstrs %t.different.mir -o - | FileCheck %s --check-prefix=ONE
+# RUN: sed 's/^    LD8pg .*/    $c = INC8r $c, implicit-def $f/' %s > %t.clobber.mir
+# RUN: llc -mattr=+alternate-regs,+whole-program-interrupt-abi -start-before=z80-interrupt-state -verify-machineinstrs %t.clobber.mir -o - | FileCheck %s --check-prefix=ONE
+# RUN: llc -mattr=+alternate-regs -start-before=z80-interrupt-state -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=OFF
+
+# BOTH-LABEL: irq:
+# BOTH-NOT: push
+# BOTH-NOT: ld bc,
+# BOTH-NOT: ld hl,
+# BOTH: ld a, (bc)
+# BOTH: ld (hl), a
+# BOTH-NOT: pop
+# BOTH: reti
+#
+# A clobber in either the foreground loop or the handler invalidates only its pair.
+# ONE-LABEL: irq:
+# ONE: push bc
+# ONE-NOT: push hl
+# ONE: ld bc, 8192
+# ONE-NOT: ld hl,
+# ONE: ld a, (bc)
+# ONE: pop bc
+# ONE: reti
+#
+# OFF-LABEL: irq:
+# OFF: push bc
+# OFF: push hl
+# OFF: ld bc, 8192
+# OFF: ld hl, 12345
+# OFF: pop hl
+# OFF: pop bc
+# OFF: reti
+--- |
+  target triple = "z80"
+  define void @irq() nounwind "interrupt"="Generic" { ret void }
+  define void @run() noreturn nounwind { unreachable }
+...
+---
+name: irq
+body: |
+  bb.0:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    frame-setup BANK_PUSH16 $bc_alt, implicit-def $sps, implicit $sps
+    frame-setup BANK_PUSH16 $hl_alt, implicit-def $sps, implicit $sps
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $bc = LD16ri 8192
+    $hl = LD16ri 12345
+    $a = LD8ap $bc :: (volatile load (s8))
+    LD8pg $hl, $a :: (volatile store (s8))
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $hl_alt = frame-destroy BANK_POP16 implicit-def $sps, implicit $sps
+    $bc_alt = frame-destroy BANK_POP16 implicit-def $sps, implicit $sps
+    EI
+    RETI16 implicit-def $sps, implicit $sps
+...
+---
+name: run
+body: |
+  bb.0:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    $bc = LD16ri 8192
+    $hl = LD16ri 12345
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    EI
+    JQ %bb.1
+
+  bb.1:
+    liveins: $bc, $de, $hl, $bc_alt, $de_alt, $hl_alt
+    DI
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    NOP
+    EI
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit $hl, implicit $de, implicit $bc, implicit $hl_alt, implicit $de_alt, implicit $bc_alt
+    JQ %bb.1
+...
