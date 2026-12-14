@@ -1,5 +1,6 @@
 # RUN: llc -start-before=z80-regalloc -verify-machineinstrs -verify-regalloc %s -o - | FileCheck %s
-# RUN: %python %S/Inputs/loop-pair-placement.py llc %s %t.mir
+# RUN: llc -mcpu=z180 -start-before=z80-regalloc -verify-machineinstrs -verify-regalloc %s -o /dev/null
+# RUN: %python %S/Inputs/loop-pair-placement.py llc llvm-nm %s %t.mir
 #
 # The three-to-one profile pays for moving the cursor into HL once.
 # The fallback uses BC until both exits restore the cursor there.

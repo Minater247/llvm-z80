@@ -21,6 +21,7 @@
 #include "Z80InstrInfo.h"
 #include "Z80MachineFunctionInfo.h"
 #include "Z80Subtarget.h"
+#include "Z80Timing.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -2154,6 +2155,34 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
   return MCRegister();
 }
 
+// A cursor can stay in BC for a bytewise transfer if the block copy
+// would otherwise move it into a fixed pair and back.
+static unsigned cursorCopyLength(const MachineInstr &MI, Register Cursor,
+                                 MCRegister Pair) {
+  const auto *Count = MI.getPrevNode();
+  if (!Count || Count->getOpcode() != Z80::LD16ri ||
+      Count->getOperand(0).getReg() != Z80::BC ||
+      !Count->getOperand(1).isImm() || MI.hasOrderedMemoryRef())
+    return 0;
+  auto Length = Count->getOperand(1).getImm();
+  if (Length <= 0 || Length > UINT16_MAX)
+    return 0;
+  auto Transfers = [](const MachineInstr *Copy, Register Dst, Register Src,
+                      bool Input) {
+    for (unsigned I = 0; I != 2 && Copy && Copy->isFullCopy(); ++I) {
+      if (Copy->getOperand(0).getReg() == Dst &&
+          Copy->getOperand(1).getReg() == Src)
+        return true;
+      Copy = Input ? Copy->getPrevNode() : Copy->getNextNode();
+    }
+    return false;
+  };
+  if (!Transfers(Count->getPrevNode(), Pair, Cursor, true) ||
+      !Transfers(MI.getNextNode(), Cursor, Pair, false))
+    return 0;
+  return Length;
+}
+
 /// Free a primary pair for a profitable cursor loop, returning true after
 /// splitting the cursor. Failed repairs restore the original placements.
 bool Z80RegisterAllocator::relocateLoopBlockers(
@@ -2189,6 +2218,10 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
       SmallVector<Register, 8> Blockers;
       bool Legal = true;
       unsigned Scanned = 0;
+      std::optional<int> ScalarExtraBytes;
+      double ScalarSaving = 0;
+      bool CanReuse =
+          TimeBudget && Original == Z80::BC && ST->enableMachineScheduler();
       for (auto *MBB : Loop->blocks()) {
         SlotIndex Begin = LIS->getMBBStartIdx(MBB);
         SlotIndex End = LIS->getMBBEndIdx(MBB);
@@ -2217,6 +2250,22 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
             Legal = false;
             break;
           }
+          if (CanReuse && Inst.getOpcode() == Z80::LDIR16) {
+            unsigned N = cursorCopyLength(Inst, LI.reg(), Target);
+            Z80::Timing Time(*ST);
+            if (!N || !Time.available()) {
+              ScalarExtraBytes.reset();
+              CanReuse = false;
+            } else {
+              // Each byte needs two accesses and two increments. LDIR
+              // needs a count load and two pair transfers.
+              ScalarExtraBytes =
+                  ScalarExtraBytes.value_or(0) + int(4 * N) - (3 + 2 + 4);
+              double Freq = MBFI->getBlockFreqRelativeToEntryBlock(MBB);
+              double Counted = 16 + 10 + Time.repeat(Z80::LDIR16, N);
+              ScalarSaving += Freq * (Counted - 26 * N);
+            }
+          }
           if (!Inst.isDebugInstr() &&
               LI.liveAt(LIS->getInstructionIndex(Inst).getRegSlot()))
             for (const auto &MO : Inst.operands())
@@ -2228,6 +2277,35 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
       }
       if (!Legal || Blockers.empty() || Blockers.size() > 8)
         continue;
+      // Retaining the constant in its original pair saves a reload
+      // only on the path that uses it. Charge both paths at their own
+      // frequencies when the two layouts have equal size.
+      if (ScalarExtraBytes && *ScalarExtraBytes <= 3) {
+        for (Register R : Blockers) {
+          auto *Def = MRI->getUniqueVRegDef(R);
+          if (!Def || Def->getOpcode() != Z80::LD16ri ||
+              !Def->getOperand(1).isImm() || VRM->getPhys(R) != Target)
+            continue;
+          for (const auto &MI : reverse(*Entry)) {
+            if (++Scanned > MaxLoopScan)
+              break;
+            if (!MI.modifiesRegister(Target, TRI))
+              continue;
+            if (MI.getOpcode() == Z80::LD16ri &&
+                MI.getOperand(0).getReg() == Target &&
+                MI.getOperand(1).isIdenticalTo(Def->getOperand(1))) {
+              Budget -= 3 - *ScalarExtraBytes;
+              TimeBudget -=
+                  ScalarSaving +
+                  10 * MBFI->getBlockFreqRelativeToEntryBlock(Def->getParent());
+            }
+            break;
+          }
+          break;
+        }
+        if (Budget < 0 || (Budget == 0 && TimeBudget <= 0))
+          continue;
+      }
       SmallVector<Register, 8> DirectBlockers = Blockers;
       auto SpillCheapBlocker = [&] {
         if (DirectBlockers.size() != 1)
