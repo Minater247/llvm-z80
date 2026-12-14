@@ -1,0 +1,62 @@
+# RUN: llc -mtriple=z80 -run-pass=machine-scheduler -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mtriple=z80 -start-before=machine-scheduler -verify-machineinstrs -verify-misched %s -o %t.s
+# RUN: FileCheck %s --check-prefix=ASM < %t.s
+# RUN: %python %S/Inputs/schedule-arithmetic.py %t.s
+
+# Keep the accumulator operation ahead of the word arithmetic when both
+# inputs to the add also have to survive the store.
+# CHECK-LABEL: name: crowded
+# CHECK: LD16rm 200
+# CHECK: OR8ar
+# CHECK: LD16rm 202
+# CHECK: LD16rm 204
+# CHECK: LD16rm 280
+# CHECK: LD16rm 282
+# CHECK: ADD16rr
+# ASM-LABEL: crowded:
+# ASM-NOT: (ix -
+# ASM: ret
+---
+name: crowded
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %10:r16 = LD16rm 200 :: (volatile load (s16))
+    %11:r16 = LD16rm 202 :: (volatile load (s16))
+    %12:r16 = LD16rm 204 :: (volatile load (s16))
+    %4:a16 = LD16rm 280 :: (volatile load (s16))
+    %5:o16 = LD16rm 282 :: (volatile load (s16))
+    %6:r8 = LD8ri 22
+    %4 = ADD16rr %4, %5, implicit-def dead $f
+    $a = COPY %10.sub_low
+    OR8ar %6, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    LD16mr 102, %4 :: (volatile store (s16))
+    LD16mr 104, %5 :: (volatile store (s16))
+    LD16mr 110, %10 :: (volatile store (s16))
+    LD16mr 112, %11 :: (volatile store (s16))
+    LD16mr 114, %12 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: name: spare_pairs
+# CHECK: ADD16rr
+# CHECK: OR8ar
+---
+name: spare_pairs
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %10:r16 = LD16rm 200 :: (volatile load (s16))
+    %4:a16 = LD16rm 280 :: (volatile load (s16))
+    %5:o16 = LD16rm 282 :: (volatile load (s16))
+    %6:r8 = LD8ri 22
+    %4 = ADD16rr %4, %5, implicit-def dead $f
+    $a = COPY %10.sub_low
+    OR8ar %6, implicit-def $a, implicit-def dead $f, implicit $a
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    LD16mr 102, %4 :: (volatile store (s16))
+    LD16mr 104, %5 :: (volatile store (s16))
+    LD16mr 110, %10 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
