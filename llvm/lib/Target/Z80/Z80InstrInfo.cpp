@@ -31,6 +31,14 @@
 #include <iterator>
 using namespace llvm;
 
+// The instruction following EI executes before interrupts are accepted.
+bool Z80::followsEI(const MachineInstr &MI) {
+  auto *Prev = MI.getPrevNode();
+  while (Prev && Prev->isMetaInstruction())
+    Prev = Prev->getPrevNode();
+  return Prev && Prev->getOpcode() == Z80::EI;
+}
+
 #define DEBUG_TYPE "z80-instr-info"
 
 #define GET_INSTRINFO_CTOR_DTOR

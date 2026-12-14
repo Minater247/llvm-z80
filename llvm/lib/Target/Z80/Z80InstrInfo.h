@@ -21,6 +21,9 @@ unsigned bankAddCost(MCRegister Dst, MCRegister Src, bool Bytes);
 /// Return whether an alternate pair save or restore needs an exchange before
 /// and after the stack operation, respectively.
 std::pair<bool, bool> bankStackExchanges(const MachineInstr &MI);
+
+/// Return whether MI occupies the interrupt delay slot after EI.
+bool followsEI(const MachineInstr &MI);
 } // namespace Z80
 
 class Z80Subtarget;

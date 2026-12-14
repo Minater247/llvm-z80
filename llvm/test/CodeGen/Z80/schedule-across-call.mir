@@ -1,0 +1,112 @@
+# RUN: llc -run-pass=machine-scheduler -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -start-before=machine-scheduler -verify-misched -verify-machineinstrs %s -o %t.s
+# RUN: %python %S/Inputs/schedule-across-call.py %t.s
+
+--- |
+  target triple = "z80"
+  declare void @callee()
+  define void @sink_sum() { ret void }
+  define void @last_input() { ret void }
+  define void @early_use() { ret void }
+  define void @live_flags() { ret void }
+  define void @protected() { ret void }
+...
+---
+name: sink_sum
+tracksRegLiveness: true
+# CHECK-LABEL: name: sink_sum
+# CHECK: CALL16
+# CHECK: COPY %0
+# CHECK: ADD16rr
+# CHECK: LD16mr 100
+body: |
+  bb.0:
+    liveins: $hl, $de
+    %0:a16 = COPY $hl
+    %1:o16 = COPY $de
+    %2:a16 = COPY %0
+    %2 = ADD16rr %2, %1, implicit-def dead $f
+    CALL16 @callee, csr_z80_c, implicit $sps
+    LD16mr 100, %2 :: (volatile store (s16))
+    LD16mr 102, %0 :: (volatile store (s16))
+    LD16mr 104, %1 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: last_input
+tracksRegLiveness: true
+# CHECK-LABEL: name: last_input
+# CHECK: ADD16rr
+# CHECK: CALL16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    %0:a16 = COPY $hl
+    %1:o16 = COPY $de
+    %2:a16 = COPY %0
+    %2 = ADD16rr %2, %1, implicit-def dead $f
+    CALL16 @callee, csr_z80_c, implicit $sps
+    LD16mr 100, %2 :: (volatile store (s16))
+    LD16mr 102, %0 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: early_use
+tracksRegLiveness: true
+# CHECK-LABEL: name: early_use
+# CHECK: ADD16rr
+# CHECK: CALL16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    %0:a16 = COPY $hl
+    %1:o16 = COPY $de
+    %2:a16 = COPY %0
+    %2 = ADD16rr %2, %1, implicit-def dead $f
+    LD16mr 98, %2 :: (volatile store (s16))
+    CALL16 @callee, csr_z80_c, implicit $sps
+    LD16mr 100, %2 :: (volatile store (s16))
+    LD16mr 102, %0 :: (volatile store (s16))
+    LD16mr 104, %1 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: live_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_flags
+# CHECK: ADD16rr
+# CHECK: CALL16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    %0:a16 = COPY $hl
+    %1:o16 = COPY $de
+    %2:a16 = COPY %0
+    %2 = ADD16rr %2, %1, implicit-def dead $f
+    CALL16 @callee, csr_z80_c, implicit $sps, implicit-def $f
+    $a = COPY $f
+    LD16mr 100, %2 :: (volatile store (s16))
+    LD16mr 102, %0 :: (volatile store (s16))
+    LD16mr 104, %1 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: protected
+tracksRegLiveness: true
+# CHECK-LABEL: name: protected
+# CHECK: ADD16rr
+# CHECK: CALL16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    %0:a16 = COPY $hl
+    %1:o16 = COPY $de
+    EI
+    %2:a16 = COPY %0
+    %2 = ADD16rr %2, %1, implicit-def dead $f
+    CALL16 @callee, csr_z80_c, implicit $sps
+    LD16mr 100, %2 :: (volatile store (s16))
+    LD16mr 102, %0 :: (volatile store (s16))
+    LD16mr 104, %1 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
