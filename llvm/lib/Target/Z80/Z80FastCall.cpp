@@ -10,6 +10,7 @@
 #include "Z80.h"
 #include "Z80CallingConv.h"
 #include "Z80TargetMachine.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
@@ -96,7 +97,35 @@ static bool reachesAccumulator(const Argument &A) {
   return false;
 }
 
+// The initial cursor of a copy loop may reach the transfer through several
+// loop headers. Follow only uses that leave the address unchanged.
+static void scoreCopyCursor(Preference &P, const PHINode &Phi,
+                            SmallPtrSetImpl<const Value *> &Seen) {
+  SmallVector<const Value *, 8> Work{&Phi};
+  while (!Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (const User *U : V->users()) {
+      if (auto *MT = dyn_cast<MemTransferInst>(U)) {
+        if (MT->getRawDest() == V)
+          P.prefer(Z80::DE, 8);
+        if (MT->getRawSource() == V)
+          P.prefer(Z80::HL, 8);
+      } else if (isa<PHINode, IntToPtrInst>(U))
+        Work.push_back(U);
+      else if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
+        if (GEP->getNumIndices() == 1 &&
+            GEP->getSourceElementType()->isIntegerTy(8) &&
+            isa<ConstantPointerNull>(GEP->getPointerOperand()))
+          Work.push_back(U);
+      }
+    }
+  }
+}
+
 static void scoreUses(Preference &P, const Value &V) {
+  SmallPtrSet<const Value *, 8> Seen;
   for (const Use &U : V.uses()) {
     User *I = U.getUser();
     if (P.Ty->isIntegerTy(8)) {
@@ -109,7 +138,9 @@ static void scoreUses(Preference &P, const Value &V) {
         P.prefer(Z80::A, 4);
       continue;
     }
-    if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+    if (auto *Phi = dyn_cast<PHINode>(I)) {
+      scoreCopyCursor(P, *Phi, Seen);
+    } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
       if (GEP->getPointerOperand() != &V &&
           isa<ConstantPointerNull>(GEP->getPointerOperand()) &&
           GEP->getNumIndices() == 1)
