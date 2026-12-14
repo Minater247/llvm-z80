@@ -622,10 +622,28 @@ static bool hasEmptyFrame(MachineFunction &MF, ArrayRef<CalleeSavedInfo> CSI) {
   return true;
 }
 
-// A private accumulator spill can occupy the high byte of a pushed AF.
-// Every incoming edge must agree on the stack depth, and POP AF must not
-// replace flags that the reload leaves live.
-static void foldAccumulatorSpill(MachineFunction &MF) {
+static bool isWordSpillSlot(const MachineFrameInfo &MFI, int FI) {
+  return FI >= 0 && MFI.isSpillSlotObjectIndex(FI) &&
+         MFI.getStackID(FI) == TargetStackID::Default &&
+         MFI.getObjectSize(FI) == 2;
+}
+
+static int wordSpill(const MachineInstr &MI, const MachineFrameInfo &MFI) {
+  if ((MI.getOpcode() != Z80::LD88ro && MI.getOpcode() != Z80::LD88or) ||
+      MI.isBundled() || MI.getNumOperands() != 3 || !MI.hasOneMemOperand() ||
+      MI.hasOrderedMemoryRef())
+    return -1;
+  unsigned Op = MI.getOpcode() == Z80::LD88ro ? 1 : 0;
+  if (!MI.getOperand(Op).isFI() || !MI.getOperand(Op + 1).isImm() ||
+      MI.getOperand(Op + 1).getImm())
+    return -1;
+  int FI = MI.getOperand(Op).getIndex();
+  return isWordSpillSlot(MFI, FI) ? FI : -1;
+}
+
+// Every incoming edge must agree on the stack depth. A byte spill can
+// occupy the high byte of AF if the reload can also replace the flags.
+static void foldSingleSpill(MachineFunction &MF) {
   auto &MFI = MF.getFrameInfo();
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   if (!ST.is16Bit() || ST.hasEZ80Ops() || !MF.getRegInfo().tracksLiveness() ||
@@ -642,7 +660,7 @@ static void foldAccumulatorSpill(MachineFunction &MF) {
     if (MFI.isDeadObjectIndex(I))
       continue;
     if (Slot != -1 || !MFI.isSpillSlotObjectIndex(I) ||
-        MFI.getObjectSize(I) != 1 ||
+        (MFI.getObjectSize(I) != 1 && MFI.getObjectSize(I) != 2) ||
         MFI.getStackID(I) != TargetStackID::Default)
       return;
     Slot = I;
@@ -655,7 +673,8 @@ static void foldAccumulatorSpill(MachineFunction &MF) {
   DenseMap<MachineBasicBlock *, bool> Depth;
   SmallVector<MachineBasicBlock *, 8> Work{&MF.front()};
   Depth[&MF.front()] = false;
-  SmallVector<MachineInstr *, 4> Accesses;
+  const bool Word = MFI.getObjectSize(Slot) == 2;
+  SmallVector<std::pair<MachineInstr *, bool>, 4> Accesses;
   while (!Work.empty()) {
     auto *BB = Work.pop_back_val();
     if (BB->hasAddressTaken() || BB->isEHPad() ||
@@ -678,21 +697,27 @@ static void foldAccumulatorSpill(MachineFunction &MF) {
         return;
       if (llvm::none_of(MI.operands(), [](auto &MO) { return MO.isFI(); }))
         continue;
-      int FI;
-      if (MI.getOpcode() != (Saved ? Z80::LD8ro : Z80::LD8or) ||
-          MI.getNumOperands() != 3 || !MI.hasOneMemOperand() ||
-          MI.hasOrderedMemoryRef() ||
-          (Saved ? TII.isLoadFromStackSlot(MI, FI)
-                 : TII.isStoreToStackSlot(MI, FI)) != Z80::A ||
-          FI != Slot)
+      bool Load = MI.mayLoad();
+      if (Word) {
+        if (wordSpill(MI, MFI) != Slot || (Load && !Saved))
+          return;
+      } else {
+        int FI;
+        if (MI.getOpcode() != (Saved ? Z80::LD8ro : Z80::LD8or) ||
+            MI.getNumOperands() != 3 || !MI.hasOneMemOperand() ||
+            MI.hasOrderedMemoryRef() ||
+            (Saved ? TII.isLoadFromStackSlot(MI, FI)
+                   : TII.isStoreToStackSlot(MI, FI)) != Z80::A ||
+            FI != Slot)
+          return;
+      }
+      if (!Load && MI.getOperand(2).isUndef())
         return;
-      Reload |= Saved;
-      if (!Saved && MI.getOperand(2).isUndef())
-        return;
-      Accesses.push_back(&MI);
-      Saved = !Saved;
+      Reload |= Load;
+      Accesses.emplace_back(&MI, !Load && Saved);
+      Saved = !Load;
     }
-    if (Reload) {
+    if (Reload && !Word) {
       LiveRegUnits Live(TRI);
       Live.addLiveOuts(*BB);
       for (auto &MI : reverse(*BB)) {
@@ -714,13 +739,26 @@ static void foldAccumulatorSpill(MachineFunction &MF) {
   }
   if (Depth.size() != MF.size() || Accesses.empty())
     return;
-  for (auto *MI : Accesses) {
+  for (auto [MI, Overwrite] : Accesses) {
     bool Load = MI->mayLoad();
-    auto Op = BuildMI(*MI->getParent(), MI, MI->getDebugLoc(),
-                      TII.get(Load ? Z80::POP16AF : Z80::PUSH16AF));
-    if (!Load) {
-      Op->findRegisterUseOperand(Z80::AF, nullptr)->setIsUndef();
-      Op.addReg(Z80::A, RegState::Implicit);
+    auto &BB = *MI->getParent();
+    DebugLoc DL = MI->getDebugLoc();
+    if (Word) {
+      // A second store replaces the entire saved word, so an interrupt
+      // may reuse its space while SP advances to the original depth.
+      if (Overwrite) {
+        BuildMI(BB, MI, DL, TII.get(Z80::INC16s));
+        BuildMI(BB, MI, DL, TII.get(Z80::INC16s));
+      }
+      BuildMI(BB, MI, DL, TII.get(Load ? Z80::POP16r : Z80::PUSH16r))
+          .add(MI->getOperand(Load ? 0 : 2));
+    } else {
+      auto Op =
+          BuildMI(BB, MI, DL, TII.get(Load ? Z80::POP16AF : Z80::PUSH16AF));
+      if (!Load) {
+        Op->findRegisterUseOperand(Z80::AF, nullptr)->setIsUndef();
+        Op.addReg(Z80::A, RegState::Implicit);
+      }
     }
     MI->eraseFromParent();
   }
@@ -732,7 +770,7 @@ bool Z80FrameLowering::assignCalleeSavedSpillSlots(
     std::vector<CalleeSavedInfo> &CSI) const {
   auto &FuncInfo = *MF.getInfo<Z80MachineFunctionInfo>();
   useStackArgumentPops(MF, CSI);
-  foldAccumulatorSpill(MF);
+  foldSingleSpill(MF);
   // Decide after allocation so an unexpected spill cannot invalidate the
   // reserved-register set used by the allocator.
   if (hasEmptyFrame(MF, CSI))
@@ -845,25 +883,6 @@ static bool canUseStackTop(const MachineFunction &MF) {
          !ST.getRegisterInfo()->hasStackRealignment(MF) &&
          !MFI.hasVarSizedObjects() && !MFI.hasOpaqueSPAdjustment() &&
          MFI.getSavePoints().empty() && MFI.getRestorePoints().empty();
-}
-
-static bool isWordSpillSlot(const MachineFrameInfo &MFI, int FI) {
-  return FI >= 0 && MFI.isSpillSlotObjectIndex(FI) &&
-         MFI.getStackID(FI) == TargetStackID::Default &&
-         MFI.getObjectSize(FI) == 2;
-}
-
-static int wordSpill(const MachineInstr &MI, const MachineFrameInfo &MFI) {
-  if ((MI.getOpcode() != Z80::LD88ro && MI.getOpcode() != Z80::LD88or) ||
-      MI.isBundled() || MI.getNumOperands() != 3 || !MI.hasOneMemOperand() ||
-      MI.hasOrderedMemoryRef())
-    return -1;
-  unsigned Op = MI.getOpcode() == Z80::LD88ro ? 1 : 0;
-  if (!MI.getOperand(Op).isFI() || !MI.getOperand(Op + 1).isImm() ||
-      MI.getOperand(Op + 1).getImm())
-    return -1;
-  int FI = MI.getOperand(Op).getIndex();
-  return isWordSpillSlot(MFI, FI) ? FI : -1;
 }
 
 void Z80FrameLowering::orderFrameObjects(const MachineFunction &MF,

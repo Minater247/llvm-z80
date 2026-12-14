@@ -36,9 +36,22 @@ def outer_shell(program):
     code = program.code
     assert code[:3] == [('push', ['ix']), ('ld', ['ix', '0']),
                        ('add', ['ix', 'sp'])], code[:3]
-    end = next(i for i, (op, _) in enumerate(code) if op == 'ret')
-    assert code[end-2:end+1] == [('ld', ['sp', 'ix']), ('pop', ['ix']), ('ret', [])]
-    excluded = set(range(3)) | set(range(end-2, end+1))
+    excluded = set(range(3))
+    ends = [i for i, (op, _) in enumerate(code) if op == 'ret']
+    assert ends
+    fixed = code[ends[0]-2] == ('ld', ['sp', 'ix'])
+    for end in ends:
+        assert code[end-1:end+1] == [('pop', ['ix']), ('ret', [])]
+        excluded.update((end-1, end))
+        assert (code[end-2] == ('ld', ['sp', 'ix'])) == fixed
+        if fixed:
+            excluded.add(end-2)
+            if (code[end-3][0] == 'ld' and code[end-3][1][0] == 'a' and
+                    re.fullmatch(r'\(ix - \d+\)', code[end-3][1][1])):
+                excluded.add(end-3)
+    # Without fixed allocation a push preserves a live value across a call.
+    if not fixed:
+        return excluded
     i = 3
     # Fixed stack allocation uses pushes/decrements or a negative IY offset.
     while code[i] in [('push', ['iy']), ('push', ['hl']), ('dec', ['sp'])]:
@@ -48,10 +61,6 @@ def outer_shell(program):
             re.fullmatch(r'-\d+', code[i][1][1])):
         assert code[i+1:i+3] == [('add', ['iy', 'sp']), ('ld', ['sp', 'iy'])]
         excluded.update(range(i, i+3))
-    # A final reload into A is the scalar return transfer, not mixer work.
-    if (code[end-3][0] == 'ld' and code[end-3][1][0] == 'a' and
-            re.fullmatch(r'\(ix - \d+\)', code[end-3][1][1])):
-        excluded.add(end-3)
     return excluded
 
 
@@ -59,7 +68,7 @@ def check(runner, workers, random_cases=128, calls_per_block=1):
     rng = random.Random(0x24781)
     programs = {name: execution.Program(runner + '\n' + worker)
                 for name, worker in workers.items()}
-    exclusions = {name: outer_shell(p) for name, p in programs.items()}
+    exclusions = outer_shell(execution.Program(runner))
     times = {name: {n: [] for n in (0, 1, 2)} for name in workers}
     inclusive = copy.deepcopy(times)
     cases = [(pos, blocks, 0, 0) for pos in (0, 127, 252, 254, 255)
@@ -97,7 +106,7 @@ def check(runner, workers, random_cases=128, calls_per_block=1):
         expected[state+2:state+4] = (src+2*blocks).to_bytes(2, 'little')
         for name, program in programs.items():
             cpu = copy.deepcopy(initial)
-            cpu.run(program, entry='pcm_run', untimed=exclusions[name])
+            cpu.run(program, entry='pcm_run', untimed=exclusions)
             assert cpu.stop_reason == 'return' and cpu.calls == calls_per_block*blocks, (name, 'calls', cpu.calls, blocks)
             assert cpu.get('a') == blocks, (name, 'return value', cpu.get('a'), blocks)
             assert cpu.sp == initial.sp+2 and cpu.get('ix') == initial.get('ix'), (name, 'ABI')
@@ -117,6 +126,6 @@ def check(runner, workers, random_cases=128, calls_per_block=1):
     return {'cases_per_implementation': len(cases),
             'comparison_by_completed_blocks': {name: metrics(v) for name, v in times.items()},
             'entry_exit_inclusive': {name: metrics(v) for name, v in inclusive.items()},
-            'excluded_outer_instructions': {name: [programs[name].code[i] for i in sorted(indices)]
-                                             for name, indices in exclusions.items()}}
+            'excluded_outer_instructions': {name: [programs[name].code[i] for i in sorted(exclusions)]
+                                             for name in programs}}
 
