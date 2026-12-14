@@ -1,24 +1,28 @@
 # RUN: llc -start-before=z80-regalloc -verify-machineinstrs -verify-regalloc %s -o - | FileCheck %s
 # RUN: %python %S/Inputs/loop-pair-placement.py llc %s %t.mir
 #
-# The cursor crosses an HL definition before the loop. The two paths use HL
-# for different purposes. Keeping the cursor in HL allows LDIR to update it
-# directly while BC holds the temporary address on the other path.
-# Both loop exits reach the same block and share the return copy.
+# The three-to-one profile pays for moving the cursor into HL once.
+# The fallback uses BC until both exits restore the cursor there.
 # CHECK-LABEL: copies:
 # CHECK: ld l, c
 # CHECK-NEXT: ld h, b
 # CHECK: [[LOOP:.LBB[0-9]+_[0-9]+]]:
-# CHECK: ld a, (hl)
+# CHECK-NEXT: ld a, (hl)
 # CHECK-NEXT: inc hl
+# CHECK-NEXT: or a
+# CHECK-NEXT: jr z, [[FALLBACK:.LBB[0-9]+_[0-9]+]]
 # CHECK: ld bc, 3
 # CHECK-NEXT: ldir
-# CHECK-NOT: ld c, l
-# CHECK: ld bc, 512
-# CHECK-NEXT: ld a, (bc)
-# CHECK: jr nz, [[LOOP]]
-# CHECK: ld c, l
+# CHECK: dec iyl
+# CHECK-NEXT: jr nz, [[LOOP]]
+# CHECK: .cfi_remember_state
+# CHECK-NEXT: ld c, l
 # CHECK-NEXT: ld b, h
+# CHECK: ret
+# CHECK: [[FALLBACK]]:
+# CHECK-NEXT: .cfi_restore_state
+# CHECK-NEXT: ld bc, 512
+# CHECK-NEXT: ld a, (bc)
 --- |
   target triple = "z80"
   define void @copies() optsize minsize { ret void }

@@ -658,6 +658,222 @@ static bool foldConditionalReturns(MachineFunction &MF, const Z80InstrInfo &TII,
   return Changed;
 }
 
+static bool movableBlock(const MachineBasicBlock &BB) {
+  return !BB.isEHPad() && !BB.hasAddressTaken() &&
+         !BB.isMachineBlockAddressTaken() && !BB.hasLabelMustBeEmitted() &&
+         !BB.isBeginSection() && !BB.isEndSection() &&
+         BB.getAlignment() == Align(1);
+}
+
+// Bound the displacement of branches across the reordered blocks even if
+// every other branch in the span needs its long encoding.
+static bool fitsShortBranches(MachineBasicBlock *First, MachineBasicBlock *Last,
+                              const Z80InstrInfo &TII) {
+  unsigned Size = 0;
+  for (auto *BB = First; BB && Size <= 127; BB = BB->getNextNode()) {
+    if (BB->getAlignment() != Align(1) || !First->sameSection(BB))
+      return false;
+    for (auto &MI : *BB) {
+      if (MI.isInlineAsm() || MI.isBundled())
+        return false;
+      if (MI.isCFIInstruction()) {
+        unsigned Index = MI.getOperand(0).getCFIIndex();
+        auto Op = BB->getParent()->getFrameInstructions()[Index].getOperation();
+        if (BB->getNextNode() || Op == MCCFIInstruction::OpRememberState ||
+            Op == MCCFIInstruction::OpRestoreState)
+          return false;
+      }
+      if (MI.isMetaInstruction())
+        continue;
+      if (MI.getOpcode() == Z80::JQ || MI.getOpcode() == Z80::JQCC)
+        Size += 3;
+      else if (MI.isPseudo())
+        Size += TII.getEmissionPseudoSize(MI).value_or(128);
+      else
+        Size += TII.getInstSizeInBytes(MI);
+    }
+    if (BB == Last)
+      return Size <= 127;
+  }
+  return false;
+}
+
+static bool canFollowReturn(MachineBasicBlock &End) {
+  return !End.getNextNode() && End.isReturnBlock() &&
+         End.getLastNonDebugInstr()->isBarrier() && !End.isEHPad() &&
+         !End.isEndSection();
+}
+
+static void movePastReturn(MachineBasicBlock *Cold, MachineBasicBlock *End,
+                           const Z80InstrInfo &TII) {
+  auto &MF = *End->getParent();
+  Cold->moveAfter(End);
+  if (llvm::any_of(
+          *End, [](const MachineInstr &MI) { return MI.isCFIInstruction(); })) {
+    // The cold block runs with the frame intact, even though the
+    // preceding block has already described its epilogue.
+    BuildMI(*End, End->begin(), DebugLoc(),
+            TII.get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(
+            MF.addFrameInst(MCCFIInstruction::createRememberState(nullptr)));
+    BuildMI(*Cold, Cold->begin(), DebugLoc(),
+            TII.get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(
+            MF.addFrameInst(MCCFIInstruction::createRestoreState(nullptr)));
+  }
+}
+
+// Let the main path fall into the epilogue when the intervening block
+// branches back to its predecessor.
+static bool removeExitJump(MachineFunction &MF, const Z80InstrInfo &TII) {
+  if (MF.empty() || !canFollowReturn(MF.back()))
+    return false;
+  auto *End = &MF.back();
+  auto *Tail = End->getPrevNode();
+  if (!Tail || !movableBlock(*Tail) || Tail->pred_size() != 1 ||
+      Tail->empty() ||
+      (Tail->back().getOpcode() != Z80::JQ &&
+       Tail->back().getOpcode() != Z80::JQCC))
+    return false;
+  auto *Prev = Tail->getPrevNode();
+  if (!Prev || !Tail->isSuccessor(Prev) || Prev->empty() ||
+      !Tail->back().getOperand(0).isMBB() ||
+      Tail->back().getOperand(0).getMBB() != Prev ||
+      Prev->back().getOpcode() != Z80::JQ ||
+      !Prev->back().getOperand(0).isMBB() ||
+      Prev->back().getOperand(0).getMBB() != End)
+    return false;
+  auto *From = *Tail->pred_begin();
+  if (From == End || From == Tail || !fitsShortBranches(From, End, TII))
+    return false;
+  if (Tail->back().getOpcode() == Z80::JQCC) {
+    // The jump moves to the other exit. Count only paths known to reach
+    // Prev when bounding the frequency of its current exit.
+    if (!Tail->isSuccessor(End) || !Tail->hasSuccessorProbabilities() ||
+        !From->hasSuccessorProbabilities() ||
+        !Prev->hasSuccessorProbabilities())
+      return false;
+    double Reach = 0;
+    for (auto *Succ : From->successors())
+      if (Succ == Prev || (Succ->succ_size() == 1 && Succ->isSuccessor(Prev)))
+        Reach += Z80::Timing::probability(*From, *Succ);
+    if (Reach * Z80::Timing::probability(*Prev, *End) <=
+        Z80::Timing::probability(*From, *Tail) *
+            Z80::Timing::probability(*Tail, *End))
+      return false;
+    Tail->splice(Tail->end(), Prev, Prev->back().getIterator());
+  } else {
+    Prev->back().eraseFromParent();
+  }
+  movePastReturn(Tail, End, TII);
+  MF.RenumberBlocks();
+  return true;
+}
+
+static bool favorFrequentFallthrough(MachineFunction &MF,
+                                     const Z80InstrInfo &TII,
+                                     const Z80::Timing &Time) {
+  bool Changed = false;
+  for (auto &Head : MF) {
+    if (Head.succ_size() != 2 || !Head.hasSuccessorProbabilities())
+      continue;
+    auto Br = Head.getFirstTerminator();
+    if (Br == Head.end() || Br->getOpcode() != Z80::JQCC ||
+        std::next(Br) != Head.end() || !Br->getOperand(0).isMBB() ||
+        isCountdown(*Br))
+      continue;
+    auto *Hot = Head.getNextNode();
+    auto *Cold = Br->getOperand(0).getMBB();
+    if (!Hot || Hot->getNextNode() != Cold || !Head.isSuccessor(Hot) ||
+        !Head.isSuccessor(Cold) || Hot->pred_size() != 1 ||
+        Cold->pred_size() != 1)
+      continue;
+    auto *Join = Cold->getNextNode();
+    if (!Join || !Hot->isSuccessor(Join) || !Cold->isSuccessor(Join) ||
+        !Head.sameSection(Hot) || !Head.sameSection(Cold) ||
+        !Head.sameSection(Join))
+      continue;
+    auto Jump = Hot->getFirstTerminator();
+    if (Jump == Hot->end())
+      continue;
+    bool HotExit = Jump->getOpcode() == Z80::JQCC;
+    if (HotExit && Hot->succ_size() == 2 && Jump->getOperand(0).isMBB() &&
+        canFollowReturn(*Jump->getOperand(0).getMBB()) &&
+        Hot->hasSuccessorProbabilities())
+      ++Jump;
+    else if (Hot->succ_size() != 1)
+      continue;
+    if (Jump == Hot->end() || Jump->getOpcode() != Z80::JQ ||
+        std::next(Jump) != Hot->end() || !Jump->getOperand(0).isMBB() ||
+        Jump->getOperand(0).getMBB() != Join)
+      continue;
+    double P = Time.probability(Head, *Hot);
+    double Continue = 1;
+    auto Test = Cold->getFirstTerminator();
+    bool SideExit = Test != Cold->end();
+    auto *End = HotExit ? &MF.back() : Join;
+    if (SideExit) {
+      if (Test->getOpcode() != Z80::JQCC || std::next(Test) != Cold->end() ||
+          !Test->getOperand(0).isMBB() || Cold->succ_size() != 2 ||
+          !Cold->hasSuccessorProbabilities() || isCountdown(*Test))
+        continue;
+      End = Test->getOperand(0).getMBB();
+      if (!canFollowReturn(*End) || !Cold->sameSection(End))
+        continue;
+      Continue = Time.probability(*Cold, *Join);
+    } else if (Cold->succ_size() != 1)
+      continue;
+
+    // Swapping two arms reverses the entry test. Moving an arm past
+    // its exit instead reverses that arm's test and keeps both edges
+    // on the hot path as fallthroughs.
+    auto &Reverse = SideExit ? *Test : *Br;
+    auto CC = Z80::CondCode(Reverse.getOperand(1).getImm());
+    auto BranchCost = [&](double Taken) {
+      double Absolute = Time.cycles(Z80::JP16CC);
+      if (CC > Z80::CondCode::LAST_SIMPLE_COND)
+        return Absolute;
+      double Relative = Time.conditional(Z80::JRCC, Taken);
+      return MF.getFunction().hasOptSize() ? Relative
+                                           : std::min(Absolute, Relative);
+    };
+    // Without a measured profile, require the eliminated jumps to cover
+    // even the full taken-branch penalty at the head of the diamond.
+    double Taken = SideExit ? 1 - Continue : 1 - P;
+    double Penalty = MF.getFunction().hasProfileData()
+                         ? BranchCost(1 - Taken) - BranchCost(Taken)
+                         : BranchCost(1) - BranchCost(0);
+    double Extra = SideExit ? (1 - P) * Penalty : Penalty;
+    double Saved = HotExit ? P * Time.probability(*Hot, *Join) : P;
+    double Jumps = Saved - (1 - P) * (SideExit ? Taken : 1);
+    if (Jumps * Time.cycles(Z80::JR) <= Extra)
+      continue;
+
+    bool AfterReturn = HotExit || SideExit || canFollowReturn(*Join);
+    if (!movableBlock(*Hot) || !movableBlock(*Cold) ||
+        Join->getAlignment() != Align(1) ||
+        !fitsShortBranches(Hot, AfterReturn ? End : Cold, TII))
+      continue;
+    if (SideExit || !AfterReturn)
+      Reverse.getOperand(1).setImm(Z80::GetOppositeBranchCondition(CC));
+    Cold->splice(Cold->end(), Hot, Jump);
+    if (SideExit) {
+      Test->getOperand(0).setMBB(Join);
+      Jump->getOperand(0).setMBB(End);
+    }
+    if (AfterReturn)
+      movePastReturn(Cold, End, TII);
+    else {
+      Br->getOperand(0).setMBB(Hot);
+      Cold->moveBefore(Hot);
+    }
+    Changed = true;
+  }
+  if (Changed)
+    MF.RenumberBlocks();
+  return Changed;
+}
+
 bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   auto &STI = MF.getSubtarget<Z80Subtarget>();
@@ -691,6 +907,10 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
                    !MF.getFunction().hasOptNone();
   if (UseTiming && MF.getProperties().hasTracksLiveness())
     Changed |= foldConditionalReturns(MF, TII, Time);
+  if (UseTiming) {
+    Changed |= favorFrequentFallthrough(MF, TII, Time);
+    Changed |= removeExitJump(MF, TII);
+  }
   BranchTracker Tracker(MF);
   bool PreferSpeed = UseTiming && !MF.getFunction().hasOptSize();
   auto PreferAbsolute = [&](MachineInstr &MI) {

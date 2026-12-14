@@ -227,6 +227,8 @@ MCRegister Z80InstrInfo::getAFTransferScratch(const MachineInstr &MI) {
 
 std::optional<unsigned>
 Z80InstrInfo::getEmissionPseudoSize(const MachineInstr &MI) const {
+  if (MI.isMetaInstruction())
+    return 0;
   // These atomic pseudos are expanded by the assembly printer, after
   // scheduling and liveness-based optimizations. Branch relaxation needs their
   // exact encoded size, including an index prefix on the main-bank operand.
