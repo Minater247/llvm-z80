@@ -38,6 +38,7 @@ set(sources
   GISel/Z80UnrollLd.cpp
   Z80StackStream.cpp
   Z80StatePromotion.cpp
+  Z80FastCall.cpp
   Z80PrepareDispatch.cpp
   Z80PrepareLoops.cpp
   Z80PrepareAddresses.cpp

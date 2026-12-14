@@ -19,6 +19,7 @@
 #include "Z80MachineFunctionInfo.h"
 #include "Z80RegisterInfo.h"
 #include "Z80Subtarget.h"
+#include "Z80TargetMachine.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/GlobalISel/MIPatternMatch.h"
@@ -41,18 +42,25 @@ Z80CallLowering::Z80CallLowering(const Z80TargetLowering &TLI)
 
 namespace {
 
-struct BankValueAssigner : CallLowering::OutgoingValueAssigner {
+struct Z80ValueAssigner : CallLowering::OutgoingValueAssigner {
   SmallVector<MCPhysReg, 3> Regs;
+  ArrayRef<MCPhysReg> Primary;
   bool StateResult = false;
 
-  BankValueAssigner(CCAssignFn *Fn, const Function *F)
+  Z80ValueAssigner(CCAssignFn *Fn, const Function *F, const MachineFunction &MF)
       : OutgoingValueAssigner(Fn) {
-    if (F && F->hasFnAttribute("z80-bank-layout") &&
+    if (!F)
+      return;
+    const auto &TM = static_cast<const Z80TargetMachine &>(MF.getTarget());
+    bool IsReturn = Fn == RetCC_Z80;
+    if (const auto *Layout = TM.getFastCallLayout(F))
+      Primary = IsReturn ? Layout->Results : Layout->Args;
+    if (F->hasFnAttribute("z80-bank-layout") &&
         (F->getCallingConv() == CallingConv::Z80_BankState ||
          (F->getCallingConv() == CallingConv::Fast &&
           F->hasFnAttribute("z80-address-arguments"))))
       Regs = getZ80BankLayout(*F);
-    StateResult = Fn == RetCC_Z80 && F &&
+    StateResult = IsReturn &&
                   F->getCallingConv() == CallingConv::Z80_BankState &&
                   F->getReturnType()->isStructTy();
   }
@@ -61,11 +69,16 @@ struct BankValueAssigner : CallLowering::OutgoingValueAssigner {
                  CCValAssign::LocInfo LocInfo,
                  const CallLowering::ArgInfo &Info, ISD::ArgFlagsTy Flags,
                  CCState &State) override {
-    if (Regs.empty() || ValVT != MVT::i16 ||
-        !(Flags.isInReg() || (StateResult && ValNo == 0)))
+    MCRegister R;
+    if (!Regs.empty() && ValVT == MVT::i16 &&
+        (Flags.isInReg() || (StateResult && ValNo == 0))) {
+      R = State.AllocateReg(Regs);
+    } else if (!Primary.empty()) {
+      R = State.AllocateReg(Primary[ValNo]);
+    } else {
       return OutgoingValueAssigner::assignArg(ValNo, OrigVT, ValVT, LocVT,
                                               LocInfo, Info, Flags, State);
-    MCRegister R = State.AllocateReg(Regs);
+    }
     if (!R)
       return true;
     State.addLoc(CCValAssign::getReg(ValNo, ValVT, R, LocVT, LocInfo));
@@ -346,7 +359,16 @@ bool Z80CallLowering::doCallerAndCalleePassArgsTheSameWay(
   CallingConv::ID CalleeCC = Info.CallConv;
   CallingConv::ID CallerCC = CallerF.getCallingConv();
 
-  // If the calling conventions match, then everything must be the same.
+  // A tail jump bypasses the caller's return copies.
+  const auto &TM = static_cast<const Z80TargetMachine &>(MF.getTarget());
+  auto Results = [&](const Function *F) -> ArrayRef<MCPhysReg> {
+    if (const auto *Layout = TM.getFastCallLayout(F))
+      return Layout->Results;
+    return {};
+  };
+  if (Results(&CallerF) != Results(calledFunction(Info)))
+    return false;
+
   if (CalleeCC == CallerCC)
     return true;
 
@@ -378,7 +400,7 @@ bool Z80CallLowering::areCalleeOutgoingArgsTailCallable(
   SmallVector<CCValAssign, 16> OutLocs;
   CCState OutInfo(CalleeCC, false, MF, OutLocs, CallerF.getContext());
 
-  BankValueAssigner CalleeAssigner(CC_Z80, calledFunction(Info));
+  Z80ValueAssigner CalleeAssigner(CC_Z80, calledFunction(Info), MF);
   if (!determineAssignments(CalleeAssigner, OutArgs, OutInfo)) {
     LLVM_DEBUG(dbgs() << "... Could not analyze call operands.\n");
     return false;
@@ -585,7 +607,7 @@ bool Z80CallLowering::lowerTailCall(MachineIRBuilder &MIRBuilder,
   // by -tailcallopt. For sibcalls, the memory operands for the call are
   // already available in the caller's incoming argument space.
   unsigned NumBytes = 0;
-  BankValueAssigner CalleeAssigner(CC_Z80, calledFunction(Info));
+  Z80ValueAssigner CalleeAssigner(CC_Z80, calledFunction(Info), MF);
   if (!IsSibCall) {
     // We aren't sibcalling, so we need to compute FPDiff. We need to do this
     // before handling assignments, because FPDiff must be known for memory
@@ -708,7 +730,7 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
                  .addRegMask(TRI.getCalleePreservedMask(MF, Info.CallConv,
                                                         calledFunction(Info)));
 
-  BankValueAssigner Assigner(CC_Z80, calledFunction(Info));
+  Z80ValueAssigner Assigner(CC_Z80, calledFunction(Info), MF);
   CallArgHandler Handler(MIRBuilder, MRI, MIB);
   if (!determineAndHandleAssignments(Handler, Assigner, OutArgs, MIRBuilder,
                                      Info.CallConv, Info.IsVarArg))
@@ -731,7 +753,7 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
   // implicit-define of the call instruction.
 
   if (!InArgs.empty()) {
-    BankValueAssigner Assigner(RetCC_Z80, calledFunction(Info));
+    Z80ValueAssigner Assigner(RetCC_Z80, calledFunction(Info), MF);
     CallReturnHandler Handler(MIRBuilder, MRI, MIB);
     if (!determineAndHandleAssignments(Handler, Assigner, InArgs, MIRBuilder,
                                        Info.CallConv, Info.IsVarArg))
@@ -866,7 +888,7 @@ bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
   if (!MBB.empty())
     MIRBuilder.setInstr(*MBB.begin());
 
-  BankValueAssigner Assigner(CC_Z80, &F);
+  Z80ValueAssigner Assigner(CC_Z80, &F, MF);
   FormalArgHandler Handler(MIRBuilder, MRI);
   if (!determineAndHandleAssignments(Handler, Assigner, SplitArgs, MIRBuilder,
                                      F.getCallingConv(), F.isVarArg()))
@@ -939,7 +961,7 @@ bool Z80CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
       splitToValueTypes(CurArgInfo, SplitArgs, DL, F.getCallingConv());
     }
 
-    BankValueAssigner Assigner(RetCC_Z80, &F);
+    Z80ValueAssigner Assigner(RetCC_Z80, &F, MF);
     Z80OutgoingValueHandler Handler(MIRBuilder, MRI, MIB);
     if (!determineAndHandleAssignments(Handler, Assigner, SplitArgs, MIRBuilder,
                                        F.getCallingConv(), F.isVarArg()))

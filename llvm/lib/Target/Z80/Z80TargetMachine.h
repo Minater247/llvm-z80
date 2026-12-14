@@ -15,6 +15,7 @@
 #define LLVM_LIB_TARGET_Z80_Z80TARGETMACHINE_H
 
 #include "Z80Subtarget.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/CodeGen/CodeGenTargetMachineImpl.h"
 #include "llvm/Support/CodeGen.h"
@@ -23,7 +24,13 @@
 
 namespace llvm {
 
+struct Z80FastCallLayout {
+  SmallVector<MCPhysReg, 4> Args;
+  SmallVector<MCPhysReg, 4> Results;
+};
+
 class Z80TargetMachine : public CodeGenTargetMachineImpl {
+  DenseMap<const Function *, Z80FastCallLayout> FastCalls;
   std::unique_ptr<TargetLoweringObjectFile> TLOF;
   mutable StringMap<std::unique_ptr<Z80Subtarget>> SubtargetMap;
 
@@ -37,6 +44,11 @@ public:
   bool useIPRA() const override { return true; }
   TargetTransformInfo getTargetTransformInfo(const Function &F) const override;
   void reset() override;
+  void planFastCalls(Module &M);
+  const Z80FastCallLayout *getFastCallLayout(const Function *F) const {
+    auto It = FastCalls.find(F);
+    return It == FastCalls.end() ? nullptr : &It->second;
+  }
   const Z80Subtarget *getSubtargetImpl(const Function &F) const override;
 
   // Set up the pass pipeline.

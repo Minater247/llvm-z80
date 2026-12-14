@@ -285,7 +285,10 @@ Z80TargetMachine::Z80TargetMachine(const Target &T, const Triple &TT,
   setGlobalISelAbort(GlobalISelAbortMode::Enable);
 }
 
-void Z80TargetMachine::reset() { SubtargetMap.clear(); }
+void Z80TargetMachine::reset() {
+  SubtargetMap.clear();
+  FastCalls.clear();
+}
 
 const Z80Subtarget *
 Z80TargetMachine::getSubtargetImpl(const Function &F) const {
@@ -369,6 +372,7 @@ void Z80PassConfig::addCodeGenPrepare() {
     addPass(createZ80PrepareLoops(getZ80TargetMachine()));
     addPass(createZ80PrepareAddresses(getZ80TargetMachine()));
     addPass(createZ80PrepareDispatch(getZ80TargetMachine()));
+    addPass(createZ80FastCallPlanner(getZ80TargetMachine()));
   }
 }
 
