@@ -1,0 +1,26 @@
+# RUN: llc -start-before=z80-regalloc -verify-machineinstrs -verify-regalloc %s -o - | FileCheck %s
+# RUN: llc -start-before=z80-regalloc -verify-machineinstrs -verify-regalloc -z80-regalloc-search-budget=0 %s -o - | FileCheck %s
+#
+# Three absolute stores save enough prefixes to pay for copying BC into HL.
+# CHECK-LABEL: broadcast:
+# CHECK: ld l, c
+# CHECK-NEXT: ld h, b
+# CHECK-NEXT: ld (100), hl
+# CHECK-NEXT: ld (102), hl
+# CHECK-NEXT: ld (104), hl
+--- |
+  target triple = "z80"
+  define void @broadcast() optsize minsize { ret void }
+...
+---
+name: broadcast
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc
+    %0:r16 = COPY $bc
+    LD16mr 100, %0 :: (volatile store (s16))
+    LD16mr 102, %0 :: (volatile store (s16))
+    LD16mr 104, %0 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...

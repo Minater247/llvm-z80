@@ -188,11 +188,13 @@ unsigned extraAccessCost(const MachineInstr &MI, unsigned Operand, MCRegister P,
   if ((Opc == Z80::LD8_ADJ && Operand == 1) ||
       ((Opc == Z80::ST8_ADJ || Opc == Z80::ALU8_ADJ) && Operand == 0))
     return isIndex(P) ? (Bytes ? 1 : 8) : (Bytes ? 2 : 12);
-  if ((Opc == Z80::BANK_LD16rm && Operand == 0) ||
-      (Opc == Z80::BANK_LD16mr && Operand == 1)) {
+  // HL needs no prefix for an absolute word transfer. BC and DE use ED.
+  // The common index charge already covers the IX and IY prefixes.
+  if (Opc == Z80::LD16rm || Opc == Z80::LD16mr || Opc == Z80::BANK_LD16rm ||
+      Opc == Z80::BANK_LD16mr) {
     if (Z80::ALT16RegClass.contains(P))
       return P == Z80::HL_ALT ? (Bytes ? 2 : 8) : (Bytes ? 3 : 12);
-    return P == Z80::HL ? 0 : (Bytes ? 1 : 4);
+    return P == Z80::BC || P == Z80::DE ? (Bytes ? 1 : 4) : 0;
   }
   if (Opc == Z80::BANK_LD8pg && Operand == 0) {
     if (Z80::ALT16RegClass.contains(P))
@@ -390,7 +392,8 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
                    Register IgnoreCopiesTo = Register()) const;
   SmallVector<Register, 8> blockers(const LiveInterval &LI, MCRegister P);
   bool search(SmallVector<Register, 8> Regs, unsigned Budget,
-              Register Pending = Register(), bool PreservePrimaryPairs = false);
+              Register Incoming = Register(),
+              bool PreservePrimaryPairs = false);
   bool rematBankCopies(const LiveInterval &LI);
   bool split(const LiveInterval &LI, SmallVectorImpl<Register> &NewRegs,
              bool MainBank = false, MCRegister IndexCandidate = MCRegister(),
@@ -659,12 +662,14 @@ SmallVector<Register, 8> Z80RegisterAllocator::blockers(const LiveInterval &LI,
 }
 
 // Search a bounded group of live ranges for a lower-cost assignment. Costs
-// include instructions, bank transitions and shared callee saves. Pending is
-// the new interval, if any. Other ranges retain feasible assignments when the
-// search fails or exhausts its budget.
+// include instructions, bank transitions and shared callee saves. Incoming
+// identifies the interval being allocated, if any. Failed searches preserve
+// the existing assignments.
 bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
-                                  unsigned Budget, Register Pending,
+                                  unsigned Budget, Register Incoming,
                                   bool PreservePrimaryPairs) {
+  bool Pending = Incoming && !VRM->hasPhys(Incoming);
+  bool PreferPrimary = Incoming && !Pending && isIndex(VRM->getPhys(Incoming));
   if (!RemainingStates || Regs.empty() || Regs.size() > 8)
     return false;
   Budget = std::min(Budget, RemainingStates);
@@ -869,6 +874,12 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
       T.Index.push_back(false);
       for (MCRegister P : O.Resolved) {
         unsigned C = extraAccessCost(*MI, I, P, Bytes);
+        // An index register may be the only legal base for a later range.
+        // When trying to release one, treat primary pairs alike for absolute
+        // transfers. Refinement prices their prefixes once all ranges fit.
+        if (PreferPrimary &&
+            (MI->getOpcode() == Z80::LD16rm || MI->getOpcode() == Z80::LD16mr))
+          C = 0;
         if (I == 0 && MI->getOpcode() == Z80::LD8r0 && P != Z80::A)
           C += Bytes ? 1 : 3;
         Min = std::min(Min, C);
@@ -1907,8 +1918,7 @@ Z80RegisterAllocator::selectOrSplit(const LiveInterval &LI,
     // its blockers is worthwhile only if their increased cost is also paid.
     if (Free)
       Matrix->assign(LI, Free);
-    bool Improved =
-        search(std::move(Region), RepairBudget, Free ? Register() : LI.reg());
+    bool Improved = search(std::move(Region), RepairBudget, LI.reg());
     MCRegister Chosen =
         VRM->hasPhys(LI.reg()) ? VRM->getPhys(LI.reg()) : MCRegister();
     if (Chosen)
