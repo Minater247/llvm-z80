@@ -201,6 +201,44 @@ public:
       UP.OptSizeThreshold = std::max(UP.OptSizeThreshold, 192u);
   }
 
+  InstructionCost
+  getMemoryOpCost(unsigned Opcode, Type *Ty, Align Alignment,
+                  unsigned AddressSpace,
+                  TargetTransformInfo::TargetCostKind Kind,
+                  TargetTransformInfo::OperandValueInfo OpInfo = {},
+                  const Instruction *I = nullptr) const override {
+    using TTI = TargetTransformInfo;
+    if (!ST->is16Bit() || ST->hasZ180Ops() || ST->hasEZ80Ops() ||
+        AddressSpace ||
+        (Opcode != Instruction::Load && Opcode != Instruction::Store) ||
+        !(Ty->isIntegerTy(8) || Ty->isIntegerTy(16) ||
+          (Ty->isPointerTy() && !Ty->getPointerAddressSpace())) ||
+        Kind == TTI::TCK_SizeAndLatency)
+      return BaseT::getMemoryOpCost(Opcode, Ty, Alignment, AddressSpace, Kind,
+                                    OpInfo, I);
+
+    // Use encoded bytes for size and four T-states per unit for speed.
+    auto Cost = [Kind](unsigned Bytes, unsigned Cycles) -> InstructionCost {
+      return Kind == TTI::TCK_CodeSize ? Bytes : (Cycles + 2) / 4;
+    };
+    bool Word = !Ty->isIntegerTy(8);
+    const Value *Ptr = I ? getLoadStorePointerOperand(I) : nullptr;
+    if (Ptr && isa<Constant>(Ptr))
+      return Cost(3, Word ? 16 : 13);
+
+    // Each byte of a word needs its own signed displacement. Addresses
+    // outside that range are computed separately and accessed through a pair.
+    if (auto *GEP = dyn_cast_or_null<GetElementPtrInst>(Ptr)) {
+      const DataLayout &DL = GEP->getDataLayout();
+      APInt Offset(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+      if (GEP->accumulateConstantOffset(DL, Offset) && !Offset.isZero() &&
+          Offset.isSignedIntN(8) && (!Word || Offset.getSExtValue() < 127))
+        return Word ? Cost(6, 38) : Cost(3, 19);
+    }
+    // An indirect word transfer increments the pair between byte accesses.
+    return Word ? Cost(3, 20) : Cost(1, 7);
+  }
+
   InstructionCost getArithmeticInstrCost(
       unsigned Opcode, Type *Ty, TargetTransformInfo::TargetCostKind Kind,
       TargetTransformInfo::OperandValueInfo Op1 = {},
@@ -208,16 +246,48 @@ public:
       ArrayRef<const Value *> Args = {}, const Instruction *Context = nullptr,
       const TargetLibraryInfo *TLibInfo = nullptr,
       ArrayRef<const Value *> Scalars = {}) const override {
-    if (!ST->hasZ180Ops() && !ST->hasEZ80Ops() &&
-        Opcode == Instruction::Add &&
+    using TTI = TargetTransformInfo;
+    if (ST->is16Bit() && !ST->hasZ180Ops() && !ST->hasEZ80Ops() &&
         Ty->isIntegerTy() && Ty->getIntegerBitWidth() > 8 &&
-        (Kind == TargetTransformInfo::TCK_RecipThroughput ||
-         Kind == TargetTransformInfo::TCK_Latency))
-      // Normalize pair arithmetic to a four-T-state byte ALU operation. The
-      // first pair uses ADD at 11 T-states, and subsequent pairs need ADC at
-      // 15. Wider additions cost at least as much as their legalized pieces,
-      // including widths that use runtime helpers.
-      return 3 + 4 * ((Ty->getIntegerBitWidth() + 15) / 16 - 1);
+        Kind != TTI::TCK_SizeAndLatency) {
+      unsigned Bits = Ty->getIntegerBitWidth();
+      unsigned Pairs = divideCeil(Bits, 16u);
+      const auto *K =
+          Args.size() == 2 ? dyn_cast_or_null<ConstantInt>(Args[1]) : nullptr;
+      bool Size = Kind == TTI::TCK_CodeSize;
+      switch (Opcode) {
+      case Instruction::Add:
+      case Instruction::Sub:
+        if (Pairs == 1 && K && (K->isOne() || K->isMinusOne()))
+          return Size ? 1 : 2;
+        if (Size && Pairs > 1)
+          break;
+        if (Size)
+          return Opcode == Instruction::Add ? 1 : 3;
+        // ADD takes 11 T-states. Subtraction clears carry before SBC.
+        // Each additional pair uses a 15-T-state ADC or SBC.
+        return (Opcode == Instruction::Add ? 3 : 5) + 4 * (Pairs - 1);
+      case Instruction::And:
+      case Instruction::Or:
+      case Instruction::Xor:
+        // Each lane passes through A. Constant masks may leave lanes intact.
+        if (!K && !Op2.isConstant())
+          return 3 * divideCeil(Bits, 8u);
+        break;
+      case Instruction::Mul:
+      case Instruction::UDiv:
+      case Instruction::SDiv:
+      case Instruction::URem:
+      case Instruction::SRem:
+        // Even an empty helper needs a three-byte CALL and 27 T-states
+        // for the round trip. Constant divisors and factors can fold.
+        if (!K && !Op2.isConstant())
+          return Size ? 3 : 7;
+        break;
+      default:
+        break;
+      }
+    }
     return BaseT::getArithmeticInstrCost(Opcode, Ty, Kind, Op1, Op2, Args,
                                          Context, TLibInfo, Scalars);
   }
