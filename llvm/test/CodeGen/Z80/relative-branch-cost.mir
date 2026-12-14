@@ -1,0 +1,78 @@
+# RUN: llc -run-pass=z80-branch-select -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mcpu=z180 -run-pass=z80-branch-select -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=Z180
+
+--- |
+  target triple = "z80"
+  define void @likely() { ret void }
+  define void @unlikely() { ret void }
+  define void @small() optsize minsize { ret void }
+  define void @counter() { ret void }
+...
+---
+name: likely
+tracksRegLiveness: true
+# CHECK-LABEL: name: likely
+# CHECK: JP16CC %bb.2
+# Z180-LABEL: name: likely
+# Z180: JRCC %bb.2
+body: |
+  bb.0:
+    successors: %bb.1(0x10000000), %bb.2(0x70000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: unlikely
+tracksRegLiveness: true
+# CHECK-LABEL: name: unlikely
+# CHECK: JRCC %bb.2
+# Z180-LABEL: name: unlikely
+# Z180: JRCC %bb.2
+body: |
+  bb.0:
+    successors: %bb.1(0x70000000), %bb.2(0x10000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: small
+tracksRegLiveness: true
+# CHECK-LABEL: name: small
+# CHECK: JRCC %bb.2
+# Z180-LABEL: name: small
+# Z180: JRCC %bb.2
+body: |
+  bb.0:
+    successors: %bb.1(0x10000000), %bb.2(0x70000000)
+    liveins: $a
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: counter
+tracksRegLiveness: true
+# CHECK-LABEL: name: counter
+# CHECK: DJNZ %bb.0
+body: |
+  bb.0:
+    successors: %bb.0(0x78000000), %bb.1(0x08000000)
+    liveins: $b
+    $b = DEC8r $b, implicit-def $f
+    JQCC %bb.0, 0, implicit $f
+  bb.1:
+    RET16 implicit-def $sps, implicit $sps
+...

@@ -22,9 +22,11 @@
 #include <utility>
 
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
+#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/TargetSchedule.h"
 using namespace llvm;
 
 #define DEBUG_TYPE "z80-branch-select"
@@ -606,6 +608,47 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
     for (auto &MBB : MF)
       Changed |= foldGuardedSubtract(MBB, TII, *STI.getRegisterInfo());
   BranchTracker Tracker(MF);
+  BranchProbability RelativeLimit = BranchProbability::getOne();
+  if (!MF.getFunction().hasOptSize() && !MF.getFunction().hasOptNone() &&
+      STI.enableMachineScheduler()) {
+    TargetSchedModel Model;
+    Model.init(&STI);
+    if (Model.hasInstrSchedModel()) {
+      // JR takes seven T-states on fallthrough. JP costs the same on
+      // either path. Prefer the smaller encoding at the break-even point.
+      constexpr unsigned Fallthrough = 7;
+      unsigned Taken = Model.computeInstrLatency(Z80::JRCC);
+      unsigned Absolute = Model.computeInstrLatency(Z80::JP16CC);
+      if (Taken > Absolute && Absolute >= Fallthrough)
+        RelativeLimit =
+            BranchProbability(Absolute - Fallthrough, Taken - Fallthrough);
+    }
+  }
+  auto PreferAbsolute = [&](MachineInstr &MI) {
+    if (RelativeLimit.isOne() || !MI.getOperand(0).isMBB())
+      return false;
+    auto &BB = *MI.getParent();
+    auto *Target = MI.getOperand(0).getMBB();
+    if (BB.succ_size() != 2 || !BB.hasSuccessorProbabilities() ||
+        !BB.isSuccessor(Target) || &*BB.getFirstTerminator() != &MI)
+      return false;
+    // A relative NZ branch following a countdown can become DJNZ once
+    // the final displacement is known.
+    if (MI.getOperand(1).getImm() == Z80::COND_NZ) {
+      auto *Prev = MI.getPrevNode();
+      if (Prev && Prev->getOpcode() == Z80::DEC8r &&
+          Prev->getOperand(0).getReg() == Z80::B)
+        return false;
+      if (Prev && Prev->getOpcode() == Z80::OR8aa) {
+        auto *Load = Prev->getPrevNode();
+        if (Load && Load->getOpcode() == Z80::LD8gg &&
+            Load->getOperand(1).getReg() == Z80::B)
+          return false;
+      }
+    }
+    return MachineBranchProbabilityInfo().getEdgeProbability(&BB, Target) >
+           RelativeLimit;
+  };
 
   // Phase 1: Collect all basic blocks and branches in reverse.
   LLVM_DEBUG(dbgs() << MF.getName() << ":\n");
@@ -614,7 +657,8 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
       switch (MI.getOpcode()) {
       case Z80::JQCC:
         if (Z80::CondCode(MI.getOperand(1).getImm()) >
-            Z80::CondCode::LAST_SIMPLE_COND) {
+                Z80::CondCode::LAST_SIMPLE_COND ||
+            PreferAbsolute(MI)) {
           makeBranchAbsolute(MI);
           break;
         }
