@@ -15,6 +15,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
@@ -43,14 +44,51 @@ public:
 };
 } // namespace
 
+// Absolute byte stores read A. Keep the arithmetic that produces the byte
+// next to the store so an independent computation cannot evict it from A.
+static bool placeStoreValues(Function &F) {
+  bool Changed = false;
+  for (Instruction &I : instructions(F)) {
+    auto *S = dyn_cast<StoreInst>(&I);
+    if (!S || !isa<Constant>(S->getPointerOperand()) ||
+        !S->getValueOperand()->getType()->isIntegerTy(8))
+      continue;
+    auto *Producer = dyn_cast<Instruction>(S->getValueOperand());
+    auto *Other = dyn_cast_or_null<BinaryOperator>(S->getPrevNode());
+    if (!Producer || !Other || Other == Producer ||
+        Producer->getParent() != S->getParent() ||
+        Producer->getNextNode() != Other || !Other->getType()->isIntegerTy() ||
+        llvm::is_contained(Other->operands(), Producer))
+      continue;
+    Instruction *Start = Producer;
+    while (isa<CastInst>(Start)) {
+      auto *Src = dyn_cast<Instruction>(Start->getOperand(0));
+      if (!Src || Src != Start->getPrevNode() ||
+          llvm::is_contained(Other->operands(), Src))
+        break;
+      Start = Src;
+    }
+    auto *II = dyn_cast<IntrinsicInst>(Start);
+    if (!isa<BinaryOperator>(Start) &&
+        !(II && (II->getIntrinsicID() == Intrinsic::fshl ||
+                 II->getIntrinsicID() == Intrinsic::fshr)))
+      continue;
+    Other->moveBefore(Start->getIterator());
+    Changed = true;
+  }
+  return Changed;
+}
+
 /// Express neighboring byte addresses relative to one live base.
 /// Disjoint constant bits prove that their difference is a fixed displacement.
 /// The base must dominate its neighbor, whose uses are byte loads and stores.
 bool Z80PrepareAddresses::runOnFunction(Function &F) {
   const auto &ST = *TM.getSubtargetImpl(F);
-  if (!ShareAdjacentAddresses || skipFunction(F) || !ST.is16Bit() ||
-      ST.hasEZ80Ops())
+  if (skipFunction(F) || !ST.is16Bit() || ST.hasEZ80Ops())
     return false;
+  bool Changed = placeStoreValues(F);
+  if (!ShareAdjacentAddresses)
+    return Changed;
   struct Address {
     IntToPtrInst *Pointer;
     Value *Base;
@@ -79,15 +117,14 @@ bool Z80PrepareAddresses::runOnFunction(Function &F) {
     if ((Bits.Zero & C->getValue()) != C->getValue())
       continue;
     if (Addresses.size() == 64)
-      return false;
+      return Changed;
     Addresses.push_back({P, B->getOperand(0), C->getValue()});
   }
   if (Addresses.size() < 2)
-    return false;
+    return Changed;
   DominatorTree DT(F);
   SmallPtrSet<IntToPtrInst *, 8> Replaced;
   DenseMap<Value *, SmallVector<Instruction *, 2>> Shared;
-  bool Changed = false;
   for (const auto &A : Addresses)
     for (const auto &B : Addresses) {
       APInt Difference = A.Offset - B.Offset;
