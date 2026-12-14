@@ -271,6 +271,48 @@ Z80PostLegalizerCombiner::Z80PostLegalizerCombiner(bool IsOptNone)
   initializeZ80PostLegalizerCombinerPass(*PassRegistry::getPassRegistry());
 }
 
+// A byte rotate costs one instruction per bit. Consecutive rotations of
+// the same input can often advance one bit at a time, even when the shortest
+// direction from the original value changes halfway through the byte.
+static bool reuseByteRotates(MachineFunction &MF) {
+  auto &MRI = MF.getRegInfo();
+  bool Changed = false;
+  for (auto &MBB : MF) {
+    Register Base, Previous;
+    unsigned Last = 0;
+    for (auto &MI : MBB) {
+      if (MI.isCall() || MI.isInlineAsm()) {
+        Base = Register();
+        continue;
+      }
+      unsigned Opc = MI.getOpcode();
+      if ((Opc != TargetOpcode::G_ROTL && Opc != TargetOpcode::G_ROTR) ||
+          MRI.getType(MI.getOperand(0).getReg()) != LLT::scalar(8))
+        continue;
+      auto C = getIConstantVRegVal(MI.getOperand(2).getReg(), MRI);
+      if (!C)
+        continue;
+      Register Src = MI.getOperand(1).getReg();
+      unsigned Count = C->getZExtValue() & 7;
+      if (Opc == TargetOpcode::G_ROTR)
+        Count = -Count & 7;
+      unsigned Step = (Count - Last) & 7;
+      if (Src == Base && Count > 1 && Count < 7 && (Step == 1 || Step == 7)) {
+        MachineIRBuilder B(MI);
+        auto Amount = B.buildConstant(
+            LLT::scalar(8), Opc == TargetOpcode::G_ROTR ? 8 - Step : Step);
+        MI.getOperand(1).setReg(Previous);
+        MI.getOperand(2).setReg(Amount.getReg(0));
+        Changed = true;
+      }
+      Base = Src;
+      Previous = MI.getOperand(0).getReg();
+      Last = Count;
+    }
+  }
+  return Changed;
+}
+
 /// Reuse preceding byte updates in address construction and PHI inputs.
 /// Equivalent truncations share a base, and additions wrap at byte width.
 /// Address uses require local single-use values. PHI inputs can also use
@@ -408,6 +450,8 @@ bool Z80PostLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
                                     /*CSEInfo*/ nullptr, RuleConfig, ST, MDT,
                                     LI);
   bool Changed = Impl.combineMachineInstrs();
+  if (EnableOpt)
+    Changed |= reuseByteRotates(MF);
   if (ReuseByteOffsets && EnableOpt && MDT && ST.is16Bit() && !ST.hasEZ80Ops())
     Changed |= reuseByteOffsets(MF, *MDT);
   return Changed;
