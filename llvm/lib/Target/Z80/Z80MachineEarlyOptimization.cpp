@@ -68,6 +68,91 @@ static Register accumulatorResult(const MachineInstr *MI) {
   return Register();
 }
 
+static uint8_t getByteMask(Register R, MachineRegisterInfo &MRI) {
+  auto *Def = R ? MRI.getVRegDef(R) : nullptr;
+  if (!accumulatorResult(Def))
+    return 0xff;
+  auto *And = Def->getPrevNode();
+  if (!And || And->isBundled() || And->getOpcode() != Z80::AND8ai ||
+      !And->getOperand(0).isImm())
+    return 0xff;
+  return And->getOperand(0).getImm();
+}
+
+// When a packed byte survives a call, a bit it inherited from a masked
+// input can be tested directly. The other input must be zero at that bit
+// even when the tested input is zero.
+static bool reusePackedBit(MachineBasicBlock &MBB, MachineDominatorTree &DT,
+                           const Z80Subtarget &ST) {
+  auto Branch = MBB.getFirstTerminator();
+  if (Branch == MBB.end() || Branch->getOpcode() != Z80::JQCC ||
+      Branch->isBundled() ||
+      (Branch->getOperand(1).getImm() != Z80::COND_Z &&
+       Branch->getOperand(1).getImm() != Z80::COND_NZ))
+    return false;
+  auto *Test = Branch->getPrevNode();
+  if (!Test || Test->getOpcode() != Z80::OR8aa || Test->isBundled() ||
+      Test->getNumOperands() != 2)
+    return false;
+  auto *Transfer = Test->getPrevNode();
+  Register Masked = accumulatorInput(Transfer);
+  if (!Masked)
+    return false;
+  auto &MRI = MBB.getParent()->getRegInfo();
+  auto *Copy = MRI.getVRegDef(Masked);
+  if (isPlainCopy(Copy) && Copy->getOperand(1).getReg().isVirtual() &&
+      MRI.hasOneNonDBGUse(Masked))
+    Masked = Copy->getOperand(1).getReg();
+  else
+    Copy = nullptr;
+  uint8_t Mask = getByteMask(Masked, MRI);
+  if (!isPowerOf2_32(Mask))
+    return false;
+  for (MCRegister R : {Z80::A, Z80::F})
+    if (MBB.computeRegisterLiveness(ST.getRegisterInfo(), R,
+                                    std::next(Branch)) !=
+        MachineBasicBlock::LQR_Dead)
+      return false;
+
+  for (auto &Merge : MRI.use_nodbg_instructions(Masked)) {
+    if (Merge.getOpcode() != Z80::OR8ar || Merge.isBundled() ||
+        Merge.getNumOperands() != 4 || Merge.getOperand(0).getSubReg() ||
+        Merge.getOperand(0).isUndef() ||
+        (getByteMask(accumulatorInput(Merge.getPrevNode()), MRI) & Mask))
+      continue;
+    auto *Save = Merge.getNextNode();
+    Register Packed = accumulatorResult(Save);
+    if (!Packed || !DT.dominates(Save, Transfer))
+      continue;
+    auto End = Save->getParent() == &MBB ? MachineBasicBlock::iterator(Transfer)
+                                         : Save->getParent()->end();
+    auto Call =
+        std::find_if(std::next(MachineBasicBlock::iterator(Save)), End,
+                     [](const MachineInstr &MI) { return MI.isCall(); });
+    if (Call == End)
+      continue;
+    auto LivesAcrossCall = [&](MachineInstr &Use) {
+      return !Use.isPHI() && &Use != &*Call && DT.dominates(&*Call, &Use) &&
+             (Use.getParent() == &MBB || DT.dominates(&*Branch, &Use));
+    };
+    if (!llvm::any_of(MRI.use_nodbg_instructions(Packed), LivesAcrossCall) ||
+        !MRI.constrainRegClass(Packed, &Z80::G8RegClass))
+      continue;
+    BuildMI(MBB, Test, Test->getDebugLoc(), ST.getInstrInfo()->get(Z80::BIT8gb))
+        .addReg(Packed)
+        .addImm(Log2_32(Mask));
+    MRI.clearKillFlags(Packed);
+    Test->eraseFromParent();
+    Transfer->eraseFromParent();
+    if (Copy) {
+      MRI.markUsesInDebugValueAsUndef(Copy->getOperand(0).getReg());
+      Copy->eraseFromParent();
+    }
+    return true;
+  }
+  return false;
+}
+
 // Calls divide local scheduling regions. Delay a single-use accumulator
 // expression until its consumer when the input already spans that interval.
 static bool sinkAcrossCalls(MachineBasicBlock &MBB, MachineDominatorTree &DT,
@@ -337,8 +422,10 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
   MachineDominatorTree DomTree(MF);
   MachineLoopInfo Loops(DomTree);
   if (CheckCalls)
-    for (auto &MBB : MF)
+    for (auto &MBB : MF) {
       Changed |= sinkAcrossCalls(MBB, DomTree, Loops, TRI);
+      Changed |= reusePackedBit(MBB, DomTree, ST);
+    }
   SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 16> Entries;
   for (auto *Entry : Candidates) {
     auto &MBB = *Entry;

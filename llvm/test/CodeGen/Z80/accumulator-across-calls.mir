@@ -6,6 +6,10 @@
   define void @defer_result() nounwind { ret void }
   define void @last_input_use() nounwind { ret void }
   define void @live_flags() nounwind { ret void }
+  define void @packed_bit() nounwind { ret void }
+  define void @overlap() nounwind { ret void }
+  define void @carry_bit() nounwind { ret void }
+  define void @live_accumulator() nounwind { ret void }
 ...
 ---
 name: defer_result
@@ -82,4 +86,145 @@ body: |
     $a = COPY %0
     ADC8ai 1, implicit-def $a, implicit-def dead $f, implicit $a, implicit $f
     RET16 implicit-def $sps, implicit $sps, implicit $a, implicit $b
+...
+---
+name: packed_bit
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: packed_bit
+# CHECK: %2:g8 = COPY $a
+# CHECK: CALL16
+# CHECK-NEXT: BIT8gb %2, 4
+# CHECK-NEXT: JQCC
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $d, $e
+    $a = COPY $d
+    AND8ai 7, implicit-def $a, implicit-def dead $f, implicit $a
+    %0:r8 = COPY $a
+    $a = COPY $e
+    AND8ai 16, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:r8 = COPY $a
+    $a = COPY %0
+    OR8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    %2:r8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    %3:r8 = COPY %1
+    $a = COPY %3
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    $a = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: overlap
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: overlap
+# CHECK: CALL16
+# CHECK-NOT: BIT8gb
+# CHECK: OR8aa
+# CHECK: JQCC
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $d, $e
+    $a = COPY $d
+    AND8ai 23, implicit-def $a, implicit-def dead $f, implicit $a
+    %0:r8 = COPY $a
+    $a = COPY $e
+    AND8ai 16, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:r8 = COPY $a
+    $a = COPY %0
+    OR8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    %2:r8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    %3:r8 = COPY %1
+    $a = COPY %3
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    $a = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: carry_bit
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: carry_bit
+# CHECK: CALL16
+# CHECK-NOT: BIT8gb
+# CHECK: OR8aa
+# CHECK: JQCC
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $d, $e
+    $a = COPY $d
+    AND8ai 7, implicit-def $a, implicit-def dead $f, implicit $a
+    %0:r8 = COPY $a
+    $a = COPY $e
+    AND8ai 16, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:r8 = COPY $a
+    $a = COPY %0
+    OR8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    %2:r8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    %3:r8 = COPY %1
+    $a = COPY %3
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 3, implicit $f
+    JQ %bb.1
+  bb.1:
+    $a = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: live_accumulator
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: live_accumulator
+# CHECK: CALL16
+# CHECK-NOT: BIT8gb
+# CHECK: OR8aa
+# CHECK: JQCC
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $d, $e
+    $a = COPY $d
+    AND8ai 7, implicit-def $a, implicit-def dead $f, implicit $a
+    %0:r8 = COPY $a
+    $a = COPY $e
+    AND8ai 16, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:r8 = COPY $a
+    $a = COPY %0
+    OR8ar %1, implicit-def $a, implicit-def dead $f, implicit $a
+    %2:r8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    %3:r8 = COPY %1
+    $a = COPY %3
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    $a = COPY %2
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+  bb.2:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
 ...
