@@ -21,6 +21,18 @@
 ; CHECK: call advance
 ; CHECK: ret
 
+; CHECK-LABEL: guarded:
+; CHECK-NOT: call
+; CHECK: ld (hl), 7
+; CHECK: call advance
+; CHECK: ret
+
+; CHECK-LABEL: nested:
+; CHECK-NOT: call
+; CHECK: ld (hl), 7
+; CHECK: call advance
+; CHECK: ret
+
 ; CHECK-LABEL: keep_call:
 ; CHECK: call advance
 ; CHECK: ret
@@ -109,11 +121,60 @@ exit:
   ret void
 }
 
+define internal fastcc void @guarded(i8 %n) nounwind minsize optsize {
+entry:
+  br label %header
+header:
+  %i = phi i8 [ %n, %entry ], [ %next, %latch ]
+  %done = icmp eq i8 %i, 0
+  br i1 %done, label %exit, label %body, !prof !0
+body:
+  call fastcc void @advance()
+  %status = load volatile i8, ptr inttoptr (i16 20 to ptr)
+  %again = icmp ne i8 %status, 0
+  br i1 %again, label %extra, label %latch
+extra:
+  call fastcc void @advance() noinline
+  br label %latch
+latch:
+  %next = add i8 %i, -1
+  br label %header
+exit:
+  ret void
+}
+
+define internal fastcc void @nested(i8 %n) nounwind minsize optsize {
+entry:
+  br label %outer
+outer:
+  %i = phi i8 [ %n, %entry ], [ %next, %latch ]
+  %len = load volatile i8, ptr inttoptr (i16 20 to ptr)
+  %empty = icmp eq i8 %len, 0
+  br i1 %empty, label %latch, label %start, !prof !0
+start:
+  call fastcc void @advance()
+  br label %inner
+inner:
+  %j = phi i8 [ %len, %start ], [ %dec, %inner ]
+  call fastcc void @advance() noinline
+  %dec = add i8 %j, -1
+  %more = icmp ne i8 %dec, 0
+  br i1 %more, label %inner, label %latch
+latch:
+  %next = add i8 %i, -1
+  %done = icmp eq i8 %next, 0
+  br i1 %done, label %exit, label %outer, !prof !0
+exit:
+  ret void
+}
+
 define void @run(i8 %n) nounwind minsize optsize {
   call fastcc void @repeat(i8 %n)
   call fastcc void @clipped(i8 %n)
   call fastcc void @latch(i8 %n)
   call fastcc void @unlikely(i8 %n)
+  call fastcc void @guarded(i8 %n)
+  call fastcc void @nested(i8 %n)
   call fastcc void @keep_call(i8 %n)
   call fastcc void @advance()
   ret void

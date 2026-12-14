@@ -260,10 +260,21 @@ static bool inlineRegionCalls(Function &Leaf, ArrayRef<CallInst *> Calls) {
   return Changed;
 }
 
-// Banked calls on a loop boundary feed the state PHI or consume it
-// directly. Inlining removes a call and return per iteration and lets the
-// caller keep the bank active across adjacent accesses.
-static void inlineBankUpdates(const Functions &Bodies) {
+// Inlining a polling loop makes the caller's loop non-innermost. Wait for
+// strength reduction to choose its counter and for private memory caching
+// to price the live ranges across calls before exposing the nested loop.
+class Z80InlineBankUpdates : public ModulePass {
+public:
+  static char ID;
+  Z80InlineBankUpdates() : ModulePass(ID) {}
+  StringRef getPassName() const override { return "Z80 bank update inlining"; }
+  bool runOnModule(Module &M) override;
+};
+
+char Z80InlineBankUpdates::ID;
+
+bool Z80InlineBankUpdates::runOnModule(Module &M) {
+  bool Changed = false;
   DenseMap<Function *, unsigned> Costs;
   auto LeafCost = [&](Function &Leaf) -> unsigned {
     auto [It, Inserted] = Costs.try_emplace(&Leaf, 0);
@@ -276,13 +287,13 @@ static void inlineBankUpdates(const Functions &Bodies) {
       It->second = Leaf.getInstructionCount();
     return It->second;
   };
-  for (Function *F : Bodies) {
-    if (F->getCallingConv() != CallingConv::Z80_BankState || F->hasOptNone() ||
-        F->hasFnAttribute(Attribute::Cold) ||
-        !F->hasFnAttribute("z80-state-bank") || F->size() < 2)
+  for (Function &F : M) {
+    if (F.getCallingConv() != CallingConv::Z80_BankState || F.hasOptNone() ||
+        F.hasFnAttribute(Attribute::Cold) ||
+        !F.hasFnAttribute("z80-state-bank") || F.size() < 2)
       continue;
     SmallVector<CallInst *, 4> Candidates;
-    for (BasicBlock &BB : *F) {
+    for (BasicBlock &BB : F) {
       CallInst *C = nullptr;
       for (Instruction &I : BB)
         if (isa<CallBase>(I)) {
@@ -301,20 +312,20 @@ static void inlineBankUpdates(const Functions &Bodies) {
           !C->getCalledFunction())
         continue;
       Function *Leaf = C->getCalledFunction();
-      if (!LeafCost(*Leaf) || getZ80BankLayout(*Leaf) != getZ80BankLayout(*F) ||
-          F->getFnAttribute("target-features") !=
+      if (!LeafCost(*Leaf) || getZ80BankLayout(*Leaf) != getZ80BankLayout(F) ||
+          F.getFnAttribute("target-features") !=
               Leaf->getFnAttribute("target-features") ||
           (Leaf->hasFnAttribute(Attribute::NullPointerIsValid) &&
-           !F->hasFnAttribute(Attribute::NullPointerIsValid)))
+           !F.hasFnAttribute(Attribute::NullPointerIsValid)))
         continue;
       Candidates.push_back(C);
     }
     if (Candidates.empty())
       continue;
     CycleInfo CI;
-    CI.compute(*F);
-    BranchProbabilityInfo BPI(*F, CI);
-    BlockFrequencyInfo BFI(*F, BPI, CI);
+    CI.compute(F);
+    BranchProbabilityInfo BPI(F, CI);
+    BlockFrequencyInfo BFI(F, BPI, CI);
     SmallVector<CallInst *, 4> Selected;
     for (CallInst *C : Candidates) {
       auto *BB = C->getParent();
@@ -330,33 +341,59 @@ static void inlineBankUpdates(const Functions &Bodies) {
       auto &Leaf = *C->getCalledFunction();
       auto State =
           llvm::find_if(Leaf.args(), [](auto &A) { return A.hasInRegAttr(); });
-      bool StartsIteration = BB == Header && State != Leaf.arg_end() &&
+      // A loop with a separate entry test consumes its state in the first
+      // body block. The update still runs once per iteration.
+      bool Guarded = BB->getSinglePredecessor() == Header &&
+                     isa<CondBrInst>(Header->getTerminator()) &&
+                     llvm::any_of(successors(Header),
+                                  [&](BasicBlock *Succ) {
+                                    return !CI.contains(Cycle, Succ);
+                                  }) &&
+                     isa<ICmpInst>(Header->getFirstNonPHIIt()) &&
+                     std::next(Header->getFirstNonPHIIt()) ==
+                         Header->getTerminator()->getIterator();
+      bool StartsIteration = (BB == Header || Guarded) &&
+                             State != Leaf.arg_end() &&
                              InHeader(C->getArgOperand(State->getArgNo()));
-      if (!StartsIteration && !llvm::any_of(C->users(), InHeader))
+      auto FeedsLoop = [&](Value *V) {
+        if (InHeader(V))
+          return true;
+        auto *Phi = dyn_cast<PHINode>(V);
+        if (!Phi)
+          return false;
+        auto Child = CI.getCycle(Phi->getParent());
+        return Child && CI.getParentCycle(Child) == Cycle &&
+               CI.isReducible(Child) && CI.getHeader(Child) == Phi->getParent();
+      };
+      if (!StartsIteration && !llvm::any_of(C->users(), FeedsLoop))
         continue;
-      // A header update runs even on the last trip. Require stronger
-      // frequency evidence for a conditional path back to the header.
+      // An update on a conditional path to a loop header needs stronger
+      // frequency evidence to justify the extra code.
       double Trips = BFI.getBlockFreq(BB).getFrequency() /
                      double(BFI.getEntryFreq().getFrequency());
       unsigned Cost = Costs.lookup(C->getCalledFunction());
       if (Trips >= 2 &&
-          (!F->hasOptSize() || Trips >= Cost * (StartsIteration ? 0.25 : 2.0)))
+          (!F.hasOptSize() || Trips >= Cost * (StartsIteration ? 0.25 : 2.0)))
         Selected.push_back(C);
     }
     llvm::stable_sort(Selected, [&](auto *A, auto *B) {
       return BFI.getBlockFreq(A->getParent()) >
              BFI.getBlockFreq(B->getParent());
     });
-    unsigned Budget = F->hasOptSize() ? 64 : 128;
+    unsigned Budget = F.hasOptSize() ? 64 : 128;
     for (CallInst *C : Selected) {
-      unsigned Cost = Costs.lookup(C->getCalledFunction());
-      if (Cost > Budget)
+      // The expanded body replaces the call.
+      unsigned Growth = Costs.lookup(C->getCalledFunction()) - 1;
+      if (Growth > Budget)
         continue;
       InlineFunctionInfo IFI;
-      if (InlineFunction(*C, IFI).isSuccess())
-        Budget -= Cost;
+      if (InlineFunction(*C, IFI).isSuccess()) {
+        Budget -= Growth;
+        Changed = true;
+      }
     }
   }
+  return Changed;
 }
 
 /// Share two constant addresses across repeated calls to a small leaf.
@@ -1279,10 +1316,13 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
       F->eraseFromParent();
   }
   specializeAddressRegions(M, Bodies);
-  inlineBankUpdates(Bodies);
   return true;
 }
 
 ModulePass *llvm::createZ80StatePromotion(const Z80TargetMachine &TM) {
   return new Z80StatePromotion(TM);
+}
+
+ModulePass *llvm::createZ80InlineBankUpdates() {
+  return new Z80InlineBankUpdates();
 }
