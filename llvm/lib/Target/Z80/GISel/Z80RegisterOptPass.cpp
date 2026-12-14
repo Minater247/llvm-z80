@@ -184,12 +184,103 @@ static bool combinePostIncrementLoads(MachineFunction &MF) {
   return Changed;
 }
 
+// Two-address rewriting can tie a chain of sums to one register. Follow
+// the single-use chain because coalescing its final copy can constrain
+// the first addition to BC or DE.
+static const TargetRegisterClass *
+getAddDestinationClass(Register Dst, const MachineRegisterInfo &MRI,
+                       const TargetRegisterInfo *TRI) {
+  const TargetRegisterClass *DestRC = &Z80::A16RegClass;
+  while (true) {
+    DestRC = TRI->getCommonSubClass(DestRC, MRI.getRegClass(Dst));
+    if (!DestRC || !MRI.hasOneNonDBGUse(Dst))
+      return DestRC;
+    const auto &Use = *MRI.use_nodbg_instructions(Dst).begin();
+    if (!Use.isFullCopy() &&
+        (Use.getOpcode() != Z80::ADD16rr || Use.getOperand(1).getReg() != Dst))
+      return DestRC;
+    Dst = Use.getOperand(0).getReg();
+    if (!Dst.isVirtual())
+      return DestRC->contains(Dst) ? DestRC : nullptr;
+  }
+}
+
+// ADD16rr ties its first input to the result and restricts the second
+// to BC or DE. Choose the order while both inputs still have distinct
+// definitions, before two-address rewriting inserts the tied copy.
+static bool chooseAddDestination(MachineInstr &MI, MachineRegisterInfo &MRI,
+                                 const TargetInstrInfo *TII,
+                                 const TargetRegisterInfo *TRI) {
+  MachineOperand &LHS = MI.getOperand(1), &RHS = MI.getOperand(2);
+  Register Dst = MI.getOperand(0).getReg();
+  Register X = LHS.getReg(), Y = RHS.getReg();
+  if (!MRI.isSSA() || !Dst.isVirtual() || !X.isVirtual() || !Y.isVirtual() ||
+      X == Y || LHS.getSubReg() || RHS.getSubReg() || LHS.isUndef() ||
+      RHS.isUndef() || !MRI.hasOneNonDBGUse(Y))
+    return false;
+
+  auto *Left = MRI.getUniqueVRegDef(X);
+  auto *Right = MRI.getUniqueVRegDef(Y);
+  if (!Left || !Right || (Left->isPHI() && Left->readsRegister(Dst, TRI)))
+    return false;
+
+  // A single use of a register sequence can still leave its lanes live.
+  // Overwriting them would require another copy of the assembled pair.
+  if (Right->isRegSequence())
+    for (unsigned I = 1; I < Right->getNumExplicitOperands(); I += 2) {
+      Register Lane = Right->getOperand(I).getReg();
+      if (!Lane.isVirtual() || !MRI.hasOneNonDBGUse(Lane))
+        return false;
+    }
+
+  // A fixed input can avoid a pair transfer. Among flexible inputs,
+  // prefer HL for its shorter absolute loads and native word adds.
+  enum Preference { Source, Either, PreferHL, Destination };
+  auto PreferredRole = [](const MachineInstr &Def) {
+    if (Def.isFullCopy()) {
+      Register Src = Def.getOperand(1).getReg();
+      if (Src.isPhysical() && Z80::A16RegClass.contains(Src))
+        return Destination;
+      if (Src.isPhysical() && Z80::O16RegClass.contains(Src))
+        return Source;
+    }
+    switch (Def.getOpcode()) {
+    case Z80::LD16rm:
+    case Z80::ADD16rr:
+    case Z80::ADD16aa:
+      return PreferHL;
+    default:
+      return Either;
+    }
+  };
+
+  // Narrowing a shared input to BC or DE can force transfers at other
+  // uses. Keep that choice open unless the input already arrives there.
+  Preference L = PreferredRole(*Left);
+  if (PreferredRole(*Right) <= L || (L != Source && !MRI.hasOneNonDBGUse(X)))
+    return false;
+
+  auto *DestRC = getAddDestinationClass(Dst, MRI, TRI);
+  if (!DestRC ||
+      !Right->getRegClassConstraintEffectForVReg(Y, DestRC, TII, TRI) ||
+      !MRI.constrainRegClass(X, &Z80::O16RegClass))
+    return false;
+
+  LHS.setReg(Y);
+  RHS.setReg(X);
+  LHS.setIsKill(false);
+  RHS.setIsKill(false);
+  MRI.recomputeRegClass(Y);
+  return true;
+}
+
 bool Z80RegisterOptPass::runOnMachineFunction(MachineFunction &MF) {
   bool changed = false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
   SmallSet<Register, 16> Addresses;
+  SmallVector<MachineInstr *, 8> Adds;
 
   for (auto &MBB : MF) {
     // Fixed accumulator values cannot be spilled by assigning a virtual byte
@@ -206,6 +297,7 @@ bool Z80RegisterOptPass::runOnMachineFunction(MachineFunction &MF) {
       if (Opc == Z80::ADD16ao && MF.getSubtarget<Z80Subtarget>().is16Bit() &&
           !MF.getSubtarget<Z80Subtarget>().hasEZ80Ops() && !MI.isBundled()) {
         MI.setDesc(TII->get(Z80::ADD16rr));
+        Adds.push_back(&MI);
         for (unsigned Op : {0u, 1u}) {
           Register R = MI.getOperand(Op).getReg();
           if (R.isVirtual())
@@ -261,6 +353,8 @@ bool Z80RegisterOptPass::runOnMachineFunction(MachineFunction &MF) {
   // and DE.
   for (Register Address : Addresses)
     MRI.recomputeRegClass(Address);
+  for (auto *MI : Adds)
+    changed |= chooseAddDestination(*MI, MRI, TII, TRI);
   return combinePostIncrementLoads(MF) || changed;
 }
 
