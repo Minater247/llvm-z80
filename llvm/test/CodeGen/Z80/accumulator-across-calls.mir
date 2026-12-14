@@ -10,6 +10,7 @@
   define void @overlap() nounwind { ret void }
   define void @carry_bit() nounwind { ret void }
   define void @live_accumulator() nounwind { ret void }
+  define void @same_block() nounwind { ret void }
 ...
 ---
 name: defer_result
@@ -227,4 +228,27 @@ body: |
   bb.2:
     liveins: $a
     RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: same_block
+tracksRegLiveness: true
+frameInfo:
+  hasCalls: true
+# CHECK-LABEL: name: same_block
+# CHECK: CALL16
+# CHECK: $a = COPY %0
+# CHECK-NEXT: OR8ai 32
+# CHECK-NEXT: %1:g8 = COPY $a
+body: |
+  bb.0:
+    liveins: $a
+    %0:g8 = COPY $a
+    $a = COPY %0
+    OR8ai 32, implicit-def $a, implicit-def dead $f, implicit $a
+    %1:g8 = COPY $a
+    CALL16 @clobber, csr_z80_c, implicit $sps
+    $b = COPY %1
+    $c = COPY %1
+    $a = COPY %0
+    RET16 implicit-def $sps, implicit $sps, implicit $a, implicit $b, implicit $c
 ...

@@ -154,24 +154,23 @@ static bool reusePackedBit(MachineBasicBlock &MBB, MachineDominatorTree &DT,
   return false;
 }
 
-// Calls divide local scheduling regions. Delay a single-use accumulator
+// Calls divide local scheduling regions. Delay an accumulator
 // expression until its consumer when the input already spans that interval.
 static bool sinkAcrossCalls(MachineBasicBlock &MBB, MachineDominatorTree &DT,
                             MachineLoopInfo &Loops,
                             const TargetRegisterInfo &TRI) {
   auto &MRI = MBB.getParent()->getRegInfo();
   bool Changed = false;
-  bool SawCall = false;
-  SmallVector<MachineInstr *, 8> Candidates;
+  MachineInstr *NextCall = nullptr;
+  SmallVector<std::pair<MachineInstr *, MachineInstr *>, 8> Candidates;
   for (auto &MI : llvm::reverse(MBB)) {
-    SawCall |= MI.isCall();
-    if (SawCall && accumulatorResult(&MI))
-      Candidates.push_back(&MI);
+    if (MI.isCall())
+      NextCall = &MI;
+    if (NextCall && accumulatorResult(&MI))
+      Candidates.emplace_back(&MI, NextCall);
   }
-  for (auto *Out : Candidates) {
+  for (auto [Out, Call] : Candidates) {
     Register R = Out->getOperand(0).getReg();
-    if (!MRI.hasOneNonDBGUse(R))
-      continue;
     auto *Op = Out->getPrevNode();
     if (!Op || Op->isBundled() || Op->getNumOperands() != 4 ||
         !Op->getOperand(0).isImm() || !Op->registerDefIsDead(Z80::F, &TRI))
@@ -190,11 +189,27 @@ static bool sinkAcrossCalls(MachineBasicBlock &MBB, MachineDominatorTree &DT,
     Register Src = accumulatorInput(In);
     if (!Src)
       continue;
-    auto *Use = &*MRI.use_instr_nodbg_begin(R);
+    // A shared result may move once if its first consumer dominates
+    // every other use, including those in successor blocks.
+    MachineInstr *Use = nullptr;
+    for (auto &U : MRI.use_nodbg_instructions(R)) {
+      if (U.isPHI()) {
+        Use = nullptr;
+        break;
+      }
+      if (!Use || DT.dominates(&U, Use))
+        Use = &U;
+      else if (!DT.dominates(Use, &U)) {
+        Use = nullptr;
+        break;
+      }
+    }
+    if (!Use)
+      continue;
     auto *Dst = Use->getParent();
-    if (Dst == &MBB || Dst->isEHPad() || Use->isPHI() || Use->isBundled() ||
+    if (!DT.dominates(Call, Use) || Dst->isEHPad() || Use->isBundled() ||
         Use->isTerminator() || Use->isCall() || Use->isInlineAsm() ||
-        !DT.dominates(&MBB, Dst) ||
+        Z80::followsEI(*In) || Z80::followsEI(*Use) ||
         Loops.getLoopFor(Dst) != Loops.getLoopFor(&MBB))
       continue;
     if (!llvm::any_of(MRI.use_nodbg_instructions(Src),
