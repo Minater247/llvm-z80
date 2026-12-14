@@ -2161,12 +2161,12 @@ static bool separateStableLanes(MachineFunction &MF, unsigned StableSub) {
               UpdatedAtLast = true;
             }
           }
-          // General-pair cursors pay for their longer lifetime through
-          // updates or read/modify/write accesses. Indexed destinations
-          // also benefit from sharing a fixed address between stores,
-          // without occupying the general pairs used by arithmetic.
+          // A neighboring store can step the address in place. Keeping
+          // the pair through both stores avoids reloading its constant
+          // lane and leaves the choice of address register open.
           if (WholeUses < 2 ||
-              (!IndexedAddress && !UpdatedAtLast && !(Loaded && Stored)) ||
+              (!IndexedAddress && !UpdatedAtLast && !(Loaded && Stored) &&
+               !(AdjacentUse && Stored && StableValue)) ||
               (!StableValue && !Loaded))
             continue;
           Register Pair = MRI.createVirtualRegister(RC);

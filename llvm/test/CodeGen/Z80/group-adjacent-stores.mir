@@ -1,0 +1,33 @@
+# RUN: llc -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  define void @two_addresses() nounwind { ret void }
+...
+---
+name: two_addresses
+tracksRegLiveness: true
+# CHECK-LABEL: name: two_addresses
+# CHECK: LD8pa [[FIRST:%[0-9]+]], $a
+# CHECK-NOT: LD8ri 42
+# CHECK: ST8_ADJ [[FIRST]], 1, $a
+# CHECK: LD8pa [[SECOND:%[0-9]+]], $a
+# CHECK-NOT: LD8ri 42
+# CHECK: ST8_ADJ [[SECOND]], 1, $a
+body: |
+  bb.0:
+    liveins: $e, $d, $a
+    undef %0.sub_high:a16 = LD8ri 42
+    %0.sub_low:a16 = COPY $e
+    LD8pa %0, $a :: (volatile store (s8))
+    $a = COPY $d
+    ST8_ADJ %0, 1, $a, 1 :: (volatile store (s8))
+    JQ %bb.1
+  bb.1:
+    liveins: $d, $e, $a
+    %0.sub_low:a16 = COPY $d
+    LD8pa %0, $a :: (volatile store (s8))
+    $a = COPY $e
+    ST8_ADJ %0, 1, $a, 1 :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
