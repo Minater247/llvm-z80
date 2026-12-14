@@ -1,0 +1,102 @@
+# RUN: llc -run-pass=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  define void @speed() { ret void }
+  define void @zero() { ret void }
+  define void @live_count() { ret void }
+  define void @live_flags() { ret void }
+  define void @live_acc() { ret void }
+  define void @ordered() { ret void }
+  define void @restore() { ret void }
+...
+---
+name: speed
+tracksRegLiveness: true
+# CHECK-LABEL: name: speed
+# CHECK-NOT: LD16ri
+# CHECK-COUNT-3: LDI16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    $bc = LD16ri 3
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $hl, implicit $de
+...
+---
+name: zero
+tracksRegLiveness: true
+# CHECK-LABEL: name: zero
+# CHECK: LDIR16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    $bc = LD16ri 0
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $hl, implicit $de
+...
+---
+name: live_count
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_count
+# CHECK: LDIR16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    $bc = LD16ri 2
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $bc, implicit $hl, implicit $de
+...
+---
+name: live_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_flags
+# CHECK: LDIR16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    $bc = LD16ri 2
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $f, implicit $hl, implicit $de
+...
+---
+name: live_acc
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_acc
+# CHECK: LDI16
+body: |
+  bb.0:
+    liveins: $bc, $de, $a
+    $hl = COPY $bc
+    $bc = LD16ri 1
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: ordered
+tracksRegLiveness: true
+# CHECK-LABEL: name: ordered
+# CHECK: LDIR16
+body: |
+  bb.0:
+    liveins: $hl, $de
+    $bc = LD16ri 2
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (volatile load (s8)), (store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $hl, implicit $de
+...
+---
+name: restore
+tracksRegLiveness: true
+# CHECK-LABEL: name: restore
+# CHECK-NOT: COPY
+# CHECK-COUNT-2: $a = LD8ap {{(killed )?}}$bc
+# CHECK-NOT: COPY
+body: |
+  bb.0:
+    liveins: $bc, $de
+    $hl = COPY $bc
+    $bc = LD16ri 2
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    $bc = COPY $hl
+    RET16 implicit-def $sps, implicit $sps, implicit $bc
+...

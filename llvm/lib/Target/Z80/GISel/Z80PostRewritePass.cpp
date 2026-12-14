@@ -2,13 +2,17 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
 #include "Z80InstrInfo.h"
+#include "Z80LegalizerInfo.h"
 #include "Z80Subtarget.h"
+#include "Z80Timing.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/SlotIndexes.h"
 
 #define DEBUG_TYPE "z80-post-rewrite"
@@ -43,6 +47,11 @@ public:
   static char ID;
 
   Z80PostRewritePass();
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    AU.addRequired<MachineLoopInfoWrapperPass>();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
 
   StringRef getPassName() const override { return "Z80 post rewrite pass"; }
 
@@ -535,12 +544,239 @@ static bool reuseLoopInput(MachineBasicBlock &Loop,
   return false;
 }
 
+// Keeping the address in its original pair can also preserve a constant
+// in R. The preheader must supply it and every other definition inside
+// the loop must reproduce it.
+static MachineInstr *reusableLoad(const MachineLoop &Loop, MCRegister R,
+                                  const MachineInstr &First,
+                                  const MachineInstr &Last,
+                                  const TargetRegisterInfo &TRI) {
+  auto *Entry = Loop.getLoopPredecessor();
+  if (!Entry)
+    return nullptr;
+  unsigned Budget = 256;
+  MachineInstr *Init = nullptr;
+  for (auto &MI : reverse(*Entry)) {
+    if (!Budget--)
+      return nullptr;
+    if (!MI.modifiesRegister(R, &TRI))
+      continue;
+    if (MI.getOpcode() == Z80::LD16ri && MI.getOperand(1).isImm() &&
+        MI.getOperand(0).getReg() == R && !MI.isBundled())
+      Init = &MI;
+    break;
+  }
+  if (!Init)
+    return nullptr;
+  MachineInstr *Load = nullptr;
+  for (auto *BB : Loop.blocks()) {
+    bool Inside = false;
+    for (auto &MI : *BB) {
+      if (!Budget-- || MI.isInlineAsm() || MI.isCall())
+        return nullptr;
+      if (&MI == &First)
+        Inside = true;
+      if (!Inside && MI.modifiesRegister(R, &TRI)) {
+        if (MI.getOpcode() != Z80::LD16ri || MI.getOperand(0).getReg() != R ||
+            !MI.getOperand(1).isIdenticalTo(Init->getOperand(1)) ||
+            MI.isBundled() || MI.getNumOperands() != 2)
+          return nullptr;
+        Load = &MI;
+      }
+      if (&MI == &Last)
+        Inside = false;
+    }
+  }
+  return Load;
+}
+
+static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
+                            const LiveRegUnits &AfterCopy,
+                            MachineBasicBlock::iterator &Resume,
+                            const Z80InstrInfo &TII, const Z80::Timing &Time,
+                            const MachineLoop *Loop) {
+  auto &MBB = *Last.getParent();
+  auto &MF = *MBB.getParent();
+  const auto &TRI = *MF.getSubtarget().getRegisterInfo();
+  auto Eligible = [](const MachineInstr &MI) {
+    return !MI.isBundled() && !MI.hasOrderedMemoryRef() &&
+           MI.getNumOperands() == MI.getDesc().implicit_defs().size() +
+                                      MI.getDesc().implicit_uses().size();
+  };
+  bool Repeat = Last.getOpcode() == Z80::LDIR16;
+  if (!Live.available(Z80::F) || !Live.available(Z80::BC) || !Eligible(Last))
+    return false;
+
+  // An LDI with an undefined count starts a new copy. The counter and
+  // flags differ between implementations and must be dead at the end.
+  MachineInstr *First = &Last;
+  unsigned Count = 1;
+  if (Repeat) {
+    First = Last.getPrevNode();
+    if (!First || First->getOpcode() != Z80::LD16ri || First->isBundled() ||
+        First->getNumOperands() != 2 ||
+        First->getOperand(0).getReg() != Z80::BC ||
+        !First->getOperand(1).isImm())
+      return false;
+    int64_t N = First->getOperand(1).getImm();
+    if (N <= 0 || N > Z80LegalizerInfo::MaxUnrolledCopy)
+      return false;
+    Count = N;
+  } else {
+    while (!First->findRegisterUseOperand(Z80::BC, nullptr)->isUndef()) {
+      First = First->getPrevNode();
+      if (!First || First->getOpcode() != Z80::LDI16 || !Eligible(*First) ||
+          First->memoperands() != Last.memoperands() ||
+          ++Count > Z80LegalizerInfo::MaxUnrolledCopy)
+        return false;
+    }
+  }
+  bool Size = MF.getFunction().hasOptSize();
+  auto Cost = [&](unsigned Bytes, unsigned Cycles) {
+    return Size ? std::make_pair(Bytes, Cycles) : std::make_pair(Cycles, Bytes);
+  };
+  // Loading BC takes ten T-states. An unprefixed pair increment takes six.
+  auto Repeated = Cost(5, 10 + Time.repeat(Z80::LDIR16, Count));
+  auto Unrolled = Cost(2 * Count, Count * Time.cycles(Z80::LDI16));
+  // In a loop, replacing an existing LDI sequence with a counted transfer
+  // would charge the counter setup and repeat penalty on every iteration.
+  bool UseRepeat = Repeated < Unrolled && (Repeat || !Loop);
+  auto Best = UseRepeat ? Repeated : Unrolled;
+  auto *Setup = First->getPrevNode();
+  MCRegister Src = Z80::HL, Dst = Z80::DE;
+  bool IncSrc = !Live.available(Src), IncDst = !Live.available(Dst);
+  bool Scalar = false;
+  MachineInstr *End = &Last, *Load = nullptr;
+  if (Live.available(Z80::A) && Setup && Setup->isFullCopy() &&
+      !Setup->isBundled() && Setup->getNumOperands() == 2 &&
+      Setup->getOperand(1).getReg() == Z80::BC &&
+      !Setup->getOperand(1).isUndef()) {
+    MCRegister R = Setup->getOperand(0).getReg().asMCReg();
+    MachineInstr *Next = Last.getNextNode();
+    bool Return = Next && Next->isFullCopy() && !Next->isBundled() &&
+                  Next->getNumOperands() == 2 &&
+                  Next->getOperand(0).getReg() == Z80::BC &&
+                  Next->getOperand(1).getReg() == R &&
+                  !Next->getOperand(1).isUndef();
+    if ((R == Src || R == Dst) &&
+        (Return ? AfterCopy.available(R) : Live.available(R))) {
+      unsigned Increments = 2 * (Count - 1) + IncSrc + IncDst;
+      unsigned Bytes = 2 * Count + Increments;
+      unsigned Cycles =
+          Count * (Time.cycles(Z80::LD8ap) + Time.cycles(Z80::LD8pa)) +
+          Increments * 6;
+      auto Moves = Cost(2, 2 * Time.cycles(Z80::LD8gg));
+      Best.first += Moves.first * (1 + Return);
+      Best.second += Moves.second * (1 + Return);
+      if (Loop && Size && Bytes <= Best.first + 3)
+        Load = reusableLoad(*Loop, R, *Setup, Last, TRI);
+      if (Load)
+        Best.first += 3;
+      Scalar = Cost(Bytes, Cycles) < Best;
+      if (Scalar) {
+        (R == Src ? Src : Dst) = Z80::BC;
+        First = Setup;
+        if (Return) {
+          End = Next;
+          Live = AfterCopy;
+          Resume = std::next(Next->getIterator());
+        }
+      }
+    }
+  }
+  if (!Scalar && Repeat == UseRepeat)
+    return false;
+  auto DL = Last.getDebugLoc();
+  auto At = First->getIterator();
+  if (Scalar) {
+    for (unsigned I = 0; I != Count; ++I) {
+      auto Read = BuildMI(MBB, At, DL, TII.get(Z80::LD8ap), Z80::A).addReg(Src);
+      auto Write =
+          BuildMI(MBB, At, DL, TII.get(Z80::LD8pa)).addReg(Dst).addReg(Z80::A);
+      for (auto *MMO : Last.memoperands()) {
+        auto *Byte = MF.getMachineMemOperand(MMO, I, LLT::scalar(8));
+        if (MMO->isLoad())
+          Read.addMemOperand(Byte);
+        if (MMO->isStore())
+          Write.addMemOperand(Byte);
+      }
+      if (IncSrc || I + 1 != Count)
+        BuildMI(MBB, At, DL, TII.get(Z80::INC16r), Src).addReg(Src);
+      if (IncDst || I + 1 != Count)
+        BuildMI(MBB, At, DL, TII.get(Z80::INC16r), Dst).addReg(Dst);
+    }
+  } else if (UseRepeat) {
+    BuildMI(MBB, At, DL, TII.get(Z80::LD16ri), Z80::BC).addImm(Count);
+    BuildMI(MBB, At, DL, TII.get(Z80::LDIR16)).cloneMemRefs(Last);
+  } else {
+    for (unsigned I = 0; I != Count; ++I) {
+      auto Step = BuildMI(MBB, At, DL, TII.get(Z80::LDI16)).cloneMemRefs(Last);
+      if (!I)
+        Step->findRegisterUseOperand(Z80::BC, nullptr)->setIsUndef();
+    }
+  }
+  MBB.erase(First->getIterator(), std::next(End->getIterator()));
+  if (Scalar && Load) {
+    if (Resume != MBB.end() && &*Resume == Load)
+      ++Resume;
+    Load->eraseFromParent();
+    fullyRecomputeLiveIns(Loop->getBlocks());
+    Live.clear();
+    Live.addLiveOuts(MBB);
+    for (auto It = MBB.end(); It != Resume;)
+      Live.stepBackward(*--It);
+    for (auto *BB : Loop->blocks())
+      recomputeLivenessFlags(*BB);
+    recomputeLivenessFlags(*Loop->getLoopPredecessor());
+  }
+  return true;
+}
+
 bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
   bool changed = false;
 
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   const auto &TRI = *MF.getSubtarget().getRegisterInfo();
   const auto &MFI = MF.getFrameInfo();
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  if (ST.enableMachineScheduler() && !MF.getFunction().hasOptNone() &&
+      MF.getProperties().hasTracksLiveness()) {
+    std::optional<Z80::Timing> Time;
+    auto &Loops = getAnalysis<MachineLoopInfoWrapperPass>().getLI();
+    for (auto &MBB : MF) {
+      if (llvm::none_of(MBB, [](const MachineInstr &MI) {
+            return MI.getOpcode() == Z80::LDI16 ||
+                   MI.getOpcode() == Z80::LDIR16;
+          }))
+        continue;
+      LiveRegUnits Live(TRI);
+      Live.addLiveOuts(MBB);
+      if (!Time) {
+        Time.emplace(ST);
+        if (!Time->available())
+          break;
+      }
+      LiveRegUnits AfterCopy(TRI);
+      bool Replaced = false;
+      for (auto It = MBB.end(); It != MBB.begin();) {
+        auto &MI = *std::prev(It);
+        if ((MI.getOpcode() == Z80::LDI16 || MI.getOpcode() == Z80::LDIR16) &&
+            selectBlockCopy(MI, Live, AfterCopy, It, *ST.getInstrInfo(), *Time,
+                            Loops.getLoopFor(&MBB))) {
+          Replaced = true;
+          continue;
+        }
+        if (MI.isFullCopy())
+          AfterCopy = Live;
+        Live.stepBackward(MI);
+        --It;
+      }
+      if (Replaced) {
+        recomputeLivenessFlags(MBB);
+        changed = true;
+      }
+    }
+  }
   // Resolve transfers before frame lowering counts physical definitions.
   // A coalesced known-value copy emits nothing and needs no callee save.
   for (auto &MBB : MF) {
