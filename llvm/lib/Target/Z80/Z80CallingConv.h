@@ -17,10 +17,14 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/IR/CallingConv.h"
+#include <optional>
 
 namespace llvm {
 
 class Z80TargetMachine;
+
+/// Return the high byte when the argument range lies in a single 256-byte page.
+std::optional<uint8_t> getZ80ArgumentPage(const Argument &A);
 
 /// Check whether the result fits in the primary general-purpose registers.
 bool fitsZ80FastCallResult(Type *Ty);

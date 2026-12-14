@@ -27,7 +27,6 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Support/KnownBits.h"
 #include "llvm/Target/TargetMachine.h"
 using namespace llvm;
 using namespace MIPatternMatch;
@@ -90,6 +89,11 @@ static const Function *
 calledFunction(const CallLowering::CallLoweringInfo &Info) {
   return Info.Callee.isGlobal() ? dyn_cast<Function>(Info.Callee.getGlobal())
                                 : nullptr;
+}
+
+static bool passesOffset(const Z80FastCallLayout *Layout, unsigned I,
+                         Type *Ty) {
+  return Layout && Ty->isIntegerTy(16) && Layout->Args[I] == Z80::A;
 }
 
 struct Z80OutgoingValueHandler : public CallLowering::OutgoingValueHandler {
@@ -701,10 +705,17 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
   }
 
   SmallVector<ArgInfo, 8> OutArgs;
-  for (const auto &OrigArg : Info.OrigArgs) {
+  const auto &TM = static_cast<const Z80TargetMachine &>(MF.getTarget());
+  const auto *Layout = TM.getFastCallLayout(calledFunction(Info));
+  for (const auto &[I, OrigArg] : enumerate(Info.OrigArgs)) {
     if (OrigArg.Regs.size() > 1)
       return false;
-    splitToValueTypes(OrigArg, OutArgs, DL, Info.CallConv);
+    if (passesOffset(Layout, I, OrigArg.Ty)) {
+      auto Low = MIRBuilder.buildTrunc(LLT::scalar(8), OrigArg.Regs[0]);
+      OutArgs.emplace_back(ArrayRef(Low.getReg(0)),
+                           Type::getInt8Ty(F.getContext()), I);
+    } else
+      splitToValueTypes(OrigArg, OutArgs, DL, Info.CallConv);
   }
 
   SmallVector<ArgInfo, 8> InArgs;
@@ -852,6 +863,8 @@ bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
     uint8_t Page;
   };
   SmallVector<ConstantPageArgument, 4> ConstantPages;
+  const auto &TM = static_cast<const Z80TargetMachine &>(MF.getTarget());
+  const auto *Layout = TM.getFastCallLayout(&F);
   unsigned Idx = 0;
   for (auto &Arg : F.args()) {
     if (!DL.getTypeStoreSize(Arg.getType()))
@@ -874,21 +887,21 @@ bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
       FuncInfo.setSRetReturnReg(VRegs[Idx][0]);
 
     SmallVector<Register, 1> ArgRegs(VRegs[Idx]);
-    if (Arg.getType()->isIntegerTy(16) && !F.hasOptNone() &&
-        MF.getSubtarget<Z80Subtarget>().is16Bit() &&
+    Type *Ty = Arg.getType();
+    if (!F.hasOptNone() && MF.getSubtarget<Z80Subtarget>().is16Bit() &&
         !MF.getSubtarget<Z80Subtarget>().hasEZ80Ops()) {
-      if (auto Range = Arg.getRange()) {
-        KnownBits Bits = Range->toKnownBits();
-        if ((Bits.Zero | Bits.One).countLeadingOnes() >= 8 &&
-            !preferAddressPair(Arg)) {
-          Register Incoming = MRI.createGenericVirtualRegister(LLT::scalar(16));
-          ConstantPages.push_back(
-              {ArgRegs[0], Incoming, uint8_t(Bits.One.getZExtValue() >> 8)});
-          ArgRegs[0] = Incoming;
-        }
+      bool Offset = passesOffset(Layout, Idx, Ty);
+      if (auto Page = getZ80ArgumentPage(Arg);
+          Page && (Offset || !preferAddressPair(Arg))) {
+        if (Offset)
+          Ty = Type::getInt8Ty(F.getContext());
+        Register Incoming = MRI.createGenericVirtualRegister(
+            LLT::scalar(Ty->getIntegerBitWidth()));
+        ConstantPages.push_back({ArgRegs[0], Incoming, *Page});
+        ArgRegs[0] = Incoming;
       }
     }
-    ArgInfo OrigArg(ArgRegs, Arg.getType(), Idx);
+    ArgInfo OrigArg(ArgRegs, Ty, Idx);
     setArgFlags(OrigArg, Idx + AttributeList::FirstArgIndex, DL, F);
     splitToValueTypes(OrigArg, SplitArgs, DL, F.getCallingConv());
     Idx++;
@@ -911,15 +924,18 @@ bool Z80CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
 
   // Argument ranges are part of the IR contract. Represent a proven page
   // explicitly so that address arithmetic and allocation can use its byte
-  // lanes independently, while retaining the existing incoming ABI.
+  // lanes independently.
   for (auto [Result, Incoming, Page] : ConstantPages) {
-    if (!Page) {
-      MIRBuilder.buildAssertZExt(Result, Incoming, 8);
-      continue;
+    Register Low = Incoming;
+    if (MRI.getType(Incoming) == LLT::scalar(16)) {
+      if (!Page) {
+        MIRBuilder.buildAssertZExt(Result, Incoming, 8);
+        continue;
+      }
+      Low = MIRBuilder.buildTrunc(LLT::scalar(8), Incoming).getReg(0);
     }
-    auto Low = MIRBuilder.buildTrunc(LLT::scalar(8), Incoming);
     auto High = MIRBuilder.buildConstant(LLT::scalar(8), Page);
-    MIRBuilder.buildMergeValues(Result, {Low.getReg(0), High.getReg(0)});
+    MIRBuilder.buildMergeValues(Result, {Low, High.getReg(0)});
   }
 
   return true;

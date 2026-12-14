@@ -16,6 +16,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Pass.h"
+#include "llvm/Support/KnownBits.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -246,6 +247,17 @@ static bool eligible(const Function &F, const Z80TargetMachine &TM) {
   return true;
 }
 
+std::optional<uint8_t> llvm::getZ80ArgumentPage(const Argument &A) {
+  if (!A.getType()->isIntegerTy(16))
+    return std::nullopt;
+  if (auto Range = A.getRange()) {
+    KnownBits Bits = Range->toKnownBits();
+    if ((Bits.Zero | Bits.One).countLeadingOnes() >= 8)
+      return Bits.One.getZExtValue() >> 8;
+  }
+  return std::nullopt;
+}
+
 static bool plan(const Function &F, const Z80RegisterInfo &TRI,
                  Z80FastCallLayout &Layout) {
   // The primary bank has seven byte registers and one index pair. IX is
@@ -283,6 +295,18 @@ static bool plan(const Function &F, const Z80RegisterInfo &TRI,
   }
   if (!assign(Args, TRI, Layout.Args, false))
     return false;
+
+  // The callee can reconstruct a known page from its range attribute.
+  // Passing the offset in a free accumulator avoids a prefixed IY load.
+  if (!llvm::is_contained(Layout.Args, Z80::A)) {
+    for (const Argument &A : F.args()) {
+      auto &Reg = Layout.Args[A.getArgNo()];
+      if (Reg == Z80::IY && getZ80ArgumentPage(A)) {
+        Reg = Z80::A;
+        break;
+      }
+    }
+  }
 
   Type *Ty = F.getReturnType();
   if (!isScalar(Ty) || F.getAttributes().hasRetAttr(Attribute::InReg))
