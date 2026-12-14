@@ -2571,6 +2571,14 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
   MachineBasicBlock::reverse_iterator RE = CmpInstr.getParent()->rend();
   if (CmpInstr.getParent() == MI->getParent())
     RE = Def.getReverse(); // points to MI
+  auto IsByteUpdate = [&](const MachineInstr &I) {
+    return (I.getOpcode() == Z80::INC8r || I.getOpcode() == Z80::DEC8r) &&
+           !I.isBundled() && I.getNumOperands() == 3 &&
+           I.getOperand(0).getReg().isVirtual() &&
+           I.getOperand(1).getReg().isVirtual() &&
+           I.registerDefIsDead(Z80::F, &TRI);
+  };
+  MachineInstr *MoveBefore = nullptr;
   for (auto RI = ++I.getReverse(); RI != RE; ++RI) {
     MachineInstr &Instr = *RI;
     // Check whether CmpInstr can be made redundant by the current instruction.
@@ -2580,6 +2588,14 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
       break;
     }
 
+    // Place the tested update last so its flags reach the branch. In SSA
+    // only a use of its result can tie the two adjacent updates together.
+    if (UseResultFlags && Instr.getPrevNode() == MI && MRI->isSSA() &&
+        IsByteUpdate(*MI) && IsByteUpdate(Instr) &&
+        MI->getOperand(0).getReg() != Instr.getOperand(1).getReg()) {
+      MoveBefore = &Instr;
+      continue;
+    }
     // If this instruction modifies F, we can't remove CmpInstr.
     if (Instr.modifiesRegister(Z80::F, &TRI) ||
         (SignTest && Instr.killsRegister(Z80::F, &TRI)))
@@ -2644,6 +2660,12 @@ bool Z80InstrInfo::optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
     for (MachineBasicBlock *Successor : MBB->successors())
       if (Successor->isLiveIn(Z80::F))
         return false;
+  }
+
+  if (MoveBefore) {
+    MI->getParent()->splice(MI, MI->getParent(), MoveBefore);
+    if (MoveBefore->getOperand(1).getReg() == MI->getOperand(1).getReg())
+      MoveBefore->getOperand(1).setIsKill(false);
   }
 
   // The instruction to be updated is either Sub or MI.
