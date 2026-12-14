@@ -43,6 +43,7 @@ namespace {
 
 struct BankValueAssigner : CallLowering::OutgoingValueAssigner {
   SmallVector<MCPhysReg, 3> Regs;
+  bool StateResult = false;
 
   BankValueAssigner(CCAssignFn *Fn, const Function *F)
       : OutgoingValueAssigner(Fn) {
@@ -51,13 +52,17 @@ struct BankValueAssigner : CallLowering::OutgoingValueAssigner {
          (F->getCallingConv() == CallingConv::Fast &&
           F->hasFnAttribute("z80-address-arguments"))))
       Regs = getZ80BankLayout(*F);
+    StateResult = Fn == RetCC_Z80 && F &&
+                  F->getCallingConv() == CallingConv::Z80_BankState &&
+                  F->getReturnType()->isStructTy();
   }
 
   bool assignArg(unsigned ValNo, EVT OrigVT, MVT ValVT, MVT LocVT,
                  CCValAssign::LocInfo LocInfo,
                  const CallLowering::ArgInfo &Info, ISD::ArgFlagsTy Flags,
                  CCState &State) override {
-    if (Regs.empty() || !Flags.isInReg() || ValVT != MVT::i16)
+    if (Regs.empty() || ValVT != MVT::i16 ||
+        !(Flags.isInReg() || (StateResult && ValNo == 0)))
       return OutgoingValueAssigner::assignArg(ValNo, OrigVT, ValVT, LocVT,
                                               LocInfo, Info, Flags, State);
     MCRegister R = State.AllocateReg(Regs);
@@ -468,8 +473,9 @@ bool Z80CallLowering::isEligibleForTailCallOptimization(
 
   LLVM_DEBUG(dbgs() << "Attempting to lower call as tail call\n");
 
-  if (CalleeF && CalleeF->hasFnAttribute("z80-bank-layout") &&
-      CalleeF->getAttributes().hasRetAttr(Attribute::InReg)) {
+  if (CalleeCC == CallingConv::Z80_BankState ||
+      (CalleeF && CalleeF->hasFnAttribute("z80-bank-layout") &&
+       CalleeF->getAttributes().hasRetAttr(Attribute::InReg))) {
     LLVM_DEBUG(
         dbgs()
         << "... Callee returns its private state in an alternate register.\n");
@@ -670,11 +676,8 @@ bool Z80CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
   }
 
   SmallVector<ArgInfo, 8> InArgs;
-  if (!Info.OrigRet.Ty->isVoidTy()) {
-    if (Info.OrigRet.Regs.size() > 1)
-      return false;
+  if (!Info.OrigRet.Ty->isVoidTy())
     splitToValueTypes(Info.OrigRet, InArgs, DL, Info.CallConv);
-  }
 
   bool CanTailCallOpt =
       isEligibleForTailCallOptimization(MIRBuilder, Info, InArgs, OutArgs);

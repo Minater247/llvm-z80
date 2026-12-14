@@ -859,6 +859,26 @@ static bool requiresStateSync(const CallBase &CB) {
          !CB.hasFnAttr(Attribute::NoCallback) || !CB.doesNotThrow();
 }
 
+// A promoted call returns its state in an alternate pair. The other
+// components must fit in the primary return registers independently.
+static bool canReturnWithState(const Function &F) {
+  Type *T = F.getReturnType();
+  if (T->isVoidTy())
+    return true;
+  if (F.getAttributes().hasRetAttr(Attribute::InReg) ||
+      llvm::any_of(F.args(),
+                   [](const Argument &A) { return A.hasReturnedAttr(); }))
+    return false;
+  auto Scalar = [](Type *Ty) {
+    return Ty->isIntegerTy(8) || Ty->isIntegerTy(16) ||
+           (Ty->isPointerTy() && !Ty->getPointerAddressSpace());
+  };
+  if (auto *ST = dyn_cast<StructType>(T))
+    return ST->getNumElements() && ST->getNumElements() <= 3 &&
+           llvm::all_of(ST->elements(), Scalar);
+  return Scalar(T);
+}
+
 /// Carry a private word and frequent constant addresses through internal calls.
 /// Calls that may observe memory synchronize the word with its original global.
 /// Escaping addresses, atomic accesses and unsupported call sites retain
@@ -934,7 +954,7 @@ bool Z80StatePromotion::promoteState(Module &M) {
         break;
       }
       Function &F = *I->getFunction();
-      if (canSpecialize(F) && F.getReturnType()->isVoidTy())
+      if (canSpecialize(F) && canReturnWithState(F))
         AccessBenefit += Graph.Frequencies.relative(*I->getParent()) *
                          (F.hasOptSize() ? 1 : F.getNumUses());
       Loads += L != nullptr;
@@ -945,7 +965,7 @@ bool Z80StatePromotion::promoteState(Module &M) {
     Propagate(Touched);
     unsigned Score = 0;
     for (Function *F : Touched)
-      if (canSpecialize(*F) && F->getReturnType()->isVoidTy())
+      if (canSpecialize(*F) && canReturnWithState(*F))
         Score += F->getNumUses();
     // Amortize the entry/exit transfers over a repeatedly called helper chain.
     if (Score >= 4)
@@ -973,7 +993,8 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
   Functions Candidates, Roots;
   for (Function *F : SelectedTouched) {
     bool Safe = eligible(*F) && !Unsupported.contains(F) &&
-                F->getReturnType()->isVoidTy();
+                (F->getReturnType()->isVoidTy() ||
+                 (canSpecialize(*F) && canReturnWithState(*F)));
     // Root callers keep their ordinary interface and synchronize memory around
     // opaque calls, including inline assembly barriers. Specialized internal
     // callees use the bank-state interface. Interrupt entries remain roots
@@ -989,7 +1010,9 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
       Safe = llvm::all_of(F->users(), [&](User *U) {
         auto *C = dyn_cast<CallInst>(U);
         return C && C->getCalledFunction() == F && !C->isMustTailCall() &&
-               !C->hasOperandBundles() && eligible(*C->getFunction());
+               C->getFunctionType() == F->getFunctionType() &&
+               !C->getReturnedArgOperand() && !C->hasOperandBundles() &&
+               eligible(*C->getFunction());
       });
       if (Safe && llvm::none_of(F->args(), [](Argument &A) {
             return A.hasInRegAttr() || A.hasAttribute(Attribute::StructRet);
@@ -1161,9 +1184,12 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
     SmallVector<Type *> Params(F->getFunctionType()->params());
     Params.push_back(Ty);
     Params.append(Addresses.size(), Ty);
-    auto *N =
-        Function::Create(FunctionType::get(Ty, Params, false), F->getLinkage(),
-                         F->getAddressSpace(), F->getName() + ".state", &M);
+    Type *ResultTy = Ty;
+    if (!F->getReturnType()->isVoidTy())
+      ResultTy = StructType::get(Ty, F->getReturnType());
+    auto *N = Function::Create(FunctionType::get(ResultTy, Params, false),
+                               F->getLinkage(), F->getAddressSpace(),
+                               F->getName() + ".state", &M);
     N->copyAttributesFrom(F);
     ValueToValueMapTy Map;
     auto Dest = N->arg_begin();
@@ -1176,7 +1202,11 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
     CloneFunctionInto(N, F, Map, CloneFunctionChangeType::LocalChangesOnly,
                       Returns);
     N->setCallingConv(CallingConv::Z80_BankState);
-    N->addRetAttr(Attribute::InReg);
+    if (ResultTy == Ty)
+      N->addRetAttr(Attribute::InReg);
+    else
+      N->setAttributes(N->getAttributes().removeAttributesAtIndex(
+          M.getContext(), AttributeList::ReturnIndex));
     for (unsigned I = F->arg_size(); I != Params.size(); ++I)
       N->addParamAttr(I, Attribute::InReg);
     Replacements[F] = N;
@@ -1206,6 +1236,11 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
         IRBuilder<> Exit(R);
         Value *Result = Exit.CreateLoad(Ty, Slot);
         if (Candidates.contains(F)) {
+          if (Value *Ordinary = R->getReturnValue()) {
+            Result = Exit.CreateInsertValue(
+                PoisonValue::get(N->getReturnType()), Result, 0);
+            Result = Exit.CreateInsertValue(Result, Ordinary, 1);
+          }
           Exit.CreateRet(Result);
           R->eraseFromParent();
         } else
@@ -1274,13 +1309,22 @@ bool Z80StatePromotion::promoteWord(GlobalVariable &G,
         auto *N = B.CreateCall(Replacement, Args);
         N->setCallingConv(Replacement->getCallingConv());
         N->setAttributes(C->getAttributes());
-        N->addRetAttr(Attribute::InReg);
+        if (C->getType()->isVoidTy())
+          N->addRetAttr(Attribute::InReg);
+        else
+          N->setAttributes(N->getAttributes().removeAttributesAtIndex(
+              M.getContext(), AttributeList::ReturnIndex));
         for (unsigned I = C->arg_size(); I != Args.size(); ++I)
           N->addParamAttr(I, Attribute::InReg);
         N->setMemoryEffects(MemoryEffects::unknown());
         N->setDebugLoc(C->getDebugLoc());
         N->setTailCallKind(C->getTailCallKind());
-        B.CreateStore(N, Address);
+        Value *State = N;
+        if (!C->getType()->isVoidTy()) {
+          State = B.CreateExtractValue(N, 0);
+          C->replaceAllUsesWith(B.CreateExtractValue(N, 1));
+        }
+        B.CreateStore(State, Address);
         C->eraseFromParent();
       } else if (Slot && (!Callee || Barriers.contains(Callee) ||
                           (Callee->isDeclaration() && requiresStateSync(*C)))) {
