@@ -185,9 +185,23 @@ public:
                                TargetTransformInfo::UnrollingPreferences &UP,
                                OptimizationRemarkEmitter *ORE) const override {
     BaseT::getUnrollingPreferences(L, SE, UP, ORE);
-    if (!ST->is16Bit() || ST->hasEZ80Ops() || L->getNumBlocks() > 8 ||
-        !L->getHeader()->getParent()->hasOptSize())
+    if (!ST->is16Bit() || ST->hasEZ80Ops() || L->getNumBlocks() > 8)
       return;
+    if (!L->getHeader()->getParent()->hasOptSize()) {
+      // A three-byte helper call can fold away in every unrolled iteration
+      // when its arguments depend only on the induction variable. Let LLVM
+      // estimate the simplified body without raising the expansion threshold.
+      // Bound analysis to a byte counter's range even with large thresholds.
+      if (!ST->hasZ180Ops() && L->getNumBlocks() == 1 &&
+          llvm::any_of(*L->getHeader(), [](const Instruction &I) {
+            return (I.getOpcode() == Instruction::Mul || I.isIntDivRem()) &&
+                   I.getType()->isIntegerTy(16) &&
+                   !isa<Constant>(I.getOperand(1));
+          }))
+        UP.MaxIterationsCountToAnalyze = std::max(
+            UP.MaxIterationsCountToAnalyze, std::min(UP.Threshold / 3, 256u));
+      return;
+    }
 
     unsigned Count = SE.getSmallConstantTripCount(L);
     if (!Count)
