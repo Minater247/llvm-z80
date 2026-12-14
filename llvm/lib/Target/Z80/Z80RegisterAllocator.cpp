@@ -44,6 +44,7 @@
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/RegAllocRegistry.h"
 #include "llvm/CodeGen/Spiller.h"
+#include "llvm/CodeGen/TargetSchedule.h"
 #include "llvm/CodeGen/VirtRegMap.h"
 #include "llvm/IR/Function.h"
 #include "llvm/InitializePasses.h"
@@ -300,6 +301,7 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   std::priority_queue<std::tuple<unsigned, double, Register>> Queue;
   unsigned RemainingStates = 0;
   bool OptSize = false;
+  unsigned ExchangeLatency = 0, CopyLatency = 0, AccessLatency = 0;
   // Transfer costs depend only on target mode, so the lazy table can be shared
   // by functions with the same mode. Stored costs are biased by one to reserve
   // zero for uncomputed entries.
@@ -968,8 +970,10 @@ bool Z80RegisterAllocator::search(SmallVector<Register, 8> Regs,
 bool Z80RegisterAllocator::splitAroundCalls(
     const LiveInterval &LI, SmallVectorImpl<Register> &NewRegs) {
   auto Slots = LIS->getRegMaskSlots();
+  unsigned Bytes = TRI->getSpillSize(*MRI->getRegClass(LI.reg()));
+  bool CanSwap = ExchangeLatency && Bytes == 1;
   if (LI.hasSubRanges() || Slots.size() > 128 ||
-      SA->getUseSlots().size() < 4 ||
+      SA->getUseSlots().size() < (CanSwap ? 3u : 4u) ||
       VirtRegAuxInfo::isRematerializable(LI, *LIS, *VRM, *MRI,
                                          *ST->getInstrInfo()))
     return false;
@@ -984,9 +988,25 @@ bool Z80RegisterAllocator::splitAroundCalls(
   MCRegister BestReg;
   double BestCost = std::numeric_limits<double>::infinity();
   SmallVector<SlotIndex, 8> BestCuts;
+  // A call that preserves AF' can cost just two exchanges and a pair
+  // of byte copies. Estimate the savings for short ranges that would
+  // otherwise spill. The spill pass checks whether AF' is available.
+  double Uses = 0;
+  if (CanSwap) {
+    for (SlotIndex Use : SA->getUseSlots()) {
+      auto *MI = LIS->getInstructionFromIndex(Use);
+      if (!MI) {
+        CanSwap = false;
+        break;
+      }
+      Uses += frequency(*MI);
+    }
+  }
   for (auto [Cost, P] : Choices) {
     SmallVector<SlotIndex, 8> Cuts;
     bool Valid = true;
+    bool Swap = CanSwap && Z80::G8RegClass.contains(P);
+    double Calls = 0;
     for (unsigned I = 0; I != Slots.size(); ++I) {
       SlotIndex At = Slots[I];
       if (!LI.liveAt(At) ||
@@ -1001,11 +1021,29 @@ bool Z80RegisterAllocator::splitAroundCalls(
         break;
       }
       Cuts.push_back(At);
-      unsigned Bytes = TRI->getSpillSize(*MRI->getRegClass(LI.reg()));
-      Cost += frequency(*MI) * Bytes * (OptSize || ST->hasEZ80Ops() ? 6 : 38);
+      Calls += frequency(*MI);
+      if (Swap && (MI->modifiesRegister(Z80::AF_ALT, TRI) ||
+                   MI->readsRegister(Z80::AF_ALT, TRI)))
+        Swap = false;
     }
-    if (Valid && !Cuts.empty() &&
-        SA->getUseSlots().size() > 2 * Cuts.size() + 1 && Cost < BestCost) {
+    if (!Valid || Cuts.empty())
+      continue;
+    if (Swap) {
+      double Size = Calls * 2 * (P == Z80::A ? 1 : 2);
+      double Time =
+          Calls * 2 * (ExchangeLatency + (P == Z80::A ? 0 : CopyLatency));
+      if (OptSize && Size != Uses * 3) {
+        if (Size > Uses * 3)
+          continue;
+      } else if (Time >= Uses * AccessLatency)
+        continue;
+      Cost += OptSize ? Size : Time;
+    } else {
+      if (SA->getUseSlots().size() <= 2 * Cuts.size() + 1)
+        continue;
+      Cost += Calls * Bytes * (OptSize || ST->hasEZ80Ops() ? 6 : 38);
+    }
+    if (Cost < BestCost) {
       BestReg = P;
       BestCost = Cost;
       BestCuts = std::move(Cuts);
@@ -2979,6 +3017,18 @@ bool Z80RegisterAllocator::runOnMachineFunction(MachineFunction &Func) {
   MF = &Func;
   ST = &MF->getSubtarget<Z80Subtarget>();
   OptSize = MF->getFunction().hasOptSize();
+  ExchangeLatency = CopyLatency = AccessLatency = 0;
+  if (ST->useAlternateRegs() && ST->enableMachineScheduler() &&
+      !MF->getFunction().hasFnAttribute(Attribute::Naked) &&
+      MF->getFunction().getCallingConv() != CallingConv::PreserveAll) {
+    TargetSchedModel Model;
+    Model.init(ST);
+    if (Model.hasInstrSchedModel()) {
+      ExchangeLatency = Model.computeInstrLatency(Z80::EXAF);
+      CopyLatency = Model.computeInstrLatency(Z80::LD8gg);
+      AccessLatency = Model.computeInstrLatency(Z80::LD8go);
+    }
+  }
   unsigned Mode = unsigned(OptSize) | (unsigned(ST->hasEZ80Ops()) << 1) |
                   (unsigned(ST->is24Bit()) << 2) |
                   (unsigned(ST->hasIndexHalfRegs()) << 3);
