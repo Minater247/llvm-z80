@@ -35,6 +35,19 @@ let SchedModel = Z80Model in {
     SchedVar<Z80Index<Op>, [Z80Write<!add(Cycles, 4)>]>,
     SchedVar<NoSchedPred, [Z80Write<Cycles>]>]>;
 
+  // A static schedule accounts for the taken path of conditional control
+  // transfers. Branch selection also prices the fallthrough path of JR.
+  def : InstRW<[Z80Write<11>], (instrs RET16CC)>;
+  def : InstRW<[Z80Write<12>], (instrs JRCC)>;
+  def : InstRW<[Z80Write<13>], (instrs DJNZ)>;
+  def : InstRW<[Z80Write<17>], (instrs CALL16CC)>;
+
+  // Block operations occupy the core for 21 T-states per repeating
+  // iteration. The last iteration takes the single-step time of 16.
+  def : InstRW<[Z80Write<16>], (instrs CPI16, CPD16, INI16, IND16, OUTI16, OUTD16)>;
+  def : InstRW<[Z80Write<21>], (instrs LDIR16, LDDR16, CPIR16, CPDR16,
+                                      INIR16, INDR16, OUTIR16, OUTDR16)>;
+
   def : InstRW<[Z80Write<4>], (instrs NOP, DI, EI, CCF, SCF, CPL, EXAF, EXX16,
                                       EX16DE, LD8gg, RLA, RRA, RLCA, RRCA,
                                       OR8aa, SBC8aa)>;

@@ -15,6 +15,15 @@
 ; CHECK-NEXT: 1 15 15.00{{.*}}add ix, de
 ; CHECK-NEXT: 1 4 4.00{{.*}}exx
 ; CHECK-NEXT: 1 23 23.00{{.*}}ex (sp), iy
+; CHECK-NEXT: 1 12 12.00{{.*}}jr z, 3
+; CHECK-NEXT: 1 13 13.00{{.*}}djnz 2
+; CHECK-NEXT: 1 17 17.00{{.*}}call nz, 1234
+; CHECK-NEXT: 1 11 11.00{{.*}}ret c
+; CHECK-NEXT: 1 16 16.00{{.*}}ldi
+; CHECK-NEXT: 1 21 21.00{{.*}}ldir
+; CHECK-NEXT: 1 21 21.00{{.*}}cpir
+; CHECK-NEXT: 1 21 21.00{{.*}}inir
+; CHECK-NEXT: 1 21 21.00{{.*}}otdr
 ld a, b
 ld a, (hl)
 ld a, (ix + 2)
@@ -30,3 +39,12 @@ add hl, de
 add ix, de
 exx
 ex (sp), iy
+jr z, 3
+djnz 2
+call nz, 1234
+ret c
+ldi
+ldir
+cpir
+inir
+otdr
