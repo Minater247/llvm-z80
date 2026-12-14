@@ -60,3 +60,124 @@ body: |
     LD16mr 110, %10 :: (volatile store (s16))
     RET16 implicit-def $sps, implicit $sps
 ...
+
+# Three words fit in the primary bank, but only BC and DE can supply
+# the second operand of a word addition.
+# CHECK-LABEL: name: operand_pairs
+# CHECK: LD16mr 100
+# CHECK: LD16ri 42
+# CHECK: INC16r
+# ASM-LABEL: operand_pairs:
+# ASM-NOT: push
+# ASM: ret
+---
+name: operand_pairs
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:o16 = LD16rm 200 :: (volatile load (s16))
+    %1:o16 = LD16rm 202 :: (volatile load (s16))
+    %2:o16 = LD16ri 42
+    %2 = INC16r %2
+    LD16mr 100, %1 :: (volatile store (s16))
+    LD16mr 102, %2 :: (volatile store (s16))
+    LD16mr 104, %0 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# IX is reserved, so the increment needs the IY released by the store.
+# CHECK-LABEL: name: index_pair
+# CHECK: LD16mr 100
+# CHECK: LD16ri 42
+# CHECK: INC16r
+# ASM-LABEL: index_pair:
+# ASM-NOT: push
+# ASM: ld (100), iy
+# ASM: inc iy
+# ASM: ret
+---
+name: index_pair
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:o16 = LD16rm 200 :: (volatile load (s16))
+    %1:i16 = LD16rm 202 :: (volatile load (s16))
+    %2:i16 = LD16ri 42
+    %2 = INC16r %2
+    LD16mr 100, %1 :: (volatile store (s16))
+    LD16mr 102, %2 :: (volatile store (s16))
+    LD16mr 104, %0 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# CHECK-LABEL: name: any_pair
+# CHECK: INC16r
+# CHECK: LD16mr 100
+---
+name: any_pair
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:o16 = LD16rm 200 :: (volatile load (s16))
+    %1:o16 = LD16rm 202 :: (volatile load (s16))
+    %2:r16 = LD16ri 42
+    %2 = INC16r %2
+    LD16mr 100, %1 :: (volatile store (s16))
+    LD16mr 102, %2 :: (volatile store (s16))
+    LD16mr 104, %0 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# Copy the byte into A before the address calculation so the word add
+# can reuse the source register.
+# CHECK-LABEL: name: fixed_copy
+# CHECK: [[BYTE:%[0-9]+]]:r8 = COPY $a
+# CHECK: $a = COPY [[BYTE]]
+# CHECK: ADD16rr
+# CHECK: ADD8ap
+---
+name: fixed_copy
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:r16 = LD16rm 200 :: (volatile load (s16))
+    %1:r16 = LD16rm 202 :: (volatile load (s16))
+    %2:r16 = LD16rm 204 :: (volatile load (s16))
+    %3:o16 = LD16rm 206 :: (volatile load (s16))
+    LD8am 208, implicit-def $a :: (volatile load (s8))
+    %5:r8 = COPY $a
+    %4:a16 = LD16rm 210 :: (volatile load (s16))
+    %4 = ADD16rr %4, %3, implicit-def dead $f
+    $a = COPY %5
+    ADD8ap %4, implicit-def $a, implicit-def dead $f, implicit $a :: (volatile load (s8))
+    LD8ma 100, implicit $a :: (volatile store (s8))
+    LD16mr 102, %0 :: (volatile store (s16))
+    LD16mr 104, %1 :: (volatile store (s16))
+    LD16mr 106, %2 :: (volatile store (s16))
+    LD16mr 108, %3 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...
+
+# Both index values are live on entry to bb.1. Moving the increment
+# past the first store cannot reduce that pressure.
+# CHECK-LABEL: name: live_pairs
+# CHECK: bb.1:
+# CHECK: INC16r
+# CHECK: LD16mr 100
+---
+name: live_pairs
+tracksRegLiveness: true
+body: |
+  bb.0:
+    %0:i16 = LD16rm 200 :: (volatile load (s16))
+    %1:i16 = LD16rm 202 :: (volatile load (s16))
+    JQ %bb.1
+
+  bb.1:
+    %2:o16 = LD16rm 204 :: (volatile load (s16))
+    %0 = INC16r %0
+    LD16mr 100, %1 :: (volatile store (s16))
+    LD16mr 102, %0 :: (volatile store (s16))
+    LD16mr 104, %2 :: (volatile store (s16))
+    RET16 implicit-def $sps, implicit $sps
+...

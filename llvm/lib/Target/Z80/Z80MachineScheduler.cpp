@@ -44,39 +44,86 @@ static bool isArithmetic(const MachineInstr &MI) {
          !MI.isMetaInstruction();
 }
 
+static bool hasDelayableInput(MachineBasicBlock::iterator Begin,
+                              MachineBasicBlock::iterator End) {
+  return llvm::any_of(make_range(Begin, std::prev(End, 2)), canDelay);
+}
+
 class Z80Strategy final : public MachineSchedStrategy {
   ScheduleDAGMILive *DAG = nullptr;
   MutableArrayRef<SUnit> Remaining;
   SmallVector<SUnit *, 8> Ready, Arithmetic;
-  int Limit;
+  SmallVector<int, 32> Limits;
   bool Track = false;
+  bool TrackTotal = false;
 
-  int excess(const SUnit *SU, int Pressure) const {
+  int pressureCost(const SUnit *SU, ArrayRef<unsigned> Pressure,
+                   bool FixedCopy) const {
+    int Increase = 0;
+    bool RelievesPressure = false;
+    int Total = Pressure[Z80::R8];
     for (const auto &Change : DAG->getPressureDiff(SU)) {
       if (!Change.isValid())
         break;
-      if (Change.getPSet() == Z80::R8) {
-        Pressure += Change.getUnitInc();
-        break;
-      }
+      unsigned Set = Change.getPSet();
+      int Delta = Change.getUnitInc();
+      if (!TrackTotal && Limits[Set] >= Limits[Z80::R8])
+        continue;
+      int Live = Pressure[Set];
+      if (Set == Z80::R8)
+        Total += Delta;
+      if (Delta < 0 && Live > Limits[Set])
+        RelievesPressure = true;
+      if (Delta <= Increase)
+        continue;
+
+      // A value can contribute to several overlapping sets. Charge the
+      // largest new excess above the peaks already forced by live-ins
+      // and the scheduled suffix.
+      int Limit =
+          std::max({Limits[Set],
+                    int(DAG->getTopRPTracker().getRegSetPressureAtPos()[Set]),
+                    int(DAG->getBotPressure().MaxSetPressure[Set])});
+      Increase = std::max(Increase, Live + Delta - Limit);
     }
-    return std::max(0, Pressure - Limit);
+    if (TrackTotal && !FixedCopy)
+      Increase = std::max(Increase, Total - Limits[Z80::R8]);
+    if (!Increase && FixedCopy && RelievesPressure)
+      return -1;
+    return Increase;
   }
 
 public:
-  // R8 includes the overlapping byte and word classes. Count each
-  // allocatable pair once and add the accumulator. The generated pressure
-  // limit also includes units outside the primary 16-bit register file.
-  explicit Z80Strategy(const RegisterClassInfo &RCI)
-      : Limit(RCI.getNumAllocatableRegs(&Z80::R16RegClass) * 2 +
-              RCI.getNumAllocatableRegs(&Z80::A8RegClass)) {}
+  explicit Z80Strategy(const MachineSchedContext &C) {
+    // TableGen combines similar pressure sets across the Z80 and eZ80.
+    // Count the allocatable units in disjoint classes so reserved pairs
+    // and the upper bytes of 24-bit registers provide no extra capacity.
+    const auto &TRI = *C.MF->getSubtarget().getRegisterInfo();
+    Limits.resize(TRI.getNumRegPressureSets());
+    for (const auto *RC : {&Z80::B16RegClass, &Z80::A8RegClass,
+                           &Z80::F8RegClass, &Z80::Z8RegClass})
+      for (MCRegister Reg : C.RegClassInfo->getOrder(RC))
+        for (MCRegUnit Unit : TRI.regunits(Reg))
+          for (const int *Set = TRI.getRegUnitPressureSets(Unit); *Set >= 0;
+               ++Set)
+            Limits[*Set] += TRI.getRegUnitWeight(Unit);
+
+    // The merged R8 set also contains alternate registers that cannot
+    // satisfy ordinary byte operations.
+    Limits[Z80::R8] =
+        C.RegClassInfo->getNumAllocatableRegs(&Z80::R16RegClass) * 2 +
+        C.RegClassInfo->getNumAllocatableRegs(&Z80::A8RegClass);
+  }
 
   void initPolicy(MachineBasicBlock::iterator Begin,
                   MachineBasicBlock::iterator End,
                   unsigned NumRegionInstrs) override {
-    // In short regions the bookkeeping for all overlapping register
-    // classes costs more than the limited freedom to reorder arithmetic.
-    Track = NumRegionInstrs > unsigned(Limit) &&
+    // A short region can exhaust BC and DE even when the primary bank
+    // has space. Check narrow classes in regions we already schedule to
+    // delay inputs, without building additional scheduling graphs.
+    TrackTotal = NumRegionInstrs > unsigned(Limits[Z80::R8]);
+    Track = NumRegionInstrs >= 3 &&
+            (TrackTotal || hasDelayableInput(Begin, End)) &&
             llvm::any_of(make_range(Begin, End), isArithmetic);
   }
   bool shouldTrackPressure() const override { return Track; }
@@ -121,18 +168,27 @@ public:
     // Scheduling bottom-up replaces a live result with the inputs needed
     // to compute it. Retain the original order on ties to keep independent
     // accumulator and flag sequences together.
-    int Pressure = DAG->getBotRPTracker().getRegSetPressureAtPos()[Z80::R8];
-    int Score = excess(Best, Pressure);
+    const auto &Pressure = DAG->getBotRPTracker().getRegSetPressureAtPos();
+
+    // Moving a copy into a fixed register earlier can free its source
+    // for arithmetic. Reward a reduction in existing pressure here even
+    // if the region still exceeds the capacity of the primary bank.
+    const MachineInstr &MI = *Best->getInstr();
+    bool FixedCopy = MI.isFullCopy() &&
+                     MI.getOperand(0).getReg().isPhysical() &&
+                     MI.getOperand(1).getReg().isVirtual();
+    int Score = pressureCost(Best, Pressure, FixedCopy);
     while (!Arithmetic.empty() && Arithmetic.back()->isScheduled)
       Arithmetic.pop_back();
     // Bound the ready list search by the size of the register file.
-    unsigned Budget = Limit;
+    int MinCost = FixedCopy ? -1 : 0;
+    unsigned Budget = Limits[Z80::R8];
     for (SUnit *SU : llvm::reverse(Arithmetic)) {
-      if (!Score || !Budget--)
+      if (Score == MinCost || !Budget--)
         break;
       if (SU->isScheduled || SU == Best)
         continue;
-      int Cost = excess(SU, Pressure);
+      int Cost = pressureCost(SU, Pressure, FixedCopy);
       if (Cost < Score) {
         Best = SU;
         Score = Cost;
@@ -193,7 +249,7 @@ class Z80DAG final : public ScheduleDAGMILive {
 
 public:
   explicit Z80DAG(MachineSchedContext *C)
-      : ScheduleDAGMILive(C, std::make_unique<Z80Strategy>(*C->RegClassInfo)) {}
+      : ScheduleDAGMILive(C, std::make_unique<Z80Strategy>(*C)) {}
 
   // LLVM schedules the regions on either side of a call separately. Sink
   // arithmetic before the regions are formed when all its inputs already
@@ -250,8 +306,7 @@ public:
     // the processor accepts an interrupt.
     if (Z80::followsEI(*begin()))
       return;
-    if (isTrackingPressure() ||
-        llvm::any_of(make_range(begin(), std::prev(end(), 2)), canDelay))
+    if (isTrackingPressure() || hasDelayableInput(begin(), end()))
       ScheduleDAGMILive::schedule();
   }
 };
