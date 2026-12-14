@@ -637,12 +637,18 @@ static bool deferIndexFrame(MachineFunction &MF,
 
   for (auto &Exit : MF) {
     if (Exit.pred_size() < 2 || Exit.size() != 3 ||
-        (Exit.front().getOpcode() != Z80::INC16s &&
-         (Exit.front().getOpcode() != Z80::LD16sa ||
-          Exit.front().getOperand(0).getReg() != Z80::IX)) ||
         !Exit.front().getFlag(MachineInstr::FrameDestroy) ||
         Exit.back().getOpcode() != Z80::RET16 ||
         Exit.back().readsRegister(Z80::IX, &TRI))
+      continue;
+    // A two-byte local frame can be discarded by popping a dead pair.
+    // Bypassing this pop is safe only when its value is unobservable.
+    const auto &Adjust = Exit.front();
+    if (Adjust.getOpcode() != Z80::INC16s &&
+        !(Adjust.getOpcode() == Z80::LD16sa &&
+          Adjust.getOperand(0).getReg() == Z80::IX) &&
+        !(Adjust.getOpcode() == Z80::POP16r && !Adjust.isBundled() &&
+          Adjust.getNumOperands() == 3 && Adjust.getOperand(0).isDead()))
       continue;
     auto &Pop = *std::next(Exit.begin());
     if (Pop.getOpcode() != Z80::POP16r ||

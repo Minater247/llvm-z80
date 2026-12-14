@@ -1,0 +1,72 @@
+# RUN: llc -run-pass=z80-machine-late-opt -verify-machineinstrs %s -o - | FileCheck %s
+
+--- |
+  target triple = "z80"
+  define void @discard_pair() nounwind { ret void }
+  define void @return_pair() nounwind { ret void }
+...
+---
+name: discard_pair
+tracksRegLiveness: true
+# CHECK-LABEL: name: discard_pair
+# CHECK: bb.0:
+# CHECK-NOT: frame-setup
+# CHECK: bb.1:
+# CHECK: RET16
+# CHECK: bb.2:
+# CHECK: frame-setup PUSH16r $ix
+# CHECK: LD8go
+# CHECK: dead $hl = frame-destroy POP16r
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $ix, $a
+    frame-setup PUSH16r $ix, implicit-def $sps, implicit $sps
+    $ix = frame-setup LD16ri 0
+    $ix = frame-setup ADD16as $ix, implicit-def dead $f, implicit $sps
+    frame-setup PUSH16r undef $hl, implicit-def $sps, implicit $sps
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    JQ %bb.3
+  bb.2:
+    liveins: $ix
+    $a = LD8go $ix, -1 :: (volatile load (s8))
+    JQ %bb.3
+  bb.3:
+    dead $hl = frame-destroy POP16r implicit-def $sps, implicit $sps
+    $ix = frame-destroy POP16r implicit-def $sps, implicit $sps
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: return_pair
+tracksRegLiveness: true
+# CHECK-LABEL: name: return_pair
+# CHECK: bb.0:
+# CHECK: frame-setup PUSH16r $ix
+# CHECK: bb.1:
+# CHECK: JQ %bb.3
+# CHECK: $hl = frame-destroy POP16r
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $ix, $a
+    frame-setup PUSH16r $ix, implicit-def $sps, implicit $sps
+    $ix = frame-setup LD16ri 0
+    $ix = frame-setup ADD16as $ix, implicit-def dead $f, implicit $sps
+    frame-setup PUSH16r undef $hl, implicit-def $sps, implicit $sps
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.2, 1, implicit $f
+    JQ %bb.1
+  bb.1:
+    JQ %bb.3
+  bb.2:
+    liveins: $ix
+    $a = LD8go $ix, -1 :: (volatile load (s8))
+    JQ %bb.3
+  bb.3:
+    $hl = frame-destroy POP16r implicit-def $sps, implicit $sps
+    $ix = frame-destroy POP16r implicit-def $sps, implicit $sps
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
