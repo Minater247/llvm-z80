@@ -1,0 +1,71 @@
+# RUN: llc -start-before=z80-regalloc -verify-machineinstrs -verify-regalloc %s -o - | FileCheck %s
+# RUN: %python %S/Inputs/loop-pair-placement.py llc %s %t.mir
+#
+# The cursor crosses an HL definition before the loop. The two paths use HL
+# for different purposes. Keeping the cursor in HL allows LDIR to update it
+# directly while BC holds the temporary address on the other path.
+# Both loop exits reach the same block and share the return copy.
+# CHECK-LABEL: copies:
+# CHECK: ld l, c
+# CHECK-NEXT: ld h, b
+# CHECK: [[LOOP:.LBB[0-9]+_[0-9]+]]:
+# CHECK: ld a, (hl)
+# CHECK-NEXT: inc hl
+# CHECK: ld bc, 3
+# CHECK-NEXT: ldir
+# CHECK-NOT: ld c, l
+# CHECK: ld bc, 512
+# CHECK-NEXT: ld a, (bc)
+# CHECK: jr nz, [[LOOP]]
+# CHECK: ld c, l
+# CHECK-NEXT: ld b, h
+--- |
+  target triple = "z80"
+  define void @copies() optsize minsize { ret void }
+...
+---
+name: copies
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc, $de
+    %0:r16 = COPY $bc
+    %1:r16 = COPY $de
+    %2:r8 = LD8ri 4
+    $hl = LD16ri 512
+    LD16mr 100, $hl :: (volatile store (s16))
+    JQ %bb.1
+  bb.1:
+    successors: %bb.2(0x60000000), %bb.3(0x20000000)
+    $a = LD8ap %0 :: (load (s8))
+    %0 = INC16r %0
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.3, 1, implicit killed $f
+    JQ %bb.2
+  bb.2:
+    $hl = COPY %0
+    $de = COPY %1
+    $bc = LD16ri 3
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def dead $bc, implicit-def dead $f, implicit $hl, implicit $de, implicit $bc :: (load (s8)), (store (s8))
+    %0 = COPY $hl
+    %1 = COPY $de
+    JQ %bb.4
+  bb.3:
+    successors: %bb.4(0x78000000), %bb.5(0x08000000)
+    %3:r16 = LD16ri 512
+    $a = LD8ap %3 :: (volatile load (s8))
+    LD8pa %1, $a :: (store (s8))
+    %1 = INC16r %1
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.5, 1, implicit killed $f
+    JQ %bb.4
+  bb.4:
+    successors: %bb.1(0x78000000), %bb.5(0x08000000)
+    %2 = DEC8r %2, implicit-def $f
+    JQCC %bb.1, 0, implicit killed $f
+    JQ %bb.5
+  bb.5:
+    $bc = COPY %0
+    $de = COPY %1
+    RET16 implicit-def $sps, implicit $sps, implicit $bc, implicit $de
+...

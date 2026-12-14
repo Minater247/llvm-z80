@@ -87,10 +87,10 @@ bool isIndex(MCRegister Reg) {
 // Include multi-instruction transfers in placement costs. Z80 timings are in
 // T-states, with index prefixes adding four. LEA is available only on eZ80.
 unsigned copyCost(MCRegister Dst, MCRegister Src, bool KillSrc,
-                  const Z80Subtarget &ST, bool OptSize) {
+                  const Z80Subtarget &ST, bool OptSize, bool ForSpeed = false) {
   if (Dst == Src)
     return 0;
-  bool Bytes = OptSize || ST.hasEZ80Ops();
+  bool Bytes = (OptSize && !ForSpeed) || ST.hasEZ80Ops();
   bool DstAltByte = Z80::ALT8RegClass.contains(Dst);
   bool SrcAltByte = Z80::ALT8RegClass.contains(Src);
   if (DstAltByte != SrcAltByte) {
@@ -142,9 +142,11 @@ unsigned copyCost(MCRegister Dst, MCRegister Src, bool KillSrc,
     }
     const auto &TRI = *ST.getRegisterInfo();
     return copyCost(TRI.getSubReg(Dst, Z80::sub_low),
-                    TRI.getSubReg(Src, Z80::sub_low), false, ST, OptSize) +
+                    TRI.getSubReg(Src, Z80::sub_low), false, ST, OptSize,
+                    ForSpeed) +
            copyCost(TRI.getSubReg(Dst, Z80::sub_high),
-                    TRI.getSubReg(Src, Z80::sub_high), false, ST, OptSize);
+                    TRI.getSubReg(Src, Z80::sub_high), false, ST, OptSize,
+                    ForSpeed);
   }
   // Special-register transfers use a conservative nonzero cost so eliminating
   // a copy remains preferable.
@@ -311,7 +313,8 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
       CopyCosts{};
   unsigned CopyCostMode = ~0u;
 
-  unsigned transferCost(MCRegister Dst, MCRegister Src, bool KillSrc) const {
+  unsigned transferCost(MCRegister Dst, MCRegister Src, bool KillSrc,
+                        bool ForSpeed = false) const {
     if (Dst == Src)
       return 0;
     // A byte exported through A shares the leaf's bank activation. The
@@ -319,7 +322,9 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
     if (Dst == Z80::A && Src != Z80::A_ALT &&
         Z80::ALT8RegClass.contains(Src) &&
         MF->getInfo<Z80MachineFunctionInfo>()->hasSingleBankRegion())
-      return OptSize || ST->hasEZ80Ops() ? 1 : 4;
+      return (OptSize && !ForSpeed) || ST->hasEZ80Ops() ? 1 : 4;
+    if (ForSpeed)
+      return copyCost(Dst, Src, KillSrc, *ST, OptSize, true);
     unsigned Index = (unsigned(KillSrc) * Z80::NUM_TARGET_REGS + Dst.id()) *
                          Z80::NUM_TARGET_REGS +
                      Src.id();
@@ -389,7 +394,16 @@ class Z80RegisterAllocator final : public MachineFunctionPass,
   void accessCosts(Register R,
                    SmallVectorImpl<std::pair<double, MCRegister>> &Candidates,
                    const MachineLoop *Loop = nullptr,
-                   Register IgnoreCopiesTo = Register()) const;
+                   Register IgnoreCopiesTo = Register(),
+                   bool ForSpeed = false) const;
+  struct LoopPlacement {
+    MCRegister Reg;
+    double Saving;
+    double TimeSaving;
+  };
+  SmallVector<LoopPlacement, 3>
+  loopPlacements(const LiveInterval &LI, const MachineLoop &Loop,
+                 MCRegister Original, ArrayRef<MCRegister> Choices) const;
   SmallVector<Register, 8> blockers(const LiveInterval &LI, MCRegister P);
   bool search(SmallVector<Register, 8> Regs, unsigned Budget,
               Register Incoming = Register(),
@@ -554,8 +568,8 @@ void Z80RegisterAllocator::enqueueImpl(const LiveInterval *LI) {
 // their queries need only run once.
 void Z80RegisterAllocator::accessCosts(
     Register R, SmallVectorImpl<std::pair<double, MCRegister>> &Candidates,
-    const MachineLoop *Loop, Register IgnoreCopiesTo) const {
-  bool Bytes = OptSize || ST->hasEZ80Ops();
+    const MachineLoop *Loop, Register IgnoreCopiesTo, bool ForSpeed) const {
+  bool Bytes = (OptSize && !ForSpeed) || ST->hasEZ80Ops();
   for (const MachineInstr &MI : MRI->reg_nodbg_instructions(R)) {
     if ((Loop && !Loop->contains(MI.getParent())) ||
         MI.isImplicitDef() || MI.isKill())
@@ -565,7 +579,9 @@ void Z80RegisterAllocator::accessCosts(
         (MI.getOperand(0).getReg() == IgnoreCopiesTo ||
          MI.getOperand(1).getReg() == IgnoreCopiesTo))
       continue;
-    double Weight = frequency(MI);
+    double Weight = ForSpeed
+                        ? MBFI->getBlockFreqRelativeToEntryBlock(MI.getParent())
+                        : frequency(MI);
     if (MI.getOpcode() == Z80::BANK_ADD16) {
       const auto &D = MI.getOperand(0), &S = MI.getOperand(2);
       bool IsDst = D.getReg() == R, IsSrc = S.getReg() == R;
@@ -613,12 +629,12 @@ void Z80RegisterAllocator::accessCosts(
       for (auto &[Cost, P] : Candidates) {
         unsigned C = std::numeric_limits<unsigned>::max();
         if (IsDst && IsSrc)
-          C = transferCost(resolve(D, P), resolve(S, P), S.isKill());
+          C = transferCost(resolve(D, P), resolve(S, P), S.isKill(), ForSpeed);
         else
           for (MCRegister O : Other) {
-            C = std::min(C,
-                         transferCost(IsDst ? resolve(D, P) : O,
-                                      IsSrc ? resolve(S, P) : O, S.isKill()));
+            C = std::min(C, transferCost(IsDst ? resolve(D, P) : O,
+                                         IsSrc ? resolve(S, P) : O, S.isKill(),
+                                         ForSpeed));
             if (!C)
               break;
           }
@@ -647,6 +663,68 @@ void Z80RegisterAllocator::accessCosts(
       Cost += Weight * C;
     }
   }
+}
+
+SmallVector<Z80RegisterAllocator::LoopPlacement, 3>
+Z80RegisterAllocator::loopPlacements(const LiveInterval &LI,
+                                     const MachineLoop &Loop,
+                                     MCRegister Original,
+                                     ArrayRef<MCRegister> Choices) const {
+  SmallVector<std::pair<double, MCRegister>, 4> Costs = {{0, Original}};
+  for (MCRegister P : Choices)
+    if (P != Original)
+      Costs.emplace_back(0, P);
+  if (Costs.size() == 1)
+    return {};
+
+  // A dedicated exit needs one copy even if several branches reach it.
+  // On a shared exit the copy executes before the branch in each predecessor.
+  SmallPtrSet<MachineBasicBlock *, 8> Exits;
+  for (auto *MBB : Loop.blocks()) {
+    if (!LI.liveAt(LIS->getMBBEndIdx(MBB).getPrevSlot()))
+      continue;
+    for (auto *Succ : MBB->successors()) {
+      if (Loop.contains(Succ) || !LI.liveAt(LIS->getMBBStartIdx(Succ)))
+        continue;
+      bool Dedicated = llvm::all_of(Succ->predecessors(), [&](auto *Pred) {
+        return Loop.contains(Pred);
+      });
+      Exits.insert(Dedicated ? Succ : MBB);
+    }
+  }
+  auto Evaluate = [&](bool ForSpeed) {
+    auto Weight = [&](const MachineBasicBlock *MBB) {
+      return OptSize && !ForSpeed ? 1.0
+                                  : MBFI->getBlockFreqRelativeToEntryBlock(MBB);
+    };
+    double Entry = Weight(Loop.getLoopPredecessor()), Exit = 0;
+    for (auto *MBB : Exits)
+      Exit += Weight(MBB);
+    accessCosts(LI.reg(), Costs, &Loop, Register(), ForSpeed);
+    for (auto &[Cost, P] : drop_begin(Costs))
+      Cost = Costs.front().first - Cost -
+             Entry * transferCost(P, Original, false, ForSpeed) -
+             Exit * transferCost(Original, P, false, ForSpeed);
+  };
+  Evaluate(false);
+  SmallVector<LoopPlacement, 3> Result;
+  bool Tied = false;
+  for (auto [Saving, P] : drop_begin(Costs)) {
+    Result.push_back({P, Saving, 0});
+    Tied |= Saving == 0;
+  }
+  if (OptSize && Tied) {
+    for (auto &C : Costs)
+      C.first = 0;
+    Evaluate(true);
+    for (unsigned I = 0; I != Result.size(); ++I)
+      if (Result[I].Saving == 0)
+        Result[I].TimeSaving = Costs[I + 1].first;
+  }
+  llvm::erase_if(Result, [](const LoopPlacement &P) {
+    return P.Saving < 0 || (P.Saving == 0 && P.TimeSaving <= 0);
+  });
+  return Result;
 }
 
 SmallVector<Register, 8> Z80RegisterAllocator::blockers(const LiveInterval &LI,
@@ -1372,75 +1450,11 @@ bool Z80RegisterAllocator::split(const LiveInterval &LI,
             }
           }
       }
-      // A primary pair can be cheaper than an index register within an
-      // individual loop. Include entry and live-exit transfers when estimating
-      // the saving, leaving the rest of the interval available for allocation.
-      if (!Choices.empty() && IndexCandidate) {
-        SmallVector<std::pair<double, MCRegister>, 12> Costs;
-        Costs.emplace_back(0, IndexCandidate);
-        for (MCRegister P : Choices)
-          Costs.emplace_back(0, P);
-        accessCosts(LI.reg(), Costs, Loop);
-        double Keep = Costs.front().first;
-        auto Weight = [&](const MachineBasicBlock *MBB) {
-          return OptSize ? 1.0 : MBFI->getBlockFreqRelativeToEntryBlock(MBB);
-        };
-        double EntryWeight = Weight(Entry), ExitWeight = 0;
-        SmallPtrSet<MachineBasicBlock *, 8> ExitBlocks;
-        for (auto *MBB : Loop->blocks()) {
-          if (!LI.liveAt(LIS->getMBBEndIdx(MBB).getPrevSlot()))
-            continue;
-          for (auto *Succ : MBB->successors())
-            if (!Loop->contains(Succ) && LI.liveAt(LIS->getMBBStartIdx(Succ)))
-              ExitBlocks.insert(Succ->pred_size() == 1 ? Succ : MBB);
-        }
-        for (auto *MBB : ExitBlocks)
-          ExitWeight += Weight(MBB);
-        llvm::erase_if(Choices, [&](MCRegister P) {
-          auto At = llvm::find_if(Costs, [&](auto C) { return C.second == P; });
-          double Transfers =
-              EntryWeight * transferCost(P, IndexCandidate, false) +
-              ExitWeight * transferCost(IndexCandidate, P, false);
-          if (At->first + Transfers != Keep || !OptSize)
-            return At->first + Transfers >= Keep;
-          // At equal size, moving recurring copies to the loop edges can
-          // save execution time. Restrict the tie-break to full-register
-          // copies so every placement-dependent cost is accounted for.
-          double Saved = 0;
-          for (const auto &MI : MRI->reg_nodbg_instructions(LI.reg())) {
-            if (!Loop->contains(MI.getParent()) || MI.isImplicitDef() ||
-                MI.isKill())
-              continue;
-            if (!MI.isCopy() || MI.getOperand(0).getSubReg() ||
-                MI.getOperand(1).getSubReg())
-              return true;
-            const auto &D = MI.getOperand(0), &S = MI.getOperand(1);
-            if (S.isUndef())
-              continue;
-            auto Cost = [&](MCRegister Placement) {
-              auto Phys = [&](Register R) -> MCRegister {
-                if (R == LI.reg())
-                  return Placement;
-                return R.isPhysical() ? R.asMCReg() : VRM->getPhys(R);
-              };
-              return copyCost(Phys(D.getReg()), Phys(S.getReg()), S.isKill(),
-                              *ST, false);
-            };
-            if ((D.getReg().isVirtual() && D.getReg() != LI.reg() &&
-                 !VRM->hasPhys(D.getReg())) ||
-                (S.getReg().isVirtual() && S.getReg() != LI.reg() &&
-                 !VRM->hasPhys(S.getReg())))
-              return true;
-            Saved += MBFI->getBlockFreqRelativeToEntryBlock(MI.getParent()) *
-                     (double(Cost(IndexCandidate)) - Cost(P));
-          }
-          Saved -= MBFI->getBlockFreqRelativeToEntryBlock(Entry) *
-                   copyCost(P, IndexCandidate, false, *ST, false);
-          for (auto *MBB : ExitBlocks)
-            Saved -= MBFI->getBlockFreqRelativeToEntryBlock(MBB) *
-                     copyCost(IndexCandidate, P, false, *ST, false);
-          return Saved <= 0;
-        });
+      if (IndexCandidate) {
+        auto Placements = loopPlacements(LI, *Loop, IndexCandidate, Choices);
+        Choices.clear();
+        for (auto &P : Placements)
+          Choices.push_back(P.Reg);
       }
       if (auto Found = EntryChoices.find(Entry); Found != EntryChoices.end())
         llvm::erase_if(Choices, [&](MCRegister P) {
@@ -2165,27 +2179,13 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
             LI.reg(), RC, ST->getInstrInfo(), TRI, true);
     if (!RC)
       continue;
-    for (MCRegister Target : domain(LI.reg(), RC)) {
-      if (!Z80::G16RegClass.contains(Target))
-        continue;
-      SmallVector<std::pair<double, MCRegister>, 12> Costs = {{0, Original},
-                                                              {0, Target}};
-      accessCosts(LI.reg(), Costs, Loop);
-      auto Weight = [&](const MachineBasicBlock *MBB) {
-        return OptSize ? 1.0 : MBFI->getBlockFreqRelativeToEntryBlock(MBB);
-      };
-      double Budget = Costs[0].first - Costs[1].first -
-                      Weight(Entry) * transferCost(Target, Original, false);
-      SmallPtrSet<MachineBasicBlock *, 8> Exits;
-      for (auto *MBB : Loop->blocks())
-        if (LI.liveAt(LIS->getMBBEndIdx(MBB).getPrevSlot()))
-          for (auto *Succ : MBB->successors())
-            if (!Loop->contains(Succ) && LI.liveAt(LIS->getMBBStartIdx(Succ)))
-              Exits.insert(Succ->pred_size() == 1 ? Succ : MBB);
-      for (auto *Exit : Exits)
-        Budget -= Weight(Exit) * transferCost(Original, Target, false);
-      if (Budget <= 0)
-        continue;
+    auto Choices = domain(LI.reg(), RC);
+    llvm::erase_if(Choices,
+                   [](MCRegister P) { return !Z80::G16RegClass.contains(P); });
+    for (const auto &Placement : loopPlacements(LI, *Loop, Original, Choices)) {
+      MCRegister Target = Placement.Reg;
+      double Budget = Placement.Saving, TimeBudget = Placement.TimeSaving;
+      SmallVector<std::pair<double, MCRegister>, 12> Costs;
       SmallVector<Register, 8> Blockers;
       bool Legal = true;
       unsigned Scanned = 0;
@@ -2268,25 +2268,41 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
       // occupied. Include the shortest available relocation chain within the
       // neighborhood and search budgets.
       SmallVector<MCRegister, 8> Old;
-      SmallVector<SmallVector<std::pair<double, MCRegister>, 12>, 8> Options;
+      struct Option {
+        double Cost;
+        double Time;
+        MCRegister Reg;
+      };
+      SmallVector<SmallVector<Option, 12>, 8> Options;
       for (unsigned N = 0; N != Blockers.size(); ++N) {
         Register R = Blockers[N];
         Old.push_back(VRM->getPhys(R));
         Costs.clear();
         Costs.emplace_back(0, Old.back());
+        // The original pair still carries the cursor outside this loop.
+        bool Local = llvm::all_of(MRI->reg_nodbg_instructions(R),
+                                  [&](const MachineInstr &Use) {
+                                    return Loop->contains(Use.getParent());
+                                  });
         for (MCRegister P : domain(R))
-          if (!TRI->regsOverlap(P, Target))
+          if (!TRI->regsOverlap(P, Target) &&
+              (Local || !TRI->regsOverlap(P, Original)))
             Costs.emplace_back(0, P);
+        auto Times = Costs;
         accessCosts(R, Costs);
-        double Before = Costs.front().first;
+        if (TimeBudget)
+          accessCosts(R, Times, nullptr, Register(), true);
         Options.emplace_back();
-        for (auto [Cost, P] : drop_begin(Costs))
-          Options.back().emplace_back(Cost - Before, P);
-        llvm::stable_sort(Options.back(),
-                          [](auto A, auto B) { return A.first < B.first; });
+        for (unsigned I = 1; I != Costs.size(); ++I)
+          Options.back().push_back({Costs[I].first - Costs.front().first,
+                                    Times[I].first - Times.front().first,
+                                    Costs[I].second});
+        llvm::stable_sort(Options.back(), [](auto A, auto B) {
+          return std::tie(A.Cost, A.Time) < std::tie(B.Cost, B.Time);
+        });
         SmallVector<Register, 8> Extra;
         unsigned BestCount = 9;
-        for (auto [Cost, P] : Options.back()) {
+        for (auto [Cost, Time, P] : Options.back()) {
           const auto &Other = LIS->getInterval(R);
           if (Matrix->checkRegMaskInterference(Other, P) ||
               Matrix->checkRegUnitInterference(Other, P))
@@ -2313,24 +2329,28 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
       }
       for (Register R : Blockers)
         Matrix->unassign(LIS->getInterval(R));
-      auto Place = [&](auto &&Self, unsigned N, double Cost) -> bool {
+      auto Place = [&](auto &&Self, unsigned N, double Cost,
+                       double Time) -> bool {
         if (!Remaining)
           return false;
         --Remaining;
+        // At equal size the recurring transfers must also pay for moving
+        // the other live ranges, including their uses outside the loop.
         if (N == Blockers.size())
-          return Cost + 1e-6 < Budget;
+          return Cost + 1e-6 < Budget ||
+                 (TimeBudget && Cost == Budget && Time < TimeBudget);
         auto &Other = LIS->getInterval(Blockers[N]);
-        for (auto [Extra, P] : Options[N]) {
+        for (auto [Extra, Delay, P] : Options[N]) {
           if (Matrix->checkInterference(Other, P) != LiveRegMatrix::IK_Free)
             continue;
           Matrix->assign(Other, P);
-          if (Self(Self, N + 1, Cost + Extra))
+          if (Self(Self, N + 1, Cost + Extra, Time + Delay))
             return true;
           Matrix->unassign(Other);
         }
         return false;
       };
-      bool Placed = Place(Place, 0, 0);
+      bool Placed = Place(Place, 0, 0, 0);
       if (Placed && split(LI, NewRegs, false, Original, true)) {
         for (unsigned I = 0; I != Blockers.size(); ++I)
           NumReassigned += VRM->getPhys(Blockers[I]) != Old[I];
@@ -2458,7 +2478,15 @@ void Z80RegisterAllocator::refineIndexLoops() {
       double Cost = 0;
       MCRegister P = VRM->getPhys(R);
       for (const auto &MI : MRI->reg_nodbg_instructions(R)) {
-        if (!MI.mayLoadOrStore() || !SA->Loops.getLoopFor(MI.getParent()))
+        if (!SA->Loops.getLoopFor(MI.getParent()))
+          continue;
+        if (MCRegister Fixed = fixedCopyPair(MI, R)) {
+          bool Incoming = MI.getOperand(0).getReg() == R;
+          Cost += frequency(MI) * transferCost(Incoming ? P : Fixed,
+                                               Incoming ? Fixed : P,
+                                               MI.getOperand(1).isKill());
+        }
+        if (!MI.mayLoadOrStore())
           continue;
         for (unsigned Op = 0; Op != MI.getNumExplicitOperands(); ++Op)
           if (MI.getOperand(Op).isReg() && MI.getOperand(Op).getReg() == R)
@@ -2483,9 +2511,7 @@ void Z80RegisterAllocator::refineIndexLoops() {
     SmallVector<Register, 8> NewRegs;
     // Terminal split stages bound reallocation of these repaired ranges.
     if (split(LI, NewRegs, false, Original, true) ||
-        ((isIndex(Original) || Z80::ALT16RegClass.contains(Original)) &&
-         RepairAttempts++ < 4 &&
-         relocateLoopBlockers(LI, Original, NewRegs)))
+        (RepairAttempts++ < 4 && relocateLoopBlockers(LI, Original, NewRegs)))
       Changed = true;
     else
       Matrix->assign(LI, Original);
