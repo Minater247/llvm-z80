@@ -18,6 +18,7 @@
 #include "Z80RegisterBankInfo.h"
 #include "Z80Subtarget.h"
 #include "Z80TargetMachine.h"
+#include <array>
 #include <optional>
 
 #include "llvm/ADT/DenseMap.h"
@@ -67,6 +68,7 @@ public:
                BlockFrequencyInfo *BFI = nullptr) override {
     PageDominators.reset();
     RecordBases.clear();
+    ShiftBlock = nullptr;
     HasCalls = llvm::any_of(MF, [](const MachineBasicBlock &MBB) {
       return llvm::any_of(MBB,
                           [](const MachineInstr &MI) { return MI.isCall(); });
@@ -81,6 +83,8 @@ public:
   static const char *getName() { return DEBUG_TYPE; }
 
 private:
+  mutable const MachineBasicBlock *ShiftBlock = nullptr;
+  mutable DenseMap<Register, std::array<unsigned, 2>> LocalShifts;
   mutable std::optional<MachineDominatorTree> PageDominators;
   mutable DenseMap<Register, std::pair<Register, int64_t>> RecordBases;
   Register sharedRecordBase(MachineInstr &Pointer, MachineRegisterInfo &MRI,
@@ -2581,13 +2585,22 @@ bool Z80InstructionSelector::selectALU8(MachineInstr &I,
           break;
         }
         if (!--Budget) {
-          // Dispatch values can have many users outside this block. A local
-          // scan keeps the search bounded even for a large switch.
-          Budget = 32;
-          Shared = llvm::any_of(*I.getParent(), [&](const MachineInstr &MI) {
-            return !Budget-- ||
-                   (CanShare(MI) && MI.readsRegister(Source, &TRI));
-          });
+          // A switch input can reach many handlers. Count shifts in the
+          // current block once, independently of the number of other uses.
+          // Selection may subsequently remove a competing shift.
+          if (ShiftBlock != I.getParent()) {
+            ShiftBlock = I.getParent();
+            LocalShifts.clear();
+            for (const MachineInstr &MI : *ShiftBlock) {
+              unsigned Op = MI.getOpcode();
+              bool Left = Op == TargetOpcode::G_SHL || Op == Z80::SLA8g;
+              if (!Left && Op != TargetOpcode::G_LSHR && Op != Z80::SRL8g)
+                continue;
+              ++LocalShifts[MI.getOperand(1).getReg()][Left];
+            }
+          }
+          Shared =
+              LocalShifts.lookup(Source)[ShiftOpc == TargetOpcode::G_SHL] > 1;
           break;
         }
       }

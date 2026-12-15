@@ -50,6 +50,9 @@ b:
     ir += 'a:\n  %t = lshr i8 %x, 4\n  %n = and i8 %t, 3\n  ret i8 %n\nb:\n'
     ir += '  store volatile i8 %x, ptr %p\n' * 20
     ir += '  ret i8 0\n}\n'
+    ir += 'define i8 @long_block(i8 %x, ptr %p) {\n'
+    ir += '  store volatile i8 %x, ptr %p\n' * 40
+    ir += '  %s = lshr i8 %x, 2\n  %m = and i8 %s, 1\n  ret i8 %m\n}\n'
     Path(sys.argv[2]).write_text(ir)
     sys.exit()
 

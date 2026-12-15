@@ -37,3 +37,9 @@
 ; CHECK-NOT: srl
 ; CHECK-COUNT-4: rrca
 ; CHECK-NEXT: and 3
+; CHECK-LABEL: long_block:
+; CHECK-NOT: srl
+; CHECK: rrca
+; CHECK-NEXT: rrca
+; CHECK-NEXT: and 1
+; CHECK-NEXT: ret
