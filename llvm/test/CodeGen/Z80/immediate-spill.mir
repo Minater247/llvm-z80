@@ -1,0 +1,40 @@
+# RUN: llc -run-pass=z80-post-rewrite -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  declare void @opaque()
+  define void @zero() { ret void }
+  define void @still_live() { ret void }
+...
+---
+name: zero
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: zero
+# CHECK-NOT: LD8r0
+# CHECK: LD8oi %stack.0, 0, 0 :: (store (s8) into %stack.0)
+# CHECK: CALL16
+body: |
+  bb.0:
+    $a = LD8r0
+    LD8or %stack.0, 0, killed $a :: (store (s8) into %stack.0)
+    CALL16 @opaque, csr_z80_c, implicit $sps
+    $e = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    RET16 implicit-def $sps, implicit $sps, implicit $e
+...
+---
+name: still_live
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+# CHECK-LABEL: name: still_live
+# CHECK: $a = LD8ri 42
+# CHECK-NEXT: LD8or %stack.0, 0, $a
+body: |
+  bb.0:
+    $a = LD8ri 42
+    LD8or %stack.0, 0, $a :: (store (s8) into %stack.0)
+    CALL16 @opaque, csr_z80_c, implicit $sps, implicit $a
+    $e = LD8ro %stack.0, 0 :: (load (s8) from %stack.0)
+    RET16 implicit-def $sps, implicit $sps, implicit $e
+...

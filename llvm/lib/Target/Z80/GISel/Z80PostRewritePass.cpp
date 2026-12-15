@@ -444,6 +444,24 @@ static bool sinkBankReloads(MachineFunction &MF) {
   return Changed;
 }
 
+static bool foldImmediateSpill(MachineInstr &Store,
+                               const TargetInstrInfo &TII) {
+  if (Store.isBundled() || Store.getIterator() == Store.getParent()->begin() ||
+      !Store.getOperand(0).isFI() || !Store.getOperand(2).isKill())
+    return false;
+  auto &Def = *std::prev(Store.getIterator());
+  if (Def.isBundled() || Def.getFlags() ||
+      (Def.getOpcode() != Z80::LD8r0 && Def.getOpcode() != Z80::LD8ri) ||
+      Def.getOperand(0).getReg() != Store.getOperand(2).getReg())
+    return false;
+  MachineInstr *Copy;
+  if (!TII.foldMemoryOperand(Store, {2}, Def, Copy))
+    return false;
+  Def.eraseFromParent();
+  Store.eraseFromParent();
+  return true;
+}
+
 // A spill that remains on the stack after bank allocation can be updated in
 // place when the store consumes the last use of the updated register.
 static bool foldSpilledByteUpdate(MachineInstr &Store,
@@ -887,7 +905,8 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
       auto &MI = *I++;
       if (MI.getOpcode() == Z80::LD8or || MI.getOpcode() == Z80::LD8og) {
         if (MF.getProperties().hasTracksLiveness())
-          changed |= foldSpilledByteUpdate(MI, TII, MFI);
+          changed |= foldImmediateSpill(MI, TII) ||
+                     foldSpilledByteUpdate(MI, TII, MFI);
         continue;
       }
       if (MI.getIterator() == MBB.begin() ||
