@@ -3703,8 +3703,7 @@ Z80InstructionSelector::foldCond(Register CondReg, MachineIRBuilder &MIB,
 }
 
 // Rotating a masked byte is exact when every bit that wraps around is
-// zero. Three accumulator rotates pay for both register copies even when
-// the value starts and ends outside A.
+// zero.
 bool Z80InstructionSelector::selectMaskedInputShift(
     MachineInstr &I, MachineRegisterInfo &MRI) const {
   Register Src = I.getOperand(1).getReg();
@@ -3717,28 +3716,10 @@ bool Z80InstructionSelector::selectMaskedInputShift(
   if (!Mask || !Amt || Amt->isZero() || Amt->uge(8) ||
       Amt->ugt(Left ? Mask->countl_zero() : Mask->countr_zero()))
     return false;
-  unsigned Count = Amt->getZExtValue();
-  if (Count < 3) {
-    if (Left)
-      return false;
-    I.setDesc(TII.get(TargetOpcode::G_ROTR));
-    return selectFunnelShift(I, MRI);
-  }
-  Register Dst = I.getOperand(0).getReg();
-  if (!RBI.constrainGenericRegister(Src, Z80::R8RegClass, MRI) ||
-      !RBI.constrainGenericRegister(Dst, Z80::R8RegClass, MRI))
+  if (Left && Amt->ult(3))
     return false;
-  MachineIRBuilder B(I);
-  B.buildCopy(Z80::A, Src);
-  if (Count > 4) {
-    Count = 8 - Count;
-    Left = !Left;
-  }
-  for (unsigned N = 0; N != Count; ++N)
-    B.buildInstr(Left ? Z80::RLCA : Z80::RRCA);
-  B.buildCopy(Dst, Register(Z80::A));
-  I.eraseFromParent();
-  return true;
+  I.setDesc(TII.get(Left ? TargetOpcode::G_ROTL : TargetOpcode::G_ROTR));
+  return selectFunnelShift(I, MRI);
 }
 
 bool Z80InstructionSelector::selectShift(MachineInstr &I,
@@ -3988,7 +3969,23 @@ bool Z80InstructionSelector::selectFunnelShift(MachineInstr &I,
   LLT Ty = MRI.getType(DstReg);
   assert(Ty == LLT::scalar(8) && "Illegal type");
   unsigned TySize = Ty.getSizeInBits();
-  unsigned Count = Amt->Value.getZExtValue();
+  if (!Amt) {
+    MachineIRBuilder B(I);
+    Register Amount = I.getOperand(I.getNumExplicitOperands() - 1).getReg();
+    auto Loop =
+        B.buildInstr(IsLeft ? Z80::FSHL8v : Z80::FSHR8v, {DstReg},
+                     {IsLeft ? HiReg : LoReg, Amount, IsLeft ? LoReg : HiReg});
+    I.eraseFromParent();
+    constrainSelectedInstRegOperands(*Loop, TII, TRI, RBI);
+    return true;
+  }
+  unsigned Count = Amt->Value.getZExtValue() % TySize;
+  if (!Count) {
+    MachineIRBuilder B(I);
+    auto Copy = B.buildCopy(DstReg, IsLeft ? HiReg : LoReg);
+    I.eraseFromParent();
+    return selectCopy(*Copy, MRI);
+  }
   if (!IsLeft)
     Count = TySize - Count;
   IsLeft = Count < TySize / 2;
@@ -3998,6 +3995,19 @@ bool Z80InstructionSelector::selectFunnelShift(MachineInstr &I,
     Count = TySize - Count;
   assert(Count <= TySize / 2 && "Unexpected shift amount");
   MachineIRBuilder MIB(I);
+  // Three unprefixed rotates save enough to cover a copy at each end
+  // even when neither operand can stay in A.
+  if (HiReg == LoReg && Count >= 3) {
+    if (!RBI.constrainGenericRegister(HiReg, Z80::R8RegClass, MRI) ||
+        !RBI.constrainGenericRegister(DstReg, Z80::R8RegClass, MRI))
+      return false;
+    MIB.buildCopy(Z80::A, HiReg);
+    for (unsigned N = 0; N != Count; ++N)
+      MIB.buildInstr(IsLeft ? Z80::RLCA : Z80::RRCA);
+    MIB.buildCopy(DstReg, Register(Z80::A));
+    I.eraseFromParent();
+    return true;
+  }
   while (Count--) {
     auto ShiftI = MIB.buildInstr(
         IsLeft ? Z80::RLC8g : Z80::RRC8g,

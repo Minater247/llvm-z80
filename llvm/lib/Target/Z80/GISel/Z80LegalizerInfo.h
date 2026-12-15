@@ -58,8 +58,6 @@ private:
   LegalizerHelper::LegalizeResult
   legalizeShift(LegalizerHelper &Helper, MachineInstr &MI,
                 LostDebugLocObserver &LocObserver) const;
-  LegalizerHelper::LegalizeResult legalizeFunnelShift(LegalizerHelper &Helper,
-                                                      MachineInstr &MI) const;
   LegalizerHelper::LegalizeResult
   legalizeCompare(LegalizerHelper &Helper, MachineInstr &MI,
                   LostDebugLocObserver &LocObserver) const;

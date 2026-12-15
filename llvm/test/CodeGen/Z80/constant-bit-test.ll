@@ -36,7 +36,9 @@ define i8 @sparse(i8 %x) minsize optsize {
 
 ; The four set positions vary in all three index bits.
 ; CHECK-LABEL: irregular:
-; CHECK: sla
+; CHECK: ld a, 128
+; CHECK: rlca
+; CHECK-NEXT: djnz
 define i8 @irregular(i8 %x) minsize optsize {
   %i = and i8 %x, 7
   %shift = shl i8 1, %i

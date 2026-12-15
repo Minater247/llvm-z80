@@ -141,8 +141,20 @@ bool Z80PostLegalizerCombinerImpl::tryCombineAll(MachineInstr &I) const {
       }
     }
   }
+  if ((Opc == TargetOpcode::G_FSHL || Opc == TargetOpcode::G_FSHR) &&
+      I.getOperand(1).getReg() == I.getOperand(2).getReg()) {
+    B.setInstrAndDebugLoc(I);
+    B.buildInstr(Opc == TargetOpcode::G_FSHL ? TargetOpcode::G_ROTL
+                                             : TargetOpcode::G_ROTR,
+                 {I.getOperand(0).getReg()},
+                 {I.getOperand(1).getReg(), I.getOperand(3).getReg()});
+    Observer.erasingInstr(I);
+    I.eraseFromParent();
+    return true;
+  }
+  bool Rotate = Opc == TargetOpcode::G_ROTL || Opc == TargetOpcode::G_ROTR;
   if ((Opc == TargetOpcode::G_SHL || Opc == TargetOpcode::G_LSHR ||
-       Opc == TargetOpcode::G_ASHR) &&
+       Opc == TargetOpcode::G_ASHR || Rotate) &&
       MRI.getType(I.getOperand(0).getReg()) == LLT::scalar(8) &&
       !I.getMF()->getFunction().hasMinSize() &&
       !getIConstantVRegValWithLookThrough(I.getOperand(2).getReg(), MRI)) {
@@ -158,8 +170,13 @@ bool Z80PostLegalizerCombinerImpl::tryCombineAll(MachineInstr &I) const {
     auto Zero = B.buildConstant(Byte, 0);
     for (unsigned Step : {4u, 2u, 1u}) {
       Register Shifted = Value;
-      for (unsigned N = 0; N != Step; ++N)
-        Shifted = B.buildInstr(Opc, {Byte}, {Shifted, One}).getReg(0);
+      if (Rotate)
+        Shifted =
+            B.buildInstr(Opc, {Byte}, {Value, B.buildConstant(Byte, Step)})
+                .getReg(0);
+      else
+        for (unsigned N = 0; N != Step; ++N)
+          Shifted = B.buildInstr(Opc, {Byte}, {Shifted, One}).getReg(0);
       auto Bit = B.buildAnd(Byte, Amount, B.buildConstant(Byte, Step));
       auto Test = B.buildICmp(CmpInst::ICMP_NE, LLT::scalar(1), Bit, Zero);
       Value = B.buildSelect(Byte, Test, Shifted, Value).getReg(0);

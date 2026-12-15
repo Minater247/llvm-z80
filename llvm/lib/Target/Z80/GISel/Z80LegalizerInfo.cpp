@@ -213,11 +213,14 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
       .minScalar(0, s64)
       .maxScalar(0, s64);
 
-  getActionDefinitionsBuilder({G_FSHL, G_FSHR, G_ROTR, G_ROTL, G_UMULO,
-                               G_UMULFIX, G_SMULFIX, G_SMULFIXSAT, G_UMULFIXSAT,
-                               G_UDIVFIX, G_SDIVFIX, G_SDIVFIXSAT, G_UDIVFIXSAT,
-                               G_FCANONICALIZE, G_MEMCPY, G_MEMCPY_INLINE,
-                               G_MEMMOVE, G_MEMSET, G_BZERO})
+  getActionDefinitionsBuilder({G_FSHL, G_FSHR, G_ROTR, G_ROTL})
+      .legalFor({{s8, s8}})
+      .lower();
+
+  getActionDefinitionsBuilder({G_UMULO, G_UMULFIX, G_SMULFIX, G_SMULFIXSAT,
+                               G_UMULFIXSAT, G_UDIVFIX, G_SDIVFIX, G_SDIVFIXSAT,
+                               G_UDIVFIXSAT, G_FCANONICALIZE, G_MEMCPY,
+                               G_MEMCPY_INLINE, G_MEMMOVE, G_MEMSET, G_BZERO})
       .custom();
 
   getActionDefinitionsBuilder({G_INTRINSIC_TRUNC,
@@ -406,12 +409,6 @@ bool Z80LegalizerInfo::legalizeCustom(LegalizerHelper &Helper, MachineInstr &MI,
   case G_LSHR:
   case G_ASHR:
     Result = legalizeShift(Helper, MI, LocObserver);
-    break;
-  case G_FSHL:
-  case G_FSHR:
-  case G_ROTR:
-  case G_ROTL:
-    Result = legalizeFunnelShift(Helper, MI);
     break;
   case G_ICMP:
   case G_FCMP:
@@ -849,45 +846,6 @@ Z80LegalizerInfo::legalizeShift(LegalizerHelper &Helper, MachineInstr &MI,
 
 
   return Helper.libcall(MI, LocObserver);
-}
-
-LegalizerHelper::LegalizeResult
-Z80LegalizerInfo::legalizeFunnelShift(LegalizerHelper &Helper,
-                                      MachineInstr &MI) const {
-  unsigned Opc = MI.getOpcode();
-  assert((Opc == G_FSHL || Opc == G_FSHR || Opc == G_ROTR || Opc == G_ROTL) &&
-         "Unexpected opcode");
-
-  MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
-  MachineRegisterInfo &MRI = *MIRBuilder.getMRI();
-
-  Register DstReg = MI.getOperand(0).getReg();
-  Register FwdReg = MI.getOperand(1).getReg();
-  Register RevReg = MI.getOperand(MI.getNumExplicitOperands() - 2).getReg();
-  Register AmtReg = MI.getOperand(MI.getNumExplicitOperands() - 1).getReg();
-
-  LLT Ty = MRI.getType(DstReg);
-  if (Ty == LLT::scalar(8))
-    if (auto Amt = getIConstantVRegValWithLookThrough(AmtReg, MRI))
-      return LegalizerHelper::AlreadyLegal;
-
-  unsigned FwdShiftOpc = G_SHL;
-  unsigned RevShiftOpc = G_LSHR;
-  if (Opc == G_FSHR || Opc == G_ROTR) {
-    std::swap(FwdReg, RevReg);
-    std::swap(FwdShiftOpc, RevShiftOpc);
-  }
-
-  auto MaskI = MIRBuilder.buildConstant(Ty, Ty.getSizeInBits() - 1);
-  auto FwdAmtI = MIRBuilder.buildAnd(Ty, AmtReg, MaskI);
-  auto FwdI = MIRBuilder.buildInstr(FwdShiftOpc, {Ty}, {FwdReg, FwdAmtI});
-  auto RevAmtI = MIRBuilder.buildAnd(
-      Ty, MIRBuilder.buildSub(Ty, MIRBuilder.buildConstant(Ty, 0), AmtReg),
-      MaskI);
-  auto RevI = MIRBuilder.buildInstr(RevShiftOpc, {Ty}, {RevReg, RevAmtI});
-  MIRBuilder.buildOr(DstReg, FwdI, RevI);
-  MI.eraseFromParent();
-  return LegalizerHelper::Legalized;
 }
 
 LegalizerHelper::LegalizeResult

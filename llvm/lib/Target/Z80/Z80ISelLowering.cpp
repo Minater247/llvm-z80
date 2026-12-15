@@ -214,6 +214,8 @@ Z80TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   case Z80::SHL8v:
   case Z80::LSHR8v:
   case Z80::ASHR8v:
+  case Z80::FSHL8v:
+  case Z80::FSHR8v:
     return EmitLoweredVariableShift(MI, BB);
   case Z80::SetCC:
   case Z80::Select8:
@@ -256,6 +258,107 @@ void Z80TargetLowering::AdjustAdjCallStack(MachineInstr &MI) const {
   LLVM_DEBUG(MI.dump());
 }
 
+// Bias a constant by one step in the opposite direction. The loop can
+// then execute count + 1 steps and omit the initial zero test. A single
+// set bit at the edge wraps exactly once for all defined byte counts.
+static bool getShiftSeed(unsigned &Opc, uint8_t &Seed) {
+  switch (Opc) {
+  case Z80::SLA8g:
+    if (Seed == 1) {
+      Seed = 128;
+      Opc = Z80::RLC8g;
+    } else if (!(Seed & 1))
+      Seed >>= 1;
+    else
+      return false;
+    return true;
+  case Z80::SRL8g:
+    if (Seed == 128) {
+      Seed = 1;
+      Opc = Z80::RRC8g;
+    } else if (!(Seed & 128))
+      Seed <<= 1;
+    else
+      return false;
+    return true;
+  case Z80::SRA8g:
+    if (((Seed >> 1) ^ Seed) & 64)
+      return false;
+    Seed <<= 1;
+    return true;
+  default:
+    return false;
+  }
+}
+
+static MachineBasicBlock *emitCountedShift(MachineInstr &MI,
+                                           MachineBasicBlock *BB,
+                                           const Z80InstrInfo &TII,
+                                           unsigned Opc, uint8_t Seed) {
+  MachineFunction &MF = *BB->getParent();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  DebugLoc DL = MI.getDebugLoc();
+  bool Left = MI.getOpcode() == Z80::FSHL8v;
+  bool Funnel = Left || MI.getOpcode() == Z80::FSHR8v;
+  bool Rotate = Opc == Z80::RLC8g || Opc == Z80::RRC8g;
+  auto Reg = [&]() { return MRI.createVirtualRegister(&Z80::G8RegClass); };
+  Register InitialCount = Reg(), Count = Reg(), NextCount = Reg();
+  Register Value = Reg(), NextValue = Reg();
+  auto *Step = MF.CreateMachineBasicBlock(BB->getBasicBlock());
+  auto *Done = MF.CreateMachineBasicBlock(BB->getBasicBlock());
+  auto Insert = std::next(BB->getIterator());
+  MF.insert(Insert, Step);
+  MF.insert(Insert, Done);
+  Done->splice(Done->begin(), BB, std::next(MI.getIterator()), BB->end());
+  Done->transferSuccessorsAndUpdatePHIs(BB);
+  BB->addSuccessor(Step);
+  Step->addSuccessor(Step);
+  Step->addSuccessor(Done);
+
+  Register Src = MI.getOperand(1).getReg();
+  Register Amount = MI.getOperand(2).getReg();
+  if (Funnel) {
+    // The mask reduces the count modulo eight and tests for zero.
+    BuildMI(BB, DL, TII.get(TargetOpcode::COPY), Z80::A).addReg(Amount);
+    BuildMI(BB, DL, TII.get(Z80::AND8ai)).addImm(7);
+    BuildMI(BB, DL, TII.get(TargetOpcode::COPY), InitialCount).addReg(Z80::A);
+    BuildMI(BB, DL, TII.get(Z80::JQCC)).addMBB(Done).addImm(Z80::COND_Z);
+    BB->addSuccessor(Done);
+  } else {
+    Src = Reg();
+    BuildMI(BB, DL, TII.get(Z80::LD8ri), Src).addImm(Seed);
+    BuildMI(BB, DL, TII.get(Z80::INC8r), InitialCount).addReg(Amount);
+  }
+
+  auto Phi = [&](Register Dst, Register Initial, Register Next) {
+    BuildMI(Step, DL, TII.get(TargetOpcode::PHI), Dst)
+        .addReg(Initial)
+        .addMBB(BB)
+        .addReg(Next)
+        .addMBB(Step);
+  };
+  Phi(Count, InitialCount, NextCount);
+  Phi(Value, Src, NextValue);
+  // A funnel shift feeds the next bit of the second byte through carry.
+  // For a rotation the outgoing bit already belongs to the result.
+  if (Funnel && !Rotate) {
+    Register Feed = Reg(), NextFeed = Reg();
+    Phi(Feed, MI.getOperand(3).getReg(), NextFeed);
+    BuildMI(Step, DL, TII.get(Left ? Z80::SLA8g : Z80::SRL8g), NextFeed)
+        .addReg(Feed);
+  }
+  BuildMI(Step, DL, TII.get(Opc), NextValue).addReg(Value);
+  BuildMI(Step, DL, TII.get(Z80::DEC8r), NextCount).addReg(Count);
+  BuildMI(Step, DL, TII.get(Z80::JQCC)).addMBB(Step).addImm(Z80::COND_NZ);
+  auto Result = BuildMI(*Done, Done->begin(), DL, TII.get(TargetOpcode::PHI),
+                        MI.getOperand(0).getReg());
+  if (Funnel)
+    Result.addReg(Src).addMBB(BB);
+  Result.addReg(NextValue).addMBB(Step);
+  MI.eraseFromParent();
+  return Done;
+}
+
 // Shift a byte by a runtime count, preserving the input for a zero count.
 // Counts from zero through seven have the corresponding LLVM shift semantics.
 MachineBasicBlock *Z80TargetLowering::EmitLoweredVariableShift(
@@ -264,9 +367,24 @@ MachineBasicBlock *Z80TargetLowering::EmitLoweredVariableShift(
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const auto &TII = *Subtarget.getInstrInfo();
   DebugLoc DL = MI.getDebugLoc();
+  bool Left = MI.getOpcode() == Z80::FSHL8v;
+  if (Left || MI.getOpcode() == Z80::FSHR8v) {
+    bool Rotate = MI.getOperand(1).getReg() == MI.getOperand(3).getReg();
+    unsigned Opc = Rotate ? (Left ? Z80::RLC8g : Z80::RRC8g)
+                          : (Left ? Z80::RL8g : Z80::RR8g);
+    return emitCountedShift(MI, BB, TII, Opc, 0);
+  }
   unsigned Opc = MI.getOpcode() == Z80::SHL8v    ? Z80::SLA8g
                  : MI.getOpcode() == Z80::LSHR8v ? Z80::SRL8g
                                                 : Z80::SRA8g;
+  Register Source = MI.getOperand(1).getReg();
+  auto *Input = Source.isVirtual() ? MRI.getVRegDef(Source) : nullptr;
+  if (Input && Input->getOpcode() == Z80::LD8ri &&
+      Input->getOperand(1).isImm()) {
+    uint8_t Seed = Input->getOperand(1).getImm();
+    if (getShiftSeed(Opc, Seed))
+      return emitCountedShift(MI, BB, TII, Opc, Seed);
+  }
   auto Reg = [&]() { return MRI.createVirtualRegister(&Z80::G8RegClass); };
   Register InitialCount = Reg(), Count = Reg(), NextCount = Reg();
   Register Value = Reg(), NextValue = Reg();

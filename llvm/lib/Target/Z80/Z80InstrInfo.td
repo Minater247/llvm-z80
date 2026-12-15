@@ -316,6 +316,8 @@ let usesCustomInserter = true in {
     def SHL8v : P<(outs G8:$dst), (ins G8:$src, G8:$count)>;
     def LSHR8v : P<(outs G8:$dst), (ins G8:$src, G8:$count)>;
     def ASHR8v : P<(outs G8:$dst), (ins G8:$src, G8:$count)>;
+    def FSHL8v : P<(outs G8:$dst), (ins G8:$src, G8:$count, G8:$feed)>;
+    def FSHR8v : P<(outs G8:$dst), (ins G8:$src, G8:$count, G8:$feed)>;
   }
   let Uses = [F] in {
     def SetCC : P<(outs R8:$dst), (ins i8imm:$cc)>;
