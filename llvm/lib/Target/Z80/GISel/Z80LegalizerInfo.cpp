@@ -277,6 +277,10 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
       .legalForCartesianProduct(LegalTypesOther, {p[1]})
       .legalForCartesianProduct({s8}, {p[2], p[3], p[4]})
       .minScalar(0, s8)
+      // Splitting a power-of-two value into 24-bit pieces leaves a partial
+      // register that G_MERGE_VALUES and G_UNMERGE_VALUES cannot represent.
+      .narrowScalarIf(all(typeInSet(0, {s32, s64}), typeInSet(1, {p[0], p[1]})),
+                      changeTo(0, s16))
       .maxScalarIf(IsSpecificType(1, p[0]), 0, sMax)
       .maxScalarIf(IsSpecificType(1, p[1]), 0, sOther)
       .maxScalar(0, s8);
