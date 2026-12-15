@@ -147,3 +147,73 @@ let SchedModel = Z180Model in {
   def : InstRW<[Z180Write<19>], (instrs LD16mg, LD16ms, RES8ob, SET8ob)>;
   def : InstRW<[Z180Write<19>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8o$")>;
 }
+
+// The eZ80 CPU User Manual lists timings in CPU clocks. A repeat
+// instruction pays its startup cost only once. The schedule describes
+// the steady-state iteration and the cost model adds startup separately.
+def EZ80Model : Z80FamilyModel<2>;
+let SchedModel = EZ80Model in {
+  def EZ80Core : ProcResource<1> { let BufferSize = 0; }
+  class EZ80Write<int Cycles> : SchedWriteRes<[EZ80Core]> {
+    let Latency = Cycles;
+    let ReleaseAtCycles = [Cycles];
+  }
+  class EZ80RegWrite<int Cycles, int Op = 0> : SchedWriteVariant<[
+    SchedVar<Z80Index<Op>, [EZ80Write<!add(Cycles, 1)>]>,
+    SchedVar<NoSchedPred, [EZ80Write<Cycles>]>]>;
+
+  // Byte loads and stores share an opcode across address widths.
+  def EZ80Absolute : SchedWriteVariant<[
+    SchedVar<FeatureSchedPredicate<Mode24Bit>, [EZ80Write<5>]>,
+    SchedVar<NoSchedPred, [EZ80Write<4>]>]>;
+  def : InstRW<[EZ80Absolute], (instrs LD8am, LD8ma)>;
+
+  def : InstRW<[EZ80Write<1>], (instrs NOP, HALT, DI, EI, CCF, SCF, CPL, DAA,
+                                    EXAF, EXX16, EXX24, EX16DE, EX24DE, LD8gg,
+                                    RLA, RRA, RLCA, RRCA, OR8aa, SBC8aa, ADD16rr,
+                                    INC16s, DEC16s, INC24s, DEC24s)>;
+  def : InstRW<[EZ80RegWrite<1>], (instrs INC8r, DEC8r, INC16r, DEC16r,
+                                       INC24r, DEC24r, LD16sa, LD24sa,
+                                       ADD16ao, ADD16aa, ADD16as, ADD24ao,
+                                       ADD24aa, ADD24as)>;
+  def : InstRW<[EZ80RegWrite<1>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ar$")>;
+  def : InstRW<[EZ80RegWrite<2>], (instrs LD8ri)>;
+  def : InstRW<[EZ80Write<2>], (instrs LD8gp, LD8pg, LD8ap, LD8pa, LD8xx,
+                                    LD8yy, LD8ai, LD8ia, LD8ar, LD8ra, LD8amb,
+                                    LD8mba, LD16ia, LD16ai, LD24ai, IM, SLP,
+                                    NEG, BIT8gb, RES8gb, SET8gb, TST8ag)>;
+  def : InstRW<[EZ80Write<2>], (instregex "^(ADC|SBC)(16|24)a[aos]$",
+                                    "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[ip]$",
+                                    "^(RLC?|RRC?|SLA|SR[AL])8g$")>;
+  def : InstRW<[EZ80Write<3>], (instrs JR, JRCC, LD8pi, BIT8pb, RES8pb, SET8pb,
+                                    TST8ai, TST8ap, LEA16ro, LEA24ro, IN8am,
+                                    OUT8ma, IN16gp, IN24gp, OUT16pg, OUT24pg,
+                                    CPI16, CPI24, CPD16, CPD24, LD16si, PUSH16AF,
+                                    POP16AF)>;
+  def : InstRW<[EZ80Write<3>], (instregex "^(LD|CP|IN|OUT|OTM|INM|IN2|OUT2)[ID]R(16|24)$",
+                                         "^(IN|OT)[ID]RX(16|24)$")>;
+  def : InstRW<[EZ80RegWrite<3>], (instrs LD16ri, PUSH16r, POP16r, JP16r, JP24r)>;
+  def : InstRW<[EZ80Write<4>], (instrs LD8go, LD8og, LD8ro, LD8or, INC8p,
+                                    DEC8p, DJNZ, JP16, JP16CC, LD16rp, LD16pr,
+                                    LD24si, POP24AF, PUSH24AF, IN8gm, OUT8mg, TST8mi)>;
+  def : InstRW<[EZ80Write<4>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ao$")>;
+  def : InstRW<[EZ80RegWrite<4>], (instrs LD24ri, PUSH24r, POP24r)>;
+  def : InstRW<[EZ80Write<5>], (instrs LD8oi, BIT8ob, RES8ob, SET8ob, LD16rm,
+                                    LD16mr, LD16ro, LD16or, LD24rp, LD24pr,
+                                    PEA16o, RLD16, RRD16, RLD24, RRD24, LD16sm,
+                                    CALL16, RET16, RST16, JP24, JP24CC)>;
+  def : InstRW<[EZ80Write<5>], (instregex "^(LD|IN|OUT|OTM|INM|IN2|OUT2)[ID](16|24)$",
+                                         "^(RLC?|RRC?|SLA|SR[AL])8p$")>;
+  def : InstRW<[EZ80RegWrite<5>], (instrs LD16am, EX16sa)>;
+  def : InstRW<[EZ80RegWrite<5, 1>], (instrs LD16ma)>;
+  def : InstRW<[EZ80Write<6>], (instrs LD16gm, LD16mg, LD16ms, LD24sm, PEA24o,
+                                    LD24ro, LD24or, INC8o, DEC8o, MLT16r, MLT16s,
+                                    MLT24s, RETI16, RETN16, RET16CC, CALL16CC,
+                                    RET24, RST24)>;
+  def : InstRW<[EZ80RegWrite<7>], (instrs LD24am, EX24sa)>;
+  def : InstRW<[EZ80RegWrite<7, 1>], (instrs LD24ma)>;
+  def : InstRW<[EZ80Write<7>], (instrs LD24rm, LD24mr, CALL24, CALL24CC, RET24CC,
+                                    RETI24, RETN24)>;
+  def : InstRW<[EZ80Write<7>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8o$")>;
+  def : InstRW<[EZ80Write<8>], (instrs LD24gm, LD24mg, LD24ms)>;
+}

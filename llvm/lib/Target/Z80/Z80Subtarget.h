@@ -101,7 +101,7 @@ public:
 		return &getInstrInfo()->getRegisterInfo();
 	}
 	bool enableMachineScheduler() const override {
-		return is16Bit() && !hasEZ80Ops();
+		return getSchedModel().hasInstrSchedModel();
 	}
 	bool enableJoinGlobalCopies() const override { return false; }
 	bool enableSubRegLiveness() const override { return true; }

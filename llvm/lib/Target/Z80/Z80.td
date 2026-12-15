@@ -72,12 +72,11 @@ def Z80InstrInfo : InstrInfo;
 
 include "Z80Schedule.td"
 
-let CompleteModel = 0 in def GenericModel : SchedMachineModel;
 def : ProcessorModel<"generic", Z80Model, []>;
 def : ProcessorModel<"z80", Z80Model,
                      [FeatureUndoc, FeatureIdxHalf, FeatureSli]>;
 def : ProcessorModel<"z180", Z180Model, [FeatureZ180]>;
-def : ProcessorModel<"ez80", GenericModel,
+def : ProcessorModel<"ez80", EZ80Model,
                      [FeatureZ180, FeatureEZ80, FeatureIdxHalf]>;
 
 //===----------------------------------------------------------------------===//

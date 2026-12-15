@@ -630,7 +630,7 @@ static bool foldConditionalReturns(MachineFunction &MF, const Z80InstrInfo &TII,
     // A jump after RET cc adds an instruction to each continuing iteration.
     if (Jump && Target->getNumber() <= BB.getNumber() && Return <= 0.5)
       continue;
-    double Branch = Time.conditional(Z80::JP16CC, Taken);
+    double Branch = Time.conditionalJump(Taken);
     if (CC <= Z80::LAST_SIMPLE_COND)
       Branch = std::min(Branch, Time.conditional(Z80::JRCC, Taken));
     double Old = Branch + Return * Time.cycles(Z80::RET16);
@@ -686,7 +686,7 @@ static bool fitsShortBranches(MachineBasicBlock *First, MachineBasicBlock *Last,
       if (MI.isMetaInstruction())
         continue;
       if (MI.getOpcode() == Z80::JQ || MI.getOpcode() == Z80::JQCC)
-        Size += 3;
+        Size += BB->getParent()->getSubtarget<Z80Subtarget>().is24Bit() ? 4 : 3;
       else if (MI.isPseudo())
         Size += TII.getEmissionPseudoSize(MI).value_or(128);
       else
@@ -830,7 +830,7 @@ static bool favorFrequentFallthrough(MachineFunction &MF,
     auto &Reverse = SideExit ? *Test : *Br;
     auto CC = Z80::CondCode(Reverse.getOperand(1).getImm());
     auto BranchCost = [&](double Taken) {
-      double Absolute = Time.conditional(Z80::JP16CC, Taken);
+      double Absolute = Time.conditionalJump(Taken);
       if (CC > Z80::CondCode::LAST_SIMPLE_COND)
         return Absolute;
       double Relative = Time.conditional(Z80::JRCC, Taken);
@@ -905,7 +905,7 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
   Z80::Timing Time(STI);
   bool UseTiming = STI.enableMachineScheduler() && Time.available() &&
                    !MF.getFunction().hasOptNone();
-  if (UseTiming && MF.getProperties().hasTracksLiveness())
+  if (UseTiming && STI.is16Bit() && MF.getProperties().hasTracksLiveness())
     Changed |= foldConditionalReturns(MF, TII, Time);
   if (UseTiming) {
     Changed |= favorFrequentFallthrough(MF, TII, Time);
@@ -922,8 +922,8 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
         !BB.isSuccessor(Target) || &*BB.getFirstTerminator() != &MI)
       return false;
     double Taken = Time.probability(BB, *Target);
-    return !isCountdown(MI) && Time.conditional(Z80::JRCC, Taken) >
-                                   Time.conditional(Z80::JP16CC, Taken);
+    return !isCountdown(MI) &&
+           Time.conditional(Z80::JRCC, Taken) > Time.conditionalJump(Taken);
   };
 
   // Phase 1: Collect all basic blocks and branches in reverse.

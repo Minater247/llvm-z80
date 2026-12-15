@@ -2265,8 +2265,7 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
                   ScalarExtraBytes.value_or(0) + int(4 * N) - (3 + 2 + 4);
               double Freq = MBFI->getBlockFreqRelativeToEntryBlock(MBB);
               double Counted = 4 * Time->cycles(Z80::LD8gg) +
-                               Time->loadPairImmediate() +
-                               Time->repeat(Z80::LDIR16, N);
+                               Time->loadPairImmediate() + Time->repeat(N);
               ScalarSaving += Freq * (Counted - Time->scalarCopy(N, 2 * N));
             }
           }

@@ -233,26 +233,29 @@ public:
     auto *Len = Args[2];
     if (Args[0]->getType()->getPointerAddressSpace() ||
         Args[1]->getType()->getPointerAddressSpace() ||
-        !Len->getType()->isIntegerTy(16) ||
+        !Len->getType()->isIntegerTy(ST->is24Bit() ? 24 : 16) ||
         !PatternMatch::match(Args[3], PatternMatch::m_Zero()))
       return Default();
 
     Z80::Timing Time(*ST);
     if (!Time.available())
       return Default();
-    auto Cost = [](uint64_t Cycles) { return (Cycles + 2) / 4; };
+    unsigned Unit = Time.cycles(Z80::LD8gg);
+    auto Cost = [Unit](uint64_t Cycles) { return (Cycles + Unit / 2) / Unit; };
     if (auto *C = dyn_cast<ConstantInt>(Len)) {
       uint64_t Count = C->getZExtValue();
       if (Count == 1)
         return Cost(Time.cycles(Z80::LD8ap) + Time.cycles(Z80::LD8pa));
-      if (Count <= Z80LegalizerInfo::MaxUnrolledCopy)
-        return Cost(Count * Time.cycles(Z80::LDI16));
-      return Cost(Time.loadPairImmediate() + Time.repeat(Z80::LDIR16, Count));
+      uint64_t Repeated = Time.loadPairImmediate() + Time.repeat(Count);
+      if (Count <= Z80LegalizerInfo::MaxUnrolledCopy) {
+        unsigned Step = ST->is24Bit() ? Z80::LDI24 : Z80::LDI16;
+        return Cost(std::min(Repeated, Count * Time.cycles(Step)));
+      }
+      return Cost(Repeated);
     }
 
-    // A bound gives a latency estimate without assuming a distribution
-    // of transfer sizes for throughput. A zero length bypasses LDIR.
-    if (Kind != TTI::TCK_Latency || !ICA.getInst())
+    // Only the Z80 lowering emits a guarded transfer for dynamic lengths.
+    if (ST->hasEZ80Ops() || Kind != TTI::TCK_Latency || !ICA.getInst())
       return Default();
     auto Range = computeConstantRangeIncludingKnownBits(
         Len, false,
@@ -260,12 +263,11 @@ public:
     if (Range.isFullSet() || Range.isEmptySet())
       return Default();
     unsigned Count = Range.getUnsignedMax().getZExtValue();
-    // LD A,B and OR C test the count before the conditional jump.
     unsigned Guard = Range.contains(APInt(16, 0))
                          ? Time.cycles(Z80::LD8gg) + Time.cycles(Z80::OR8aa) +
                                Time.conditional(Z80::JRCC, 0)
                          : 0;
-    return Cost(Guard + Time.repeat(Z80::LDIR16, Count));
+    return Cost(Guard + Time.repeat(Count));
   }
 
   InstructionCost

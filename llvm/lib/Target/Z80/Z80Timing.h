@@ -19,9 +19,10 @@ namespace llvm::Z80 {
 class Timing {
   TargetSchedModel Model;
   StringRef CPU;
+  bool ADL;
 
 public:
-  explicit Timing(const Z80Subtarget &ST) : CPU(ST.getTuneCPU()) {
+  explicit Timing(const Z80Subtarget &ST) : CPU(ST.getTuneCPU()), ADL(ST.is24Bit()) {
     Model.init(&ST);
   }
 
@@ -37,8 +38,8 @@ public:
 
   // The SP opcodes have the same timing as unprefixed register pairs
   // and do not need a physical operand to resolve an index prefix.
-  unsigned loadPairImmediate() const { return cycles(LD16si); }
-  unsigned incrementPair() const { return cycles(INC16s); }
+  unsigned loadPairImmediate() const { return cycles(ADL ? LD24si : LD16si); }
+  unsigned incrementPair() const { return cycles(ADL ? INC24s : INC16s); }
 
   unsigned scalarCopy(unsigned Count, unsigned Increments) const {
     return Count * (cycles(LD8ap) + cycles(LD8pa)) +
@@ -51,33 +52,53 @@ public:
     return double(P.getNumerator()) / P.getDenominator();
   }
 
-  double conditional(unsigned Opcode, double Taken) const {
-    unsigned Skip;
+  unsigned fallthrough(unsigned Opcode) const {
+    if (CPU == "ez80") {
+      switch (Opcode) {
+      case JP16CC:
+      case CALL16CC:
+        return 3;
+      case JP24CC:
+      case CALL24CC:
+        return 4;
+      case JRCC:
+      case RET16CC:
+      case RET24CC:
+        return 2;
+      default:
+        llvm_unreachable("Expected conditional control transfer");
+      }
+    }
     switch (Opcode) {
     case JRCC:
-      Skip = CPU == "z180" ? 6 : 7;
-      break;
+      return CPU == "z180" ? 6 : 7;
     case JP16CC:
-      Skip = CPU == "z180" ? 6 : cycles(Opcode);
-      break;
+      return CPU == "z180" ? 6 : cycles(Opcode);
     case CALL16CC:
-      Skip = CPU == "z180" ? 6 : 10;
-      break;
+      return CPU == "z180" ? 6 : 10;
     case RET16CC:
-      Skip = 5;
-      break;
+      return 5;
     default:
       llvm_unreachable("Expected conditional control transfer");
     }
-    return Skip + Taken * (double(cycles(Opcode)) - Skip);
   }
 
-  /// Return the time for the number of iterations actually executed.
-  /// The final iteration falls through without rewinding the program counter.
-  uint64_t repeat(unsigned Opcode, uint64_t Iterations) const {
-    if (!Iterations)
+  double conditional(unsigned Opcode, double Taken) const {
+    double Skip = fallthrough(Opcode);
+    return Skip + Taken * (cycles(Opcode) - Skip);
+  }
+
+  double conditionalJump(double Taken) const {
+    return conditional(ADL ? JP24CC : JP16CC, Taken);
+  }
+
+  /// Return the time to transfer Count bytes, including setup internal
+  /// to the instruction. A zero count means the instruction is skipped.
+  uint64_t repeat(uint64_t Count) const {
+    if (!Count)
       return 0;
-    return (Iterations - 1) * cycles(Opcode) + cycles(LDI16);
+    uint64_t Step = cycles(ADL ? LDIR24 : LDIR16);
+    return (Count - 1) * Step + cycles(ADL ? LDI24 : LDI16);
   }
 };
 

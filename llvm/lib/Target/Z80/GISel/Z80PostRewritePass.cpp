@@ -603,8 +603,13 @@ static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
            MI.getNumOperands() == MI.getDesc().implicit_defs().size() +
                                       MI.getDesc().implicit_uses().size();
   };
-  bool Repeat = Last.getOpcode() == Z80::LDIR16;
-  if (!Live.available(Z80::F) || !Live.available(Z80::BC) || !Eligible(Last))
+  bool ADL = MF.getSubtarget<Z80Subtarget>().is24Bit();
+  unsigned RepeatOp = ADL ? Z80::LDIR24 : Z80::LDIR16;
+  unsigned StepOp = ADL ? Z80::LDI24 : Z80::LDI16;
+  unsigned LoadOp = ADL ? Z80::LD24ri : Z80::LD16ri;
+  MCRegister Counter = ADL ? Z80::UBC : Z80::BC;
+  bool Repeat = Last.getOpcode() == RepeatOp;
+  if (!Live.available(Z80::F) || !Live.available(Counter) || !Eligible(Last))
     return false;
 
   // An LDI with an undefined count starts a new copy. The counter and
@@ -613,9 +618,9 @@ static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
   unsigned Count = 1;
   if (Repeat) {
     First = Last.getPrevNode();
-    if (!First || First->getOpcode() != Z80::LD16ri || First->isBundled() ||
+    if (!First || First->getOpcode() != LoadOp || First->isBundled() ||
         First->getNumOperands() != 2 ||
-        First->getOperand(0).getReg() != Z80::BC ||
+        First->getOperand(0).getReg() != Counter ||
         !First->getOperand(1).isImm())
       return false;
     int64_t N = First->getOperand(1).getImm();
@@ -623,9 +628,9 @@ static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
       return false;
     Count = N;
   } else {
-    while (!First->findRegisterUseOperand(Z80::BC, nullptr)->isUndef()) {
+    while (!First->findRegisterUseOperand(Counter, nullptr)->isUndef()) {
       First = First->getPrevNode();
-      if (!First || First->getOpcode() != Z80::LDI16 || !Eligible(*First) ||
+      if (!First || First->getOpcode() != StepOp || !Eligible(*First) ||
           First->memoperands() != Last.memoperands() ||
           ++Count > Z80LegalizerInfo::MaxUnrolledCopy)
         return false;
@@ -635,19 +640,21 @@ static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
   auto Cost = [&](unsigned Bytes, unsigned Cycles) {
     return Size ? std::make_pair(Bytes, Cycles) : std::make_pair(Cycles, Bytes);
   };
-  auto Repeated =
-      Cost(5, Time.loadPairImmediate() + Time.repeat(Z80::LDIR16, Count));
-  auto Unrolled = Cost(2 * Count, Count * Time.cycles(Z80::LDI16));
-  // In a loop, replacing an existing LDI sequence with a counted transfer
-  // would charge the counter setup and repeat penalty on every iteration.
-  bool UseRepeat = Repeated < Unrolled && (Repeat || !Loop);
+  unsigned RepeatTime = Time.loadPairImmediate() + Time.repeat(Count);
+  unsigned StepTime = Count * Time.cycles(StepOp);
+  auto Repeated = Cost(ADL ? 6 : 5, RepeatTime);
+  auto Unrolled = Cost(2 * Count, StepTime);
+  // Inside a loop the count setup recurs on every iteration. The eZ80
+  // can recover it because a repeated step is faster than a single LDI.
+  bool UseRepeat =
+      Repeated < Unrolled && (Repeat || !Loop || RepeatTime <= StepTime);
   auto Best = UseRepeat ? Repeated : Unrolled;
   auto *Setup = First->getPrevNode();
   MCRegister Src = Z80::HL, Dst = Z80::DE;
   bool IncSrc = !Live.available(Src), IncDst = !Live.available(Dst);
   bool Scalar = false;
   MachineInstr *End = &Last, *Load = nullptr;
-  if (Live.available(Z80::A) && Setup && Setup->isFullCopy() &&
+  if (!ADL && Live.available(Z80::A) && Setup && Setup->isFullCopy() &&
       !Setup->isBundled() && Setup->getNumOperands() == 2 &&
       Setup->getOperand(1).getReg() == Z80::BC &&
       !Setup->getOperand(1).isUndef()) {
@@ -704,13 +711,13 @@ static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
         BuildMI(MBB, At, DL, TII.get(Z80::INC16r), Dst).addReg(Dst);
     }
   } else if (UseRepeat) {
-    BuildMI(MBB, At, DL, TII.get(Z80::LD16ri), Z80::BC).addImm(Count);
-    BuildMI(MBB, At, DL, TII.get(Z80::LDIR16)).cloneMemRefs(Last);
+    BuildMI(MBB, At, DL, TII.get(LoadOp), Counter).addImm(Count);
+    BuildMI(MBB, At, DL, TII.get(RepeatOp)).cloneMemRefs(Last);
   } else {
     for (unsigned I = 0; I != Count; ++I) {
-      auto Step = BuildMI(MBB, At, DL, TII.get(Z80::LDI16)).cloneMemRefs(Last);
+      auto Step = BuildMI(MBB, At, DL, TII.get(StepOp)).cloneMemRefs(Last);
       if (!I)
-        Step->findRegisterUseOperand(Z80::BC, nullptr)->setIsUndef();
+        Step->findRegisterUseOperand(Counter, nullptr)->setIsUndef();
     }
   }
   MBB.erase(First->getIterator(), std::next(End->getIterator()));
@@ -741,11 +748,14 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
       MF.getProperties().hasTracksLiveness()) {
     std::optional<Z80::Timing> Time;
     auto &Loops = getAnalysis<MachineLoopInfoWrapperPass>().getLI();
+    auto IsBlockCopy = [&](const MachineInstr &MI) {
+      return ST.is24Bit()
+                 ? MI.getOpcode() == Z80::LDI24 || MI.getOpcode() == Z80::LDIR24
+                 : MI.getOpcode() == Z80::LDI16 ||
+                       MI.getOpcode() == Z80::LDIR16;
+    };
     for (auto &MBB : MF) {
-      if (llvm::none_of(MBB, [](const MachineInstr &MI) {
-            return MI.getOpcode() == Z80::LDI16 ||
-                   MI.getOpcode() == Z80::LDIR16;
-          }))
+      if (llvm::none_of(MBB, IsBlockCopy))
         continue;
       LiveRegUnits Live(TRI);
       Live.addLiveOuts(MBB);
@@ -758,7 +768,7 @@ bool Z80PostRewritePass::runOnMachineFunction(MachineFunction &MF) {
       bool Replaced = false;
       for (auto It = MBB.end(); It != MBB.begin();) {
         auto &MI = *std::prev(It);
-        if ((MI.getOpcode() == Z80::LDI16 || MI.getOpcode() == Z80::LDIR16) &&
+        if (IsBlockCopy(MI) &&
             selectBlockCopy(MI, Live, AfterCopy, It, *ST.getInstrInfo(), *Time,
                             Loops.getLoopFor(&MBB))) {
           Replaced = true;
