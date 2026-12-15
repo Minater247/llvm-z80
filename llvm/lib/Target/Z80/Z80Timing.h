@@ -53,6 +53,8 @@ public:
   }
 
   unsigned fallthrough(unsigned Opcode) const {
+    if (CPU == "z380")
+      return 2;
     if (CPU == "z280")
       return 3;
     if (CPU == "ez80") {

@@ -40,7 +40,7 @@ Z80Subtarget &Z80Subtarget::initializeSubtargetDependencies(StringRef CPU,
   if (In24BitMode)
     Features.set(Z80::Mode24Bit);
   setFeatureBits(Features);
-  HasIdxHalfRegs = HasUndocOps || HasEZ80Ops;
+  HasIdxHalfRegs |= HasUndocOps || HasEZ80Ops;
   HasSliOp = HasUndocOps;
   return *this;
 }

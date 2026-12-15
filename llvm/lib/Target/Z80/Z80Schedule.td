@@ -290,3 +290,57 @@ let SchedModel = GBZ80Model in {
   def : InstRW<[GBZ80Write<20>], (instrs LD16ms, RET16CC)>;
   def : InstRW<[GBZ80Write<24>], (instrs CALL16, CALL16CC)>;
 }
+
+// Z380 User's Manual, section 5.7 and Table 5-18. Use the upper end
+// of the execution time range for aligned bytes and words on the 16-bit
+// bus. Reads add four clocks and buffered writes add one. External I/O
+// at 1x adds five clocks for a read and two for a write.
+def Z380Model : Z80FamilyModel<6>;
+let SchedModel = Z380Model in {
+  def Z380Core : ProcResource<1> { let BufferSize = 0; }
+  class Z380Write<int Cycles> : SchedWriteRes<[Z380Core]> {
+    let Latency = Cycles;
+    let ReleaseAtCycles = [Cycles];
+  }
+  def Z380IncDec : SchedWriteVariant<[
+    SchedVar<MCSchedPredicate<CheckRegOperand<0, A>>, [Z380Write<2>]>,
+    SchedVar<Z80Index<0>, [Z380Write<2>]>,
+    SchedVar<NoSchedPred, [Z380Write<3>]>]>;
+  def Z380Pop : SchedWriteVariant<[
+    SchedVar<Z80Index<0>, [Z380Write<5>]>,
+    SchedVar<NoSchedPred, [Z380Write<6>]>]>;
+  def : InstRW<[Z380IncDec], (instrs INC8r, DEC8r)>;
+  def : InstRW<[Z380Pop], (instrs POP16r)>;
+  def : InstRW<[Z380Write<2>], (instrs NOP, HALT, SLP, DI, EI, CCF, SCF, CPL,
+                                    NEG, RLA, RRA, RLCA, RRCA, OR8aa, SBC8aa,
+                                    TST8ag, TST8ai, LD8gg, LD8ri, LD8xx, LD8yy,
+                                    LD8ai, LD8ia, LD8ar, LD8ra, LD16ri, LD16si,
+                                    LD16sa, INC16s, DEC16s, INC16r, DEC16r,
+                                    ADD16rr, ADD16ao, ADD16aa, ADD16as, ADC16aa,
+                                    ADC16ao, ADC16as, SBC16aa, SBC16ao, SBC16as,
+                                    BIT8gb, RES8gb, SET8gb, JR, JRCC, JP16, JP16CC,
+                                    JP16r)>;
+  def : InstRW<[Z380Write<2>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[ir]$",
+                                         "^(RLC?|RRC?|SLA|SR[AL])8g$")>;
+  def : InstRW<[Z380Write<3>], (instrs DAA, EXAF, EXX16, EX16DE)>;
+  def : InstRW<[Z380Write<4>], (instrs IM, LD8pg, LD8pa, LD8pi, DJNZ,
+                                    PUSH16r, PUSH16AF)>;
+  def : InstRW<[Z380Write<5>], (instrs LD8ma, LD16ma, LD16mr, LD16mg, LD16ms,
+                                    CALL16, CALL16CC, RST16, OUT8ma, OUT8mg, OUT16pg)>;
+  def : InstRW<[Z380Write<6>], (instrs LD8gp, LD8ap, TST8ap, LD8og, LD8or, LD8oi,
+                                    RET16, RET16CC, RETI16, RETN16, POP16AF,
+                                    BIT8pb, SET8pb, RES8pb)>;
+  def : InstRW<[Z380Write<6>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ap$",
+                                         "^(RLC?|RRC?|SLA|SR[AL])8p$")>;
+  def : InstRW<[Z380Write<7>], (instrs LD8am, LD16am, LD16rm, LD16gm, LD16sm,
+                                    MLT16r, MLT16s, INC8p, DEC8p, IN16gp, RLD16,
+                                    RRD16, CPI16, CPD16, CPIR16, CPDR16)>;
+  def : InstRW<[Z380Write<8>], (instrs LD8go, LD8ro, BIT8ob, SET8ob, RES8ob,
+                                    EX16sa, LDI16, LDD16, LDIR16, LDDR16,
+                                    IN8am, IN8gm, TST8mi, INI16, IND16, INIR16,
+                                    INDR16, OUTI16, OUTD16, OUTIR16, OUTDR16,
+                                    OTMI16, OTMD16, OTMIR16, OTMDR16)>;
+  def : InstRW<[Z380Write<8>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ao$",
+                                         "^(RLC?|RRC?|SLA|SR[AL])8o$")>;
+  def : InstRW<[Z380Write<9>], (instrs INC8o, DEC8o)>;
+}
