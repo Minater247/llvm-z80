@@ -1,0 +1,79 @@
+# RUN: llc -run-pass=z80-machine-late-opt -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @two() { ret void }
+  define void @one() { ret void }
+  define void @live() { ret void }
+  define void @reload() { ret void }
+...
+---
+name: two
+tracksRegLiveness: true
+# CHECK-LABEL: name: two
+# CHECK: SET8pb $hl, 2
+# CHECK-NEXT: $hl = LD16rm 1024 :: (volatile load (s16))
+# CHECK-NEXT: LD16mr 2048, killed $hl :: (volatile store (s16))
+# CHECK-NEXT: $hl = LD16rm 1026
+# CHECK-NEXT: LD16mr 2050, killed $hl
+# CHECK-NEXT: $hl = LD16ri 512
+# CHECK-NEXT: RES8pb killed $hl, 2
+body: |
+  bb.0:
+    $hl = LD16ri 512
+    SET8pb $hl, 2
+    $de = LD16rm 1024 :: (volatile load (s16))
+    LD16mr 2048, killed $de :: (volatile store (s16))
+    $bc = LD16rm 1026
+    LD16mr 2050, killed $bc
+    RES8pb killed $hl, 2
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: one
+tracksRegLiveness: true
+# CHECK-LABEL: name: one
+# CHECK: $de = LD16rm 1024
+# CHECK-NEXT: LD16mr 2048, killed $de
+# CHECK-NEXT: RET16
+body: |
+  bb.0:
+    $hl = LD16ri 512
+    $de = LD16rm 1024
+    LD16mr 2048, killed $de
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...
+---
+name: live
+tracksRegLiveness: true
+# CHECK-LABEL: name: live
+# CHECK: $de = LD16rm 1024
+# CHECK: $bc = LD16rm 1026
+# CHECK: LD16mr 2050, $bc
+body: |
+  bb.0:
+    $hl = LD16ri 512
+    $de = LD16rm 1024
+    LD16mr 2048, killed $de
+    $bc = LD16rm 1026
+    LD16mr 2050, $bc
+    RET16 implicit-def $sps, implicit $sps, implicit $hl, implicit $bc
+...
+---
+name: reload
+tracksRegLiveness: true
+# CHECK-LABEL: name: reload
+# CHECK: $hl = LD16rm 1022
+# CHECK-NEXT: $de = LD16rm 1024
+# CHECK-NOT: LD16ri
+# CHECK: RET16
+body: |
+  bb.0:
+    $hl = LD16ri 512
+    SET8pb killed $hl, 2
+    $hl = LD16rm 1022
+    $de = LD16rm 1024
+    LD16mr 2048, killed $de
+    $bc = LD16rm 1026
+    LD16mr 2050, killed $bc
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...

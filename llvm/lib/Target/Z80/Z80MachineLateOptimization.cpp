@@ -748,6 +748,71 @@ static bool foldAccumulatorSave(MachineInstr &Save, const TargetInstrInfo &TII,
   }
 }
 
+// Each absolute word transfer through HL saves a prefix and four cycles.
+// Splitting a constant HL live range costs three bytes and ten cycles, so
+// two or more consecutive copies pay for restoring it after the last store.
+static bool splitConstantHL(MachineFunction &MF,
+                            const TargetRegisterInfo &TRI) {
+  const auto &ST = MF.getSubtarget<Z80Subtarget>();
+  if (!MF.getRegInfo().tracksLiveness() || !ST.is16Bit() ||
+      ST.getTuneCPU() != "z80" || MF.getRegInfo().isReserved(Z80::HL))
+    return false;
+
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    MachineInstr *Constant = nullptr;
+    for (auto I = MBB.begin(); I != MBB.end();) {
+      MachineInstr &MI = *I;
+      if (MI.modifiesRegister(Z80::HL, &TRI)) {
+        Constant = MI.getOpcode() == Z80::LD16ri &&
+                           MI.getOperand(0).getReg() == Z80::HL &&
+                           !MI.getOperand(0).isDead() &&
+                           MI.getNumOperands() == 2 &&
+                           MI.getOperand(1).isImm() && !MI.isBundled() &&
+                           !MI.getFlag(MachineInstr::FrameSetup) &&
+                           !MI.getFlag(MachineInstr::FrameDestroy)
+                       ? &MI
+                       : nullptr;
+      }
+      if (!Constant || MI.getOpcode() != Z80::LD16rm) {
+        ++I;
+        continue;
+      }
+      auto End = I;
+      unsigned BytesSaved = 0;
+      while (End != MBB.end() && End->getOpcode() == Z80::LD16rm &&
+             !End->isBundled() && End->getNumOperands() == 2) {
+        Register Pair = End->getOperand(0).getReg();
+        auto Store = std::next(End);
+        if ((Pair != Z80::BC && Pair != Z80::DE) || Store == MBB.end() ||
+            Store->getOpcode() != Z80::LD16mr || Store->isBundled() ||
+            Store->getNumOperands() != 2 ||
+            Store->getOperand(1).getReg() != Pair ||
+            !Store->getOperand(1).isKill())
+          break;
+        BytesSaved += 2;
+        End = std::next(Store);
+      }
+      if (BytesSaved <= 3) {
+        ++I;
+        continue;
+      }
+      while (I != End) {
+        I->getOperand(0).setReg(Z80::HL);
+        ++I;
+        I->getOperand(1).setReg(Z80::HL);
+        ++I;
+      }
+      auto *Restore = MF.CloneMachineInstr(Constant);
+      Restore->setDebugLoc(std::prev(I)->getDebugLoc());
+      MBB.insert(I, Restore);
+      Constant = Restore;
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   TRI = MF.getSubtarget().getRegisterInfo();
@@ -1160,6 +1225,7 @@ bool Z80MachineLateOptimization::runOnMachineFunction(MachineFunction &MF) {
   for (auto &BB : MF)
     for (auto &MI : llvm::make_early_inc_range(BB))
       Changed |= foldAccumulatorSave(MI, TII, *TRI);
+  Changed |= splitConstantHL(MF, *TRI);
   Changed |= shareAbsoluteStoreAddresses(MF);
   return deferIndexFrame(MF, *TRI) || Changed;
 }
