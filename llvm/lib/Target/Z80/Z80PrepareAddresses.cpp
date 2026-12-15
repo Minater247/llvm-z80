@@ -79,6 +79,41 @@ static bool placeStoreValues(Function &F) {
   return Changed;
 }
 
+// Comparing a word with zero only needs an OR of the two bytes. If a later
+// XOR already computes the difference from the comparison constant, use its
+// result for both operations. The result replaces the input in the live set.
+static bool shareComparisonXors(Function &F) {
+  SmallVector<std::pair<ICmpInst *, BinaryOperator *>, 4> Matches;
+  for (auto &I : instructions(F)) {
+    auto *Cmp = dyn_cast<ICmpInst>(&I);
+    if (!Cmp || !Cmp->isEquality() ||
+        !Cmp->getOperand(0)->getType()->isIntegerTy(16))
+      continue;
+    auto *K = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+    Value *V = Cmp->getOperand(0);
+    if (!K || K->isZero() || !V->hasNUses(2))
+      continue;
+    for (auto *U : V->users())
+      if (auto *X = dyn_cast<BinaryOperator>(U))
+        if (X->getOpcode() == Instruction::Xor && X->getOperand(1) == K)
+          Matches.emplace_back(Cmp, X);
+  }
+  if (Matches.empty())
+    return false;
+  DominatorTree DT(F);
+  bool Changed = false;
+  for (auto [Cmp, X] : Matches) {
+    if (DT.dominates(Cmp, X))
+      X->moveBefore(Cmp->getIterator());
+    else if (!DT.dominates(X, Cmp))
+      continue;
+    Cmp->setOperand(0, X);
+    Cmp->setOperand(1, ConstantInt::get(X->getType(), 0));
+    Changed = true;
+  }
+  return Changed;
+}
+
 /// Express neighboring byte addresses relative to one live base.
 /// Disjoint constant bits prove that their difference is a fixed displacement.
 /// The base must dominate its neighbor, whose uses are byte loads and stores.
@@ -87,6 +122,7 @@ bool Z80PrepareAddresses::runOnFunction(Function &F) {
   if (skipFunction(F) || !ST.is16Bit() || ST.hasEZ80Ops())
     return false;
   bool Changed = placeStoreValues(F);
+  Changed |= shareComparisonXors(F);
   if (!ShareAdjacentAddresses)
     return Changed;
   struct Address {
