@@ -217,3 +217,48 @@ let SchedModel = EZ80Model in {
   def : InstRW<[EZ80Write<7>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8o$")>;
   def : InstRW<[EZ80Write<8>], (instrs LD24gm, LD24mg, LD24ms)>;
 }
+
+// The Z280 Technical Manual, Appendix E, separates execution from
+// instruction fetch. These are execution clocks with a full pipeline,
+// aligned cache hits, a 1x Z-BUS and no added wait states. A byte or
+// aligned word transfer takes five clocks under those conditions.
+def Z280Model : Z80FamilyModel<8>;
+let SchedModel = Z280Model in {
+  def Z280Core : ProcResource<1> { let BufferSize = 0; }
+  class Z280Write<int Cycles> : SchedWriteRes<[Z280Core]> {
+    let Latency = Cycles;
+    let ReleaseAtCycles = [Cycles];
+  }
+  def : InstRW<[Z280Write<2>], (instrs NOP, EXAF, EXX16, CCF, SCF, CPL, RLA,
+                                    RRA, RLCA, RRCA, LD8gg, LD8ri, LD8ai, LD8ia,
+                                    LD8ar, LD8ra, LD16ri, LD16si, LD16sa,
+                                    OR8aa, SBC8aa, BIT8gb, RES8gb, SET8gb)>;
+  def : InstRW<[Z280Write<2>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[ir]$",
+                                         "^(RLC?|RRC?|SLA|SR[AL])8g$")>;
+  def : InstRW<[Z280Write<3>], (instrs DAA, NEG, IM, INC8r, DEC8r, INC16s,
+                                    DEC16s, INC16r, DEC16r, ADD16rr, ADD16ao,
+                                    ADD16aa, ADD16as, ADC16aa, ADC16ao, ADC16as,
+                                    SBC16aa, SBC16ao, SBC16as)>;
+  def : InstRW<[Z280Write<4>], (instrs JR, JRCC, JP16, JP16CC, JP16r)>;
+  def : InstRW<[Z280Write<5>], (instrs EX16DE)>;
+  def : InstRW<[Z280Write<7>], (instrs DJNZ)>;
+  def : InstRW<[Z280Write<8>], (instrs DI, EI, LD8gp, LD8pg, LD8ap, LD8pa,
+                                    LD8pi, LD8go, LD8og, LD8oi, LD8ro, LD8or,
+                                    LD8am, LD8ma, LD16rm, LD16mr, LD16am,
+                                    LD16ma, LD16gm, LD16mg, LD16sm, LD16ms,
+                                    BIT8pb, BIT8ob, OUT16pg)>;
+  def : InstRW<[Z280Write<8>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[po]$")>;
+  def : InstRW<[Z280Write<10>], (instrs OUT8ma)>;
+  def : InstRW<[Z280Write<12>], (instrs IN16gp, RETN16)>;
+  def : InstRW<[Z280Write<13>], (instrs CPI16, CPD16, CPIR16, CPDR16, PUSH16r,
+                                     PUSH16AF, RETI16)>;
+  def : InstRW<[Z280Write<14>], (instrs IN8am, RET16CC, RET16, RST16, POP16r,
+                                     POP16AF, INC8p, DEC8p, INC8o, DEC8o, RES8pb,
+                                     SET8pb, RES8ob, SET8ob)>;
+  def : InstRW<[Z280Write<14>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8[po]$")>;
+  def : InstRW<[Z280Write<15>], (instrs EX16sa, RRD16, RLD16)>;
+  def : InstRW<[Z280Write<16>], (instrs CALL16, CALL16CC, HALT)>;
+  def : InstRW<[Z280Write<18>], (instrs OUTI16, OUTD16, OUTIR16, OUTDR16)>;
+  def : InstRW<[Z280Write<19>], (instrs LDI16, LDD16, LDIR16, LDDR16)>;
+  def : InstRW<[Z280Write<22>], (instrs INI16, IND16, INIR16, INDR16)>;
+}

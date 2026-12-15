@@ -53,6 +53,8 @@ public:
   }
 
   unsigned fallthrough(unsigned Opcode) const {
+    if (CPU == "z280")
+      return 3;
     if (CPU == "ez80") {
       switch (Opcode) {
       case JP16CC:

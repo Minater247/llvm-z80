@@ -76,6 +76,7 @@ def : ProcessorModel<"generic", Z80Model, []>;
 def : ProcessorModel<"z80", Z80Model,
                      [FeatureUndoc, FeatureIdxHalf, FeatureSli]>;
 def : ProcessorModel<"z180", Z180Model, [FeatureZ180]>;
+def : ProcessorModel<"z280", Z280Model, []>;
 def : ProcessorModel<"ez80", EZ80Model,
                      [FeatureZ180, FeatureEZ80, FeatureIdxHalf]>;
 
