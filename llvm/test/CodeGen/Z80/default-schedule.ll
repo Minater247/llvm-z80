@@ -5,8 +5,7 @@
 ; CHECK-LABEL: return_byte:
 ; CHECK: ret {{.*}}Latency: 10
 ; Z180-LABEL: return_byte:
-; Z180: ret
-; Z180-NOT: Latency: 10
+; Z180: ret {{.*}}Latency: 9
 
 define i8 @return_byte(i8 %a) nounwind {
   ret i8 %a

@@ -6,14 +6,21 @@
 //
 //===----------------------------------------------------------------------===//
 
-def Z80Model : SchedMachineModel {
+class Z80FamilyModel<int Load> : SchedMachineModel {
   let IssueWidth = 1;
   let MicroOpBufferSize = 0;
-  let LoadLatency = 7;
+  let LoadLatency = Load;
   let MispredictPenalty = 0;
   let CompleteModel = false;
 }
 
+class Z80Index<int Op> : MCSchedPredicate<CheckAny<[
+    CheckRegOperand<Op, IX>, CheckRegOperand<Op, IY>,
+    CheckRegOperand<Op, UIX>, CheckRegOperand<Op, UIY>,
+    CheckRegOperand<Op, IXL>, CheckRegOperand<Op, IXH>,
+    CheckRegOperand<Op, IYL>, CheckRegOperand<Op, IYH>]>>;
+
+def Z80Model : Z80FamilyModel<7>;
 let SchedModel = Z80Model in {
   // The processor is occupied for the entire instruction. Each cycle here
   // represents one T-state with no external wait states.
@@ -27,10 +34,6 @@ let SchedModel = Z80Model in {
 
   // The DD and FD prefixes take four T-states. A virtual register has
   // the base timing until allocation determines the encoding.
-  class Z80Index<int Op> : MCSchedPredicate<CheckAny<[
-    CheckRegOperand<Op, IX>, CheckRegOperand<Op, IY>,
-    CheckRegOperand<Op, IXL>, CheckRegOperand<Op, IXH>,
-    CheckRegOperand<Op, IYL>, CheckRegOperand<Op, IYH>]>>;
   class Z80RegWrite<int Cycles, int Op = 0> : SchedWriteVariant<[
     SchedVar<Z80Index<Op>, [Z80Write<!add(Cycles, 4)>]>,
     SchedVar<NoSchedPred, [Z80Write<Cycles>]>]>;
@@ -48,6 +51,10 @@ let SchedModel = Z80Model in {
   def : InstRW<[Z80Write<21>], (instrs LDIR16, LDDR16, CPIR16, CPDR16,
                                       INIR16, INDR16, OUTIR16, OUTDR16)>;
 
+  def : InstRW<[Z80Write<4>], (instrs DAA, HALT)>;
+  def : InstRW<[Z80Write<8>], (instrs IM)>;
+  def : InstRW<[Z80Write<11>], (instrs IN8am, OUT8ma)>;
+  def : InstRW<[Z80Write<12>], (instrs IN16gp, OUT16pg)>;
   def : InstRW<[Z80Write<4>], (instrs NOP, DI, EI, CCF, SCF, CPL, EXAF, EXX16,
                                       EX16DE, LD8gg, RLA, RRA, RLCA, RRCA,
                                       OR8aa, SBC8aa)>;
@@ -83,4 +90,60 @@ let SchedModel = Z80Model in {
   def : InstRW<[Z80Write<20>], (instrs LD16gm, LD16mg, LD16sm, LD16ms, BIT8ob)>;
   def : InstRW<[Z80Write<23>], (instrs INC8o, DEC8o, SET8ob, RES8ob)>;
   def : InstRW<[Z80Write<23>], (instregex "^(RLC?|RRC?|SL[AI]|SR[AL])8o$")>;
+}
+
+// Z8018x Family MPU User Manual, instruction timing tables. A memory
+// write takes one more state than the corresponding read.
+def Z180Model : Z80FamilyModel<6>;
+let SchedModel = Z180Model in {
+  def Z180Core : ProcResource<1> { let BufferSize = 0; }
+  class Z180Write<int Cycles> : SchedWriteRes<[Z180Core]> {
+    let Latency = Cycles;
+    let ReleaseAtCycles = [Cycles];
+  }
+  class Z180RegWrite<int Cycles, int Op = 0> : SchedWriteVariant<[
+    SchedVar<Z80Index<Op>, [Z180Write<!add(Cycles, 3)>]>,
+    SchedVar<NoSchedPred, [Z180Write<Cycles>]>]>;
+
+  def : InstRW<[Z180Write<3>], (instrs NOP, HALT, DI, EI, CCF, SCF, CPL,
+                                    EXX16, EX16DE, RLA, RRA, RLCA, RRCA)>;
+  def : InstRW<[Z180RegWrite<3>], (instrs JP16r)>;
+  def : InstRW<[Z180Write<4>], (instrs LD8gg, DAA, EXAF, INC8r, DEC8r,
+                                    INC16s, DEC16s, OR8aa, SBC8aa)>;
+  def : InstRW<[Z180Write<4>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ar$")>;
+  def : InstRW<[Z180RegWrite<4>], (instrs INC16r, DEC16r, LD16sa)>;
+  def : InstRW<[Z180Write<6>], (instrs LD8gp, LD8ap, LD8ri, LD8ai, LD8ia,
+                                    LD8ar, LD8ra, NEG, BIT8gb, IM)>;
+  def : InstRW<[Z180Write<6>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[ip]$")>;
+  def : InstRW<[Z180Write<7>], (instrs LD8pg, LD8pa, TST8ag, ADD16rr, RES8gb, SET8gb)>;
+  def : InstRW<[Z180Write<7>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8g$")>;
+  def : InstRW<[Z180RegWrite<7>], (instrs ADD16ao, ADD16aa, ADD16as)>;
+  def : InstRW<[Z180Write<8>], (instrs JR, JRCC, SLP)>;
+  def : InstRW<[Z180Write<9>], (instrs DJNZ, JP16, JP16CC, RET16, POP16AF,
+                                    IN8am, IN16gp, LD8pi, LD16si, BIT8pb, TST8ai)>;
+  def : InstRW<[Z180RegWrite<9>], (instrs LD16ri, POP16r)>;
+  def : InstRW<[Z180Write<10>], (instrs INC8p, DEC8p, ADC16aa, ADC16ao, ADC16as,
+                                     SBC16aa, SBC16ao, SBC16as, TST8ap,
+                                     OUT8ma, OUT16pg, RET16CC)>;
+  def : InstRW<[Z180RegWrite<11>], (instrs PUSH16r)>;
+  def : InstRW<[Z180Write<11>], (instrs PUSH16AF, RST16)>;
+  def : InstRW<[Z180Write<12>], (instrs LD8am, LDI16, LDD16, CPI16, CPD16, INI16,
+                                     IND16, OUTI16, OUTD16, IN8gm, TST8mi,
+                                     RETI16, RETN16)>;
+  def : InstRW<[Z180Write<13>], (instrs LD8ma, RES8pb, SET8pb, OUT8mg)>;
+  def : InstRW<[Z180Write<13>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8p$")>;
+  def : InstRW<[Z180Write<14>], (instrs LD8go, LD8ro, LDIR16, LDDR16, CPIR16,
+                                     CPDR16, INIR16, INDR16, OUTIR16, OUTDR16,
+                                     OTMI16, OTMD16)>;
+  def : InstRW<[Z180Write<14>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ao$")>;
+  def : InstRW<[Z180RegWrite<15>], (instrs LD16am)>;
+  def : InstRW<[Z180Write<15>], (instrs LD16rm, LD8og, LD8or, LD8oi, BIT8ob)>;
+  def : InstRW<[Z180RegWrite<16, 1>], (instrs LD16ma)>;
+  def : InstRW<[Z180RegWrite<16>], (instrs EX16sa)>;
+  def : InstRW<[Z180Write<16>], (instrs LD16mr, CALL16, CALL16CC, RLD16, RRD16,
+                                     OTMIR16, OTMDR16)>;
+  def : InstRW<[Z180Write<17>], (instrs MLT16r, MLT16s)>;
+  def : InstRW<[Z180Write<18>], (instrs LD16gm, LD16sm, INC8o, DEC8o)>;
+  def : InstRW<[Z180Write<19>], (instrs LD16mg, LD16ms, RES8ob, SET8ob)>;
+  def : InstRW<[Z180Write<19>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8o$")>;
 }

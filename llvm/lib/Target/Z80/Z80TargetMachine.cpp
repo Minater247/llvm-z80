@@ -247,8 +247,7 @@ public:
         return Cost(Time.cycles(Z80::LD8ap) + Time.cycles(Z80::LD8pa));
       if (Count <= Z80LegalizerInfo::MaxUnrolledCopy)
         return Cost(Count * Time.cycles(Z80::LDI16));
-      // Loading the fixed count into BC takes ten T-states.
-      return Cost(10 + Time.repeat(Z80::LDIR16, Count));
+      return Cost(Time.loadPairImmediate() + Time.repeat(Z80::LDIR16, Count));
     }
 
     // A bound gives a latency estimate without assuming a distribution

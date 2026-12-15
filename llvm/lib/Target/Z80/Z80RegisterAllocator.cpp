@@ -2220,6 +2220,7 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
       unsigned Scanned = 0;
       std::optional<int> ScalarExtraBytes;
       double ScalarSaving = 0;
+      std::optional<Z80::Timing> Time;
       bool CanReuse =
           TimeBudget && Original == Z80::BC && ST->enableMachineScheduler();
       for (auto *MBB : Loop->blocks()) {
@@ -2252,8 +2253,9 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
           }
           if (CanReuse && Inst.getOpcode() == Z80::LDIR16) {
             unsigned N = cursorCopyLength(Inst, LI.reg(), Target);
-            Z80::Timing Time(*ST);
-            if (!N || !Time.available()) {
+            if (!Time)
+              Time.emplace(*ST);
+            if (!N || !Time->available()) {
               ScalarExtraBytes.reset();
               CanReuse = false;
             } else {
@@ -2262,8 +2264,10 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
               ScalarExtraBytes =
                   ScalarExtraBytes.value_or(0) + int(4 * N) - (3 + 2 + 4);
               double Freq = MBFI->getBlockFreqRelativeToEntryBlock(MBB);
-              double Counted = 16 + 10 + Time.repeat(Z80::LDIR16, N);
-              ScalarSaving += Freq * (Counted - 26 * N);
+              double Counted = 4 * Time->cycles(Z80::LD8gg) +
+                               Time->loadPairImmediate() +
+                               Time->repeat(Z80::LDIR16, N);
+              ScalarSaving += Freq * (Counted - Time->scalarCopy(N, 2 * N));
             }
           }
           if (!Inst.isDebugInstr() &&
@@ -2297,7 +2301,8 @@ bool Z80RegisterAllocator::relocateLoopBlockers(
               Budget -= 3 - *ScalarExtraBytes;
               TimeBudget -=
                   ScalarSaving +
-                  10 * MBFI->getBlockFreqRelativeToEntryBlock(Def->getParent());
+                  Time->loadPairImmediate() *
+                      MBFI->getBlockFreqRelativeToEntryBlock(Def->getParent());
             }
             break;
           }

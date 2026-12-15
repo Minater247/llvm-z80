@@ -635,8 +635,8 @@ static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
   auto Cost = [&](unsigned Bytes, unsigned Cycles) {
     return Size ? std::make_pair(Bytes, Cycles) : std::make_pair(Cycles, Bytes);
   };
-  // Loading BC takes ten T-states. An unprefixed pair increment takes six.
-  auto Repeated = Cost(5, 10 + Time.repeat(Z80::LDIR16, Count));
+  auto Repeated =
+      Cost(5, Time.loadPairImmediate() + Time.repeat(Z80::LDIR16, Count));
   auto Unrolled = Cost(2 * Count, Count * Time.cycles(Z80::LDI16));
   // In a loop, replacing an existing LDI sequence with a counted transfer
   // would charge the counter setup and repeat penalty on every iteration.
@@ -662,9 +662,7 @@ static bool selectBlockCopy(MachineInstr &Last, LiveRegUnits &Live,
         (Return ? AfterCopy.available(R) : Live.available(R))) {
       unsigned Increments = 2 * (Count - 1) + IncSrc + IncDst;
       unsigned Bytes = 2 * Count + Increments;
-      unsigned Cycles =
-          Count * (Time.cycles(Z80::LD8ap) + Time.cycles(Z80::LD8pa)) +
-          Increments * 6;
+      unsigned Cycles = Time.scalarCopy(Count, Increments);
       auto Moves = Cost(2, 2 * Time.cycles(Z80::LD8gg));
       Best.first += Moves.first * (1 + Return);
       Best.second += Moves.second * (1 + Return);

@@ -429,7 +429,7 @@ bool Z80MachineEarlyOptimization::runOnMachineFunction(MachineFunction &MF) {
           }
           if (CallMI && PriceCalls) {
             double P = Time.probability(MBB, *TrueMBB);
-            double Branch = Time.cycles(Z80::JP16CC);
+            double Branch = Time.conditional(Z80::JP16CC, 1 - P);
             if (Cond[0].getImm() <= Z80::LAST_SIMPLE_COND)
               Branch = std::min(Branch, Time.conditional(Z80::JRCC, 1 - P));
             // Predication adds argument moves on a skipped call and a

@@ -630,7 +630,7 @@ static bool foldConditionalReturns(MachineFunction &MF, const Z80InstrInfo &TII,
     // A jump after RET cc adds an instruction to each continuing iteration.
     if (Jump && Target->getNumber() <= BB.getNumber() && Return <= 0.5)
       continue;
-    double Branch = Time.cycles(Z80::JP16CC);
+    double Branch = Time.conditional(Z80::JP16CC, Taken);
     if (CC <= Z80::LAST_SIMPLE_COND)
       Branch = std::min(Branch, Time.conditional(Z80::JRCC, Taken));
     double Old = Branch + Return * Time.cycles(Z80::RET16);
@@ -830,7 +830,7 @@ static bool favorFrequentFallthrough(MachineFunction &MF,
     auto &Reverse = SideExit ? *Test : *Br;
     auto CC = Z80::CondCode(Reverse.getOperand(1).getImm());
     auto BranchCost = [&](double Taken) {
-      double Absolute = Time.cycles(Z80::JP16CC);
+      double Absolute = Time.conditional(Z80::JP16CC, Taken);
       if (CC > Z80::CondCode::LAST_SIMPLE_COND)
         return Absolute;
       double Relative = Time.conditional(Z80::JRCC, Taken);
@@ -921,9 +921,9 @@ bool Z80BranchSelector::runOnMachineFunction(MachineFunction &MF) {
     if (BB.succ_size() != 2 || !BB.hasSuccessorProbabilities() ||
         !BB.isSuccessor(Target) || &*BB.getFirstTerminator() != &MI)
       return false;
-    return !isCountdown(MI) &&
-           Time.conditional(Z80::JRCC, Time.probability(BB, *Target)) >
-               Time.cycles(Z80::JP16CC);
+    double Taken = Time.probability(BB, *Target);
+    return !isCountdown(MI) && Time.conditional(Z80::JRCC, Taken) >
+                                   Time.conditional(Z80::JP16CC, Taken);
   };
 
   // Phase 1: Collect all basic blocks and branches in reverse.

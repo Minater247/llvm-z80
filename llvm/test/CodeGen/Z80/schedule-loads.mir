@@ -1,6 +1,6 @@
 # RUN: llc -mtriple=z80 -run-pass=machine-scheduler -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: llc -mtriple=z80 -enable-misched=false -run-pass=machine-scheduler -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=OFF
-# RUN: llc -mtriple=z80 -mcpu=z180 -run-pass=machine-scheduler -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=OFF
+# RUN: llc -mtriple=z80 -mcpu=z180 -run-pass=machine-scheduler -verify-machineinstrs %s -o - | FileCheck %s
 
 # CHECK-LABEL: name: delay_constant
 # CHECK: LD16ri 444

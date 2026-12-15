@@ -18,9 +18,12 @@ namespace llvm::Z80 {
 
 class Timing {
   TargetSchedModel Model;
+  StringRef CPU;
 
 public:
-  explicit Timing(const Z80Subtarget &ST) { Model.init(&ST); }
+  explicit Timing(const Z80Subtarget &ST) : CPU(ST.getTuneCPU()) {
+    Model.init(&ST);
+  }
 
   bool available() const { return Model.hasInstrSchedModel(); }
 
@@ -30,6 +33,16 @@ public:
 
   unsigned cycles(const MachineInstr &MI) const {
     return Model.computeInstrLatency(&MI);
+  }
+
+  // The SP opcodes have the same timing as unprefixed register pairs
+  // and do not need a physical operand to resolve an index prefix.
+  unsigned loadPairImmediate() const { return cycles(LD16si); }
+  unsigned incrementPair() const { return cycles(INC16s); }
+
+  unsigned scalarCopy(unsigned Count, unsigned Increments) const {
+    return Count * (cycles(LD8ap) + cycles(LD8pa)) +
+           Increments * incrementPair();
   }
 
   static double probability(const MachineBasicBlock &From,
@@ -42,10 +55,13 @@ public:
     unsigned Skip;
     switch (Opcode) {
     case JRCC:
-      Skip = 7;
+      Skip = CPU == "z180" ? 6 : 7;
+      break;
+    case JP16CC:
+      Skip = CPU == "z180" ? 6 : cycles(Opcode);
       break;
     case CALL16CC:
-      Skip = 10;
+      Skip = CPU == "z180" ? 6 : 10;
       break;
     case RET16CC:
       Skip = 5;
@@ -53,7 +69,7 @@ public:
     default:
       llvm_unreachable("Expected conditional control transfer");
     }
-    return Skip + Taken * (cycles(Opcode) - Skip);
+    return Skip + Taken * (double(cycles(Opcode)) - Skip);
   }
 
   /// Return the time for the number of iterations actually executed.
