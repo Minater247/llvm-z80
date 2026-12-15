@@ -2047,10 +2047,15 @@ bool Z80InstructionSelector::selectLoadStore(MachineInstr &I,
                         Address->getOpcode() == TargetOpcode::G_ADD))
           RBI.constrainGenericRegister(PtrReg, Z80::A16RegClass, MRI);
       }
-      if (IsLoad && STI.is24Bit() &&
-          llvm::all_of(I.memoperands(), [](MachineMemOperand *MMO) {
-            return MMO->isUnordered();
-          })) {
+      // An ADL pair load also reads the byte above the word. The pointer
+      // proof must cover that byte without wrapping the 24-bit extent.
+      if (IsLoad && STI.is24Bit() && !MMO.isVolatile() && !MMO.isAtomic() &&
+          MMO.getOffset() >= 0 && isUInt<24>(uint64_t(MMO.getOffset()) + 3) &&
+          MMO.getPointerInfo().isDereferenceable(
+              3, MF.getFunction().getContext(), MF.getDataLayout())) {
+        I.setMemRefs(MF, {MF.getMachineMemOperand(
+                             MMO.getPointerInfo(), MachineMemOperand::MOLoad,
+                             LLT::scalar(24), MMO.getAlign())});
         WideValReg = createGenericVirtualRegister(MRI, LLT::scalar(24));
         switch (Opc) {
         default: llvm_unreachable("Unexpected opcode");
