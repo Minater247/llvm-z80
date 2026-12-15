@@ -41,7 +41,9 @@ static void advanceLiveRegUnitsForward(LiveRegUnits &Units,
       continue;
     }
 
-    if (MO.isKill())
+    // A dead definition still ends the incoming value, even if a tied
+    // or implicit use has no kill flag.
+    if (MO.isDef() || MO.isKill())
       Units.removeReg(MO.getReg());
   }
 

@@ -1,0 +1,23 @@
+# RUN: llc -mtriple=z80 -run-pass=z80-machine-late-opt -verify-machineinstrs %s -o - | FileCheck %s
+---
+name: dead_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: dead_flags
+# CHECK: RLA implicit-def
+body: |
+  bb.0:
+    liveins: $a, $f
+    $a = RL8g killed $a, implicit-def dead $f, implicit $f
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: live_flags
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_flags
+# CHECK: $a = RL8g
+body: |
+  bb.0:
+    liveins: $a, $f
+    $a = RL8g killed $a, implicit-def $f, implicit $f
+    RET16 implicit-def $sps, implicit $sps, implicit $a, implicit $f
+...

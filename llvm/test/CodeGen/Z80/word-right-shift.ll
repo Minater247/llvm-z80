@@ -25,9 +25,9 @@ define i16 @lshr2(i16 %x) {
 ; CHECK-LABEL: lshr2:
 ; CHECK: srl h
 ; CHECK-NEXT: ld a, e
-; CHECK-NEXT: rr a
+; CHECK-NEXT: rra
 ; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
   %r = lshr i16 %x, 2
   ret i16 %r
 }
@@ -36,11 +36,11 @@ define i16 @lshr3(i16 %x) {
 ; CHECK-LABEL: lshr3:
 ; CHECK: srl h
 ; CHECK-NEXT: ld a, e
-; CHECK-NEXT: rr a
+; CHECK-NEXT: rra
 ; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
 ; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
   %r = lshr i16 %x, 3
   ret i16 %r
 }
@@ -49,13 +49,13 @@ define i16 @lshr4(i16 %x) {
 ; CHECK-LABEL: lshr4:
 ; CHECK: srl h
 ; CHECK-NEXT: ld a, e
-; CHECK-NEXT: rr a
+; CHECK-NEXT: rra
 ; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
 ; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
 ; CHECK: srl
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
   %r = lshr i16 %x, 4
   ret i16 %r
 }
@@ -93,9 +93,9 @@ define i16 @ashr2(i16 %x) {
 ; CHECK-LABEL: ashr2:
 ; CHECK: sra h
 ; CHECK-NEXT: ld a, e
-; CHECK-NEXT: rr a
+; CHECK-NEXT: rra
 ; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
   %r = ashr i16 %x, 2
   ret i16 %r
 }
@@ -104,11 +104,11 @@ define i16 @ashr3(i16 %x) {
 ; CHECK-LABEL: ashr3:
 ; CHECK: sra h
 ; CHECK-NEXT: ld a, e
-; CHECK-NEXT: rr a
+; CHECK-NEXT: rra
 ; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
 ; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
   %r = ashr i16 %x, 3
   ret i16 %r
 }
@@ -117,13 +117,13 @@ define i16 @ashr4(i16 %x) {
 ; CHECK-LABEL: ashr4:
 ; CHECK: sra h
 ; CHECK-NEXT: ld a, e
-; CHECK-NEXT: rr a
+; CHECK-NEXT: rra
 ; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
 ; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
 ; CHECK: sra
-; CHECK-NEXT: rr
+; CHECK-NEXT: rra
   %r = ashr i16 %x, 4
   ret i16 %r
 }
