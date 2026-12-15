@@ -83,7 +83,7 @@ int MCSchedModel::computeInstrLatency(const MCSubtargetInfo &STI,
           return nullptr;
 
         unsigned CPUID = getProcessorID();
-        unsigned SchedClass = 0;
+        unsigned SchedClass = MCII.get(Inst.getOpcode()).getSchedClass();
         while (SCDesc->isVariant()) {
           SchedClass =
               STI.resolveVariantSchedClass(SchedClass, &Inst, &MCII, CPUID);

@@ -1,3 +1,4 @@
+#include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80Subtarget.h"
 #include "Z80TargetMachine.h"
 #include "llvm/ADT/STLExtras.h"
@@ -8,6 +9,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/MC/MCInstBuilder.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/FormatAdapters.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -1744,3 +1746,29 @@ TEST(InstSizes, Z180) { checkInstructionSizes("z180"); }
 TEST(InstSizes, eZ80_Z80) { checkInstructionSizes("ez80-code16"); }
 
 TEST(InstSizes, eZ80) { checkInstructionSizes("ez80"); }
+
+TEST(Z80Timing, InstructionLatency) {
+  LLVMInitializeZ80TargetInfo();
+  LLVMInitializeZ80TargetMC();
+  Triple TT("z80");
+  std::string Error;
+  auto *T = TargetRegistry::lookupTarget(TT, Error);
+  ASSERT_TRUE(T) << Error;
+  std::unique_ptr<MCSubtargetInfo> STI(T->createMCSubtargetInfo(TT, "z80", ""));
+  std::unique_ptr<MCInstrInfo> MII(T->createMCInstrInfo());
+  ASSERT_TRUE(STI);
+  ASSERT_TRUE(MII);
+
+  auto Latency = [&](const MCInst &MI) {
+    return STI->getSchedModel().computeInstrLatency(*STI, *MII, MI);
+  };
+  EXPECT_EQ(4, Latency(MCInstBuilder(Z80::NOP)));
+  EXPECT_EQ(7,
+            Latency(MCInstBuilder(Z80::LD8ap).addReg(Z80::A).addReg(Z80::HL)));
+  EXPECT_EQ(19,
+            Latency(MCInstBuilder(Z80::LD8ap).addReg(Z80::A).addReg(Z80::IX)));
+  EXPECT_EQ(7,
+            Latency(MCInstBuilder(Z80::LD8pa).addReg(Z80::DE).addReg(Z80::A)));
+  EXPECT_EQ(19,
+            Latency(MCInstBuilder(Z80::LD8pa).addReg(Z80::IY).addReg(Z80::A)));
+}
