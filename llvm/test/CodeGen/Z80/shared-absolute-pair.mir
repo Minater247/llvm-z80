@@ -1,0 +1,21 @@
+# RUN: llc -run-pass=z80-machine-prera-opt -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @transfer() { ret void }
+...
+---
+name: transfer
+tracksRegLiveness: true
+# CHECK-LABEL: name: transfer
+# CHECK: [[PTR:%[0-9]+]]:g16 = LD16ri 4096
+# CHECK: LD8pa [[PTR]], $a
+# CHECK: $a = LD8ap [[PTR]]
+# CHECK: LD8pa [[PTR]], $a
+body: |
+  bb.0:
+    liveins: $a
+    LD8ma 4096, implicit $a :: (volatile store (s8))
+    LD8am 4096, implicit-def $a :: (volatile load (s8))
+    LD8ma 4096, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...

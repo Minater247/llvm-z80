@@ -107,7 +107,9 @@ shareAbsoluteByteAddresses(MachineFunction &MF,
     if (!Block)
       continue;
     MF.getProperties().resetNoVRegs();
-    Register Pointer = MRI.createVirtualRegister(&Z80::R16RegClass);
+    // A shared absolute address saves six cycles per access in a primary
+    // pair. An index register adds six cycles and saves no instruction bytes.
+    Register Pointer = MRI.createVirtualRegister(&Z80::G16RegClass);
     auto First = llvm::find_if(
         Uses, [&](MachineInstr *MI) { return MI->getParent() == Block; });
     auto Insert = First == Uses.end() ? Block->getFirstTerminator()
