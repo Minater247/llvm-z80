@@ -5,6 +5,7 @@
 #include "Z80LegalizerInfo.h"
 #include "Z80Subtarget.h"
 #include "Z80Timing.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -302,31 +303,67 @@ bool llvm::reuseZ80SpillLoads(MachineFunction &MF, SlotIndexes *Indexes) {
       }
     }
   }
-  // A private spill with only stores has no remaining consumers. Include all
-  // other frame operands in the read set, so address-taking and partial or
-  // unrecognized accesses keep the object alive.
-  SmallDenseSet<int, 16> ReadSlots;
+  if (!MFI.getObjectIndexEnd())
+    return changed;
+
+  // A reload observes the last full store on each incoming path. A slot
+  // whose address escapes or whose accesses overlap only partially needs
+  // byte-level alias information, so keep all its stores.
+  using Access = std::pair<MachineBasicBlock *, int>;
+  SmallDenseMap<Access, MachineInstr *, 16> LastStore;
+  SmallDenseMap<int, unsigned, 8> Widths;
+  SmallDenseSet<int, 8> Opaque;
+  SmallPtrSet<MachineInstr *, 16> Live;
   SmallVector<MachineInstr *, 16> Stores;
+  SmallVector<Access, 16> Work;
   for (auto &MBB : MF)
     for (auto &MI : MBB) {
       if (MI.isDebugInstr())
         continue;
-      int FI;
-      Register Stored = TII.isStoreToStackSlot(MI, FI);
-      if (Stored && FI >= 0 && MFI.isSpillSlotObjectIndex(FI) &&
-          !MI.isBundled() && !MI.hasUnmodeledSideEffects() &&
-          (MI.memoperands_empty() || !MI.hasOrderedMemoryRef())) {
-        Stores.push_back(&MI);
-        continue;
+      for (const auto &MO : MI.operands()) {
+        if (!MO.isFI() || MO.getIndex() < 0 ||
+            !MFI.isSpillSlotObjectIndex(MO.getIndex()))
+          continue;
+        int FI = MO.getIndex(), Slot;
+        Access Key{&MBB, FI};
+        unsigned Width = spillAccessWidth(MI.getOpcode());
+        if (!Width || Widths.try_emplace(FI, Width).first->second != Width ||
+            MI.isBundled() || MI.hasUnmodeledSideEffects() ||
+            (!MI.memoperands_empty() && MI.hasOrderedMemoryRef())) {
+          Opaque.insert(FI);
+        } else if (TII.isStoreToStackSlot(MI, Slot) && Slot == FI) {
+          Stores.push_back(&MI);
+          LastStore[Key] = &MI;
+        } else if (TII.isLoadFromStackSlot(MI, Slot) && Slot == FI) {
+          if (auto *Store = LastStore.lookup(Key))
+            Live.insert(Store);
+          else
+            Work.push_back(Key);
+        } else {
+          Opaque.insert(FI);
+        }
       }
-      for (const auto &MO : MI.operands())
-        if (MO.isFI())
-          ReadSlots.insert(MO.getIndex());
     }
+
+  SmallDenseSet<Access, 16> Visited;
+  while (!Work.empty()) {
+    auto Key = Work.pop_back_val();
+    if (Opaque.contains(Key.second) || !Visited.insert(Key).second)
+      continue;
+    if (Key.first->pred_empty())
+      Opaque.insert(Key.second);
+    for (auto *Pred : Key.first->predecessors()) {
+      Access Incoming{Pred, Key.second};
+      if (auto *Store = LastStore.lookup(Incoming))
+        Live.insert(Store);
+      else
+        Work.push_back(Incoming);
+    }
+  }
   for (auto *MI : Stores) {
     int FI;
     TII.isStoreToStackSlot(*MI, FI);
-    if (ReadSlots.contains(FI))
+    if (Opaque.contains(FI) || Live.contains(MI))
       continue;
     if (Indexes)
       Indexes->removeMachineInstrFromMaps(*MI);
