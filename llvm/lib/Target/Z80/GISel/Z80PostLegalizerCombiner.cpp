@@ -13,6 +13,7 @@
 
 #include "Z80.h"
 #include "Z80Subtarget.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/GlobalISel/CSEInfo.h"
 #include "llvm/CodeGen/GlobalISel/Combiner.h"
 #include "llvm/CodeGen/GlobalISel/CombinerHelper.h"
@@ -288,6 +289,90 @@ Z80PostLegalizerCombiner::Z80PostLegalizerCombiner(bool IsOptNone)
   initializeZ80PostLegalizerCombinerPass(*PassRegistry::getPassRegistry());
 }
 
+// Complementary shifts of the same byte put the retained fields in
+// disjoint positions of one rotation. Each field must either mask off
+// the wrapped bits or contribute directly to the combined mask.
+static bool shareByteFields(MachineFunction &MF) {
+  struct Field {
+    MachineInstr *Shift;
+    MachineInstr *User;
+    unsigned Mask;
+    bool Masked;
+  };
+  auto &MRI = MF.getRegInfo();
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  bool Changed = false;
+  SmallDenseMap<std::pair<Register, unsigned>, Field, 4> Fields;
+  for (auto &MBB : MF) {
+    Fields.clear();
+    for (auto &MI : make_early_inc_range(MBB)) {
+      if (MI.isCall() || MI.isInlineAsm()) {
+        Fields.clear();
+        continue;
+      }
+      unsigned Opc = MI.getOpcode();
+      if (Opc != TargetOpcode::G_SHL && Opc != TargetOpcode::G_LSHR)
+        continue;
+      Register Dst = MI.getOperand(0).getReg();
+      if (MRI.getType(Dst) != LLT::scalar(8))
+        continue;
+      auto *User = MRI.getOneNonDBGUser(Dst);
+      auto C = getIConstantVRegVal(MI.getOperand(2).getReg(), MRI);
+      if (!User || !C || C->isZero() || C->uge(8))
+        continue;
+
+      bool Left = Opc == TargetOpcode::G_SHL;
+      unsigned Count = C->getZExtValue();
+      unsigned Mask = Left ? (0xff << Count) & 255 : 0xff >> Count;
+      bool Masked = false;
+      if (User->getOpcode() == TargetOpcode::G_AND &&
+          User->getOperand(1).getReg() == Dst) {
+        auto M = getIConstantVRegVal(User->getOperand(2).getReg(), MRI);
+        if (!M)
+          continue;
+        Masked = (M->getZExtValue() & ~Mask) == 0;
+        Mask &= M->getZExtValue();
+        User = MRI.getOneNonDBGUser(User->getOperand(0).getReg());
+      }
+      if (!Masked && (!User || User->getOpcode() != TargetOpcode::G_OR))
+        continue;
+
+      auto Key =
+          std::make_pair(MI.getOperand(1).getReg(), Left ? Count : 8 - Count);
+      auto [It, Inserted] =
+          Fields.try_emplace(Key, Field{&MI, User, Mask, Masked});
+      if (Inserted || It->second.Shift->getOpcode() == Opc)
+        continue;
+      Field Other = It->second;
+      bool Join =
+          User && User == Other.User && User->getOpcode() == TargetOpcode::G_OR;
+      if (!Join && !(Masked && Other.Masked))
+        continue;
+
+      Register Rotated = Other.Shift->getOperand(0).getReg();
+      Other.Shift->setDesc(
+          TII.get(Left ? TargetOpcode::G_ROTR : TargetOpcode::G_ROTL));
+      Other.Shift->clearFlags(MachineInstr::NoUWrap | MachineInstr::NoSWrap |
+                              MachineInstr::IsExact);
+      MRI.markUsesInDebugValueAsUndef(Rotated);
+      MRI.markUsesInDebugValueAsUndef(Dst);
+      if (Join) {
+        MachineIRBuilder B(*User);
+        auto Bits = B.buildConstant(LLT::scalar(8), Mask | Other.Mask);
+        User->setDesc(TII.get(TargetOpcode::G_AND));
+        User->clearFlags(MachineInstr::Disjoint);
+        User->getOperand(1).setReg(Rotated);
+        User->getOperand(2).setReg(Bits.getReg(0));
+      }
+      MRI.replaceRegWith(Dst, Rotated);
+      Fields.erase(It);
+      MI.eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 // A byte rotate costs one instruction per bit. Consecutive rotations of
 // the same input can often advance one bit at a time, even when the shortest
 // direction from the original value changes halfway through the byte.
@@ -515,8 +600,10 @@ bool Z80PostLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
                                     /*CSEInfo*/ nullptr, RuleConfig, ST, MDT,
                                     LI);
   bool Changed = Impl.combineMachineInstrs();
-  if (EnableOpt)
+  if (EnableOpt) {
+    Changed |= shareByteFields(MF);
     Changed |= reuseByteRotates(MF);
+  }
   if (ReuseByteOffsets && EnableOpt && MDT && ST.is16Bit() && !ST.hasEZ80Ops())
     Changed |= reuseByteOffsets(MF, *MDT);
   return Changed;
