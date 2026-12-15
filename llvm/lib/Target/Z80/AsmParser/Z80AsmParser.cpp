@@ -265,6 +265,8 @@ bool Z80AsmParser::parseOperand(OperandVector &Operands) {
       if (Operands.size() == 1 && CC >= 0 && Mnemonic != "djnz" &&
           (Mnemonic == "ret" ||
            Parser.getLexer().peekTok().is(AsmToken::Comma))) {
+        if (CC > 3 && Z80_MC::isTimingOnlyCPU(STI->getCPU()))
+          return Error(Start, "condition unavailable on GBZ80");
         auto Op = std::make_unique<Z80Operand>(Z80Operand::Condition, Start,
                                                Parser.getTok().getEndLoc());
         Op->Expr = MCConstantExpr::create(CC, getContext());
@@ -504,6 +506,16 @@ bool Z80AsmParser::matchAndEmitInstruction(SMLoc Loc, unsigned &Opcode,
         if (Op.isReg() && (Op.getReg() == Z80::IXH || Op.getReg() == Z80::IXL ||
                            Op.getReg() == Z80::IYH || Op.getReg() == Z80::IYL))
           return Error(Loc, "instruction requires index half registers");
+    if (Z80_MC::isTimingOnlyCPU(STI->getCPU())) {
+      // The shared instruction descriptions also accept index registers
+      // that have no encoding on the SM83.
+      for (const MCOperand &Op : Inst)
+        if (Op.isReg() && (Op.getReg() == Z80::IX || Op.getReg() == Z80::IY))
+          return Error(Loc, "index registers unavailable on GBZ80");
+      const auto &Model = STI->getSchedModel();
+      if (!Model.getSchedClassDesc(Desc.getSchedClass())->isValid())
+        return Error(Loc, "instruction has no GBZ80 timing");
+    }
     Inst.setLoc(Loc);
     Inst.setFlags(Prefix);
     Opcode = Inst.getOpcode();

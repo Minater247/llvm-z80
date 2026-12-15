@@ -38,6 +38,9 @@ Target &getTheEZ80Target();
 namespace Z80_MC {
 std::string ParseZ80Triple(const Triple &TT);
 
+/// Return true for processors that only support instruction timing analysis.
+bool isTimingOnlyCPU(StringRef CPU);
+
 /// Return ELF machine flags for the instruction set and default operand width.
 unsigned getELFFlags(const MCSubtargetInfo &STI);
 

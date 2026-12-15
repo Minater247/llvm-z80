@@ -83,6 +83,10 @@ void Z80MCCodeEmitter::encodeInstruction(const MCInst &MI,
                                          SmallVectorImpl<char> &CB,
                                          SmallVectorImpl<MCFixup> &Fixups,
                                          const MCSubtargetInfo &STI) const {
+  if (Z80_MC::isTimingOnlyCPU(STI.getCPU())) {
+    Ctx.reportError(MI.getLoc(), "GBZ80 supports timing analysis only");
+    return;
+  }
   const MCInstrDesc &D = MII.get(MI.getOpcode());
   if (D.isPseudo()) {
     Ctx.reportError(MI.getLoc(), "unexpanded Z80 pseudo instruction: " +

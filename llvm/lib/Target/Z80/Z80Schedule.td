@@ -262,3 +262,31 @@ let SchedModel = Z280Model in {
   def : InstRW<[Z280Write<19>], (instrs LDI16, LDD16, LDIR16, LDDR16)>;
   def : InstRW<[Z280Write<22>], (instrs INI16, IND16, INIR16, INDR16)>;
 }
+
+// The SM83 instruction reference counts machine cycles. Use four CPU
+// clocks per machine cycle for the instructions shared with the Z80.
+def GBZ80Model : Z80FamilyModel<8>;
+let SchedModel = GBZ80Model in {
+  def GBZ80Core : ProcResource<1> { let BufferSize = 0; }
+  class GBZ80Write<int Cycles> : SchedWriteRes<[GBZ80Core]> {
+    let Latency = Cycles;
+    let ReleaseAtCycles = [Cycles];
+  }
+  def : InstRW<[GBZ80Write<4>], (instrs NOP, HALT, DI, EI, CCF, SCF, CPL, DAA,
+                                     RLA, RRA, RLCA, RRCA, LD8gg, INC8r, DEC8r,
+                                     JP16r, OR8aa, SBC8aa)>;
+  def : InstRW<[GBZ80Write<4>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ar$")>;
+  def : InstRW<[GBZ80Write<8>], (instrs INC16r, DEC16r, INC16s, DEC16s, LD16sa,
+                                     LD8ri, LD8gp, LD8pg, LD8ap, LD8pa, BIT8gb,
+                                     RES8gb, SET8gb, ADD16rr, ADD16ao, ADD16aa,
+                                     ADD16as)>;
+  def : InstRW<[GBZ80Write<8>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[ip]$",
+                                          "^(RLC?|RRC?|SLA|SR[AL])8g$")>;
+  def : InstRW<[GBZ80Write<12>], (instrs JR, JRCC, INC8p, DEC8p, BIT8pb,
+                                      LD8pi, LD16ri, LD16si, POP16r, POP16AF)>;
+  def : InstRW<[GBZ80Write<16>], (instrs LD8am, LD8ma, PUSH16r, PUSH16AF, RST16,
+                                      JP16, JP16CC, RET16, RETI16, RES8pb, SET8pb)>;
+  def : InstRW<[GBZ80Write<16>], (instregex "^(RLC?|RRC?|SLA|SR[AL])8p$")>;
+  def : InstRW<[GBZ80Write<20>], (instrs LD16ms, RET16CC)>;
+  def : InstRW<[GBZ80Write<24>], (instrs CALL16, CALL16CC)>;
+}

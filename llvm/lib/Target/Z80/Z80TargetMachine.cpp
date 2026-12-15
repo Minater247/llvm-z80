@@ -441,6 +441,8 @@ Z80TargetMachine::getSubtargetImpl(const Function &F) const {
   StringRef TuneCPU = TuneAttr.isValid() ? TuneAttr.getValueAsString() : CPU;
   if (TuneCPU.empty())
     TuneCPU = CPU;
+  if (Z80_MC::isTimingOnlyCPU(CPU) || Z80_MC::isTimingOnlyCPU(TuneCPU))
+    reportFatalUsageError("GBZ80 supports timing analysis only");
   StringRef FS = FSAttr.isValid() ? FSAttr.getValueAsString() : TargetFS;
 
   SmallString<512> Key;

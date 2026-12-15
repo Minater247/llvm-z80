@@ -39,6 +39,10 @@ using namespace llvm;
 #define GET_SUBTARGETINFO_MC_DESC
 #include "Z80GenSubtargetInfo.inc"
 
+bool Z80_MC::isTimingOnlyCPU(StringRef CPU) {
+  return CPU == "gbz80" || CPU == "sm83";
+}
+
 unsigned Z80_MC::getELFFlags(const MCSubtargetInfo &STI) {
   if (STI.hasFeature(Z80::Mode24Bit))
     return ELF::EF_Z80_MACH_EZ80_ADL;
