@@ -245,7 +245,7 @@ public:
     if (auto *C = dyn_cast<ConstantInt>(Len)) {
       uint64_t Count = C->getZExtValue();
       if (Count == 1)
-        return Cost(Time.cycles(Z80::LD8ap) + Time.cycles(Z80::LD8pa));
+        return Cost(Time.scalarCopy(1, 0));
       uint64_t Repeated = Time.loadPairImmediate() + Time.repeat(Count);
       if (Count <= Z80LegalizerInfo::MaxUnrolledCopy) {
         unsigned Step = ST->is24Bit() ? Z80::LDI24 : Z80::LDI16;

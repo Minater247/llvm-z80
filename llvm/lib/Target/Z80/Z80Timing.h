@@ -13,6 +13,7 @@
 #include "Z80Subtarget.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/TargetSchedule.h"
+#include "llvm/MC/MCInstBuilder.h"
 
 namespace llvm::Z80 {
 
@@ -42,8 +43,13 @@ public:
   unsigned incrementPair() const { return cycles(ADL ? INC24s : INC16s); }
 
   unsigned scalarCopy(unsigned Count, unsigned Increments) const {
-    return Count * (cycles(LD8ap) + cycles(LD8pa)) +
-           Increments * incrementPair();
+    // The scalar sequence uses two unprefixed pairs. Supply both operands
+    // so the scheduling model can resolve the memory addressing mode.
+    unsigned Load = Model.computeInstrLatency(
+        MCInstBuilder(LD8ap).addReg(A).addReg(ADL ? UHL : HL));
+    unsigned Store = Model.computeInstrLatency(
+        MCInstBuilder(LD8pa).addReg(ADL ? UDE : DE).addReg(A));
+    return Count * (Load + Store) + Increments * incrementPair();
   }
 
   static double probability(const MachineBasicBlock &From,
