@@ -277,6 +277,8 @@ bool Z80TargetInfo::setCPU(StringRef Name) {
     .Case("generic", true)
     .Case("z80",     true)
     .Case("z180",    true)
+    .Case("z280",    true)
+    .Case("z380",    true)
     .Default(false);
 }
 
@@ -286,7 +288,7 @@ initFeatureMap(llvm::StringMap<bool> &Features,
                const std::vector<std::string> &FeaturesVec) const {
   if (CPU == "z80")
     Features["undoc"] = true;
-  if (CPU == "z180")
+  if (CPU == "z180" || CPU == "z380")
     Features["z180"] = true;
   return TargetInfo::initFeatureMap(Features, Diags, CPU, FeaturesVec);
 }

@@ -21,9 +21,6 @@ namespace driver {
 namespace tools {
 namespace z80 {
 
-const char *getZ80TargetCPU(const llvm::opt::ArgList &Args,
-                            const llvm::Triple &Triple);
-
 void getZ80TargetFeatures(const Driver &D, const llvm::Triple &Triple,
                           const llvm::opt::ArgList &Args,
                           std::vector<llvm::StringRef> &Features);

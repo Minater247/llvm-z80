@@ -890,6 +890,13 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   case llvm::Triple::loongarch64:
     return loongarch::getLoongArchTargetCPU(Args, T);
 
+  case llvm::Triple::z80:
+  case llvm::Triple::ez80:
+    if (const Arg *A =
+            Args.getLastArg(options::OPT_mcpu_EQ, options::OPT_march_EQ))
+      return A->getValue();
+    return "";
+
   case llvm::Triple::xtensa:
     if (const Arg *A = Args.getLastArg(options::OPT_mcpu_EQ))
       return A->getValue();

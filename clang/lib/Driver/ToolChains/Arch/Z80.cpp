@@ -18,27 +18,6 @@ using namespace clang::driver::tools;
 using namespace clang;
 using namespace llvm::opt;
 
-const char *z80::getZ80TargetCPU(const ArgList &Args,
-                                 const llvm::Triple &Triple) {
-  if (const Arg *A = Args.getLastArg(options::OPT_march_EQ))
-    return A->getValue();
-
-  // Select the default CPU if none was given (or detection failed).
-
-  if (Triple.getArch() != llvm::Triple::z80 &&
-      Triple.getArch() != llvm::Triple::ez80)
-    return nullptr; // This routine is only handling z80 targets.
-
-  bool Is24Bit = Triple.getArch() == llvm::Triple::ez80;
-
-  // Everything else goes to ez80 in 24-bit mode.
-  if (Is24Bit)
-    return "ez80";
-
-  // Fallback to generic
-  return "z80";
-}
-
 void z80::getZ80TargetFeatures(const Driver &D, const llvm::Triple &Triple,
                                const ArgList &Args,
                                std::vector<StringRef> &Features) {
