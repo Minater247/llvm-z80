@@ -2,6 +2,7 @@
 
 ; CHECK:      1 4 4.00{{.*}}ld a, b
 ; CHECK-NEXT: 1 7 7.00{{.*}}ld a, (hl)
+; CHECK-NEXT: 1 19 19.00{{.*}}ld a, (ix)
 ; CHECK-NEXT: 1 19 19.00{{.*}}ld a, (ix + 2)
 ; CHECK-NEXT: 1 10 10.00{{.*}}ld hl, 12
 ; CHECK-NEXT: 1 14 14.00{{.*}}ld iy, 89
@@ -28,6 +29,7 @@
 ; CHECK-NEXT: 1 23 23.00{{.*}}res 2, (iy + 3), c
 ld a, b
 ld a, (hl)
+ld a, (ix)
 ld a, (ix + 2)
 ld hl, 12
 ld iy, 89

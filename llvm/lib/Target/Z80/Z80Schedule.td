@@ -38,6 +38,13 @@ let SchedModel = Z80Model in {
     SchedVar<Z80Index<Op>, [Z80Write<!add(Cycles, 4)>]>,
     SchedVar<NoSchedPred, [Z80Write<Cycles>]>]>;
 
+  // A pointer in IX or IY uses the indexed encoding even when the
+  // displacement is zero. The displacement fetch and address calculation
+  // make the prefix cost alone insufficient for memory operations.
+  class Z80PointerWrite<int Direct, int Indexed, int Op = 0> : SchedWriteVariant<[
+    SchedVar<Z80Index<Op>, [Z80Write<Indexed>]>,
+    SchedVar<NoSchedPred, [Z80Write<Direct>]>]>;
+
   // A static schedule accounts for the taken path of conditional control
   // transfers. Branch selection also prices the fallthrough path of JR.
   def : InstRW<[Z80Write<11>], (instrs RET16CC)>;
@@ -63,22 +70,28 @@ let SchedModel = Z80Model in {
   def : InstRW<[Z80Write<6>], (instrs INC16s, DEC16s)>;
   def : InstRW<[Z80RegWrite<6>], (instrs INC16r, DEC16r, LD16sa)>;
   def : InstRW<[Z80RegWrite<7>], (instrs LD8ri)>;
-  def : InstRW<[Z80Write<7>], (instrs LD8gp, LD8pg, LD8ap, LD8pa)>;
-  def : InstRW<[Z80Write<7>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[ip]$")>;
+  def : InstRW<[Z80PointerWrite<7, 19, 1>], (instrs LD8gp, LD8ap)>;
+  def : InstRW<[Z80PointerWrite<7, 19>], (instrs LD8pg, LD8pa)>;
+  def : InstRW<[Z80PointerWrite<10, 19>], (instrs LD8pi)>;
+  def : InstRW<[Z80PointerWrite<11, 23>], (instrs INC8p, DEC8p)>;
+  def : InstRW<[Z80PointerWrite<12, 20>], (instrs BIT8pb)>;
+  def : InstRW<[Z80PointerWrite<15, 23>], (instrs RES8pb, SET8pb)>;
+  def : InstRW<[Z80PointerWrite<7, 19>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ap$")>;
+  def : InstRW<[Z80Write<7>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ai$")>;
   def : InstRW<[Z80Write<8>], (instrs LD8xx, LD8yy)>;
   def : InstRW<[Z80Write<8>], (instrs NEG, BIT8gb, RES8gb, SET8gb)>;
   def : InstRW<[Z80Write<8>], (instregex "^(RLC?|RRC?|SL[AI]|SR[AL])8g$")>;
   def : InstRW<[Z80Write<9>], (instrs LD8ai, LD8ia, LD8ar, LD8ra)>;
   def : InstRW<[Z80RegWrite<10>], (instrs LD16ri, POP16r)>;
-  def : InstRW<[Z80Write<10>], (instrs LD16si, LD8pi, JP16, JP16CC, RET16, POP16AF)>;
-  def : InstRW<[Z80Write<11>], (instrs INC8p, DEC8p, PUSH16AF, ADD16rr, RST16)>;
+  def : InstRW<[Z80Write<10>], (instrs LD16si, JP16, JP16CC, RET16, POP16AF)>;
+  def : InstRW<[Z80Write<11>], (instrs PUSH16AF, ADD16rr, RST16)>;
   def : InstRW<[Z80RegWrite<11>], (instrs PUSH16r, ADD16ao, ADD16aa, ADD16as)>;
-  def : InstRW<[Z80Write<12>], (instrs JR, BIT8pb)>;
+  def : InstRW<[Z80Write<12>], (instrs JR)>;
   def : InstRW<[Z80Write<13>], (instrs LD8am, LD8ma)>;
   def : InstRW<[Z80Write<14>], (instrs RETI16, RETN16)>;
-  def : InstRW<[Z80Write<15>], (instrs RES8pb, SET8pb, ADC16aa, ADC16ao, ADC16as,
+  def : InstRW<[Z80Write<15>], (instrs ADC16aa, ADC16ao, ADC16as,
                                        SBC16aa, SBC16ao, SBC16as)>;
-  def : InstRW<[Z80Write<15>], (instregex "^(RLC?|RRC?|SL[AI]|SR[AL])8p$")>;
+  def : InstRW<[Z80PointerWrite<15, 23>], (instregex "^(RLC?|RRC?|SL[AI]|SR[AL])8p$")>;
   def : InstRW<[Z80RegWrite<16>], (instrs LD16am)>;
   def : InstRW<[Z80RegWrite<16, 1>], (instrs LD16ma)>;
   def : InstRW<[Z80Write<16>], (instrs LD16rm, LD16mr, LDI16, LDD16)>;
