@@ -88,8 +88,8 @@ let SchedModel = Z80Model in {
   def : InstRW<[Z80RegWrite<19>], (instrs EX16sa)>;
   def : InstRW<[Z80Write<19>], (instregex "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8ao$")>;
   def : InstRW<[Z80Write<20>], (instrs LD16gm, LD16mg, LD16sm, LD16ms, BIT8ob)>;
-  def : InstRW<[Z80Write<23>], (instrs INC8o, DEC8o, SET8ob, RES8ob)>;
-  def : InstRW<[Z80Write<23>], (instregex "^(RLC?|RRC?|SL[AI]|SR[AL])8o$")>;
+  def : InstRW<[Z80Write<23>], (instrs INC8o, DEC8o, SET8ob, RES8ob, SET8gob, RES8gob)>;
+  def : InstRW<[Z80Write<23>], (instregex "^(RLC?|RRC?|SL[AI]|SR[AL])8g?o$")>;
 }
 
 // Z8018x Family MPU User Manual, instruction timing tables. A memory
@@ -180,7 +180,7 @@ let SchedModel = EZ80Model in {
   def : InstRW<[EZ80RegWrite<2>], (instrs LD8ri)>;
   def : InstRW<[EZ80Write<2>], (instrs LD8gp, LD8pg, LD8ap, LD8pa, LD8xx,
                                     LD8yy, LD8ai, LD8ia, LD8ar, LD8ra, LD8amb,
-                                    LD8mba, LD16ia, LD16ai, LD24ai, IM, SLP,
+                                    LD8mba, LD16ia, LD16ai, LD24ai, IM, SLP, STMIX, RSMIX,
                                     NEG, BIT8gb, RES8gb, SET8gb, TST8ag)>;
   def : InstRW<[EZ80Write<2>], (instregex "^(ADC|SBC)(16|24)a[aos]$",
                                     "^(ADC|ADD|AND|CP|OR|SBC|SUB|XOR)8a[ip]$",

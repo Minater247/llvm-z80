@@ -24,6 +24,8 @@
 ; CHECK-NEXT: 1 21 21.00{{.*}}cpir
 ; CHECK-NEXT: 1 21 21.00{{.*}}inir
 ; CHECK-NEXT: 1 21 21.00{{.*}}otdr
+; CHECK-NEXT: 1 23 23.00{{.*}}rlc (ix + 5), b
+; CHECK-NEXT: 1 23 23.00{{.*}}res 2, (iy + 3), c
 ld a, b
 ld a, (hl)
 ld a, (ix + 2)
@@ -48,3 +50,5 @@ ldir
 cpir
 inir
 otdr
+rlc (ix + 5), b
+res 2, (iy + 3), c

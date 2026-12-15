@@ -21,6 +21,8 @@
 ; CHECK-NEXT: 1 6 6.00{{.*}}ret
 ; CHECK-NEXT: 1 5 5.00{{.*}}ldi
 ; CHECK-NEXT: 1 3 3.00{{.*}}ldir
+; CHECK-NEXT: 1 2 2.00{{.*}}stmix
+; CHECK-NEXT: 1 2 2.00{{.*}}rsmix
 
 ld a, b
 ld a, (hl)
@@ -43,3 +45,5 @@ ret c
 ret
 ldi
 ldir
+stmix
+rsmix
