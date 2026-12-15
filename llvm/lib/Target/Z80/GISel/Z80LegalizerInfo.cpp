@@ -113,6 +113,7 @@ Z80LegalizerInfo::Z80LegalizerInfo(const Z80Subtarget &STI,
       .clampScalar(1, *NotMax.begin(), *std::prev(NotMax.end()));
 
   getActionDefinitionsBuilder(G_UNMERGE_VALUES)
+      .customFor(Is24Bit, {{s16, s48}})
       .legalForCartesianProduct(NotMax, NotMin)
       .clampScalar(1, *NotMin.begin(), *std::prev(NotMin.end()))
       .clampScalar(0, *NotMax.begin(), *std::prev(NotMax.end()));
@@ -359,6 +360,21 @@ bool Z80LegalizerInfo::legalizeCustom(LegalizerHelper &Helper, MachineInstr &MI,
   default:
     Result = LegalizerHelper::UnableToLegalize;
     break;
+  case G_UNMERGE_VALUES: {
+    // A 32-bit argument occupies two 24-bit ABI slots in ADL mode.
+    // Its high half spans the last byte of the first slot and the first
+    // byte of the second slot.
+    auto &B = Helper.MIRBuilder;
+    auto Words = B.buildUnmerge(LLT::scalar(24), MI.getOperand(3));
+    auto Lo = B.buildUnmerge(LLT::scalar(8), Words.getReg(0));
+    auto Hi = B.buildUnmerge(LLT::scalar(8), Words.getReg(1));
+    B.buildMergeValues(MI.getOperand(0), {Lo.getReg(0), Lo.getReg(1)});
+    B.buildMergeValues(MI.getOperand(1), {Lo.getReg(2), Hi.getReg(0)});
+    B.buildMergeValues(MI.getOperand(2), {Hi.getReg(1), Hi.getReg(2)});
+    MI.eraseFromParent();
+    Result = LegalizerHelper::Legalized;
+    break;
+  }
   case G_UDIV:
   case G_UREM:
   case G_UDIVREM:
