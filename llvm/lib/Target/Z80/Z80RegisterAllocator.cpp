@@ -161,6 +161,30 @@ unsigned copyCost(MCRegister Dst, MCRegister Src, bool KillSrc,
 unsigned extraAccessCost(const MachineInstr &MI, unsigned Operand, MCRegister P,
                          bool Bytes) {
   unsigned Opc = MI.getOpcode();
+  // A short backedge can fold the decrement into DJNZ only with B.
+  if (Opc == Z80::DEC8r && Operand == 0 && P != Z80::B) {
+    const auto &MBB = *MI.getParent();
+    auto Next = std::next(MI.getIterator());
+    if (Next != MBB.end() && Next->getOpcode() == Z80::JQCC &&
+        Next->getOperand(0).isMBB() && Next->getOperand(0).getMBB() == &MBB &&
+        Next->getOperand(1).getImm() == Z80::COND_NZ) {
+      // Saving B across a call costs more than the folded decrement.
+      // A preserved counter can stay in B through the entire iteration.
+      const auto &ST = MI.getMF()->getSubtarget<Z80Subtarget>();
+      if (llvm::any_of(MBB, [&](const MachineInstr &I) {
+            return I.modifiesRegister(Z80::B, ST.getRegisterInfo());
+          }))
+        return 0;
+      if (Bytes)
+        return 1;
+      Z80::Timing Time(ST);
+      if (Time.available()) {
+        unsigned Separate = Time.cycles(MI) + Time.cycles(Z80::JRCC);
+        unsigned Combined = Time.cycles(Z80::DJNZ);
+        return Separate > Combined ? Separate - Combined : 0;
+      }
+    }
+  }
   if (Operand == 0 && P != Z80::A &&
       (Opc == Z80::SLA8g || Opc == Z80::RLC8g || Opc == Z80::RRC8g ||
        Opc == Z80::RL8g || Opc == Z80::RR8g)) {

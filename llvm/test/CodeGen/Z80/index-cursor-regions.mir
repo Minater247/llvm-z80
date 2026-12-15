@@ -51,7 +51,7 @@ body: |
 # CHECK: call address_scratch
 # CHECK-NEXT: ld a, ([[PAIR:bc|de]])
 # CHECK: inc [[PAIR]]
-# CHECK: jr nz, [[LOOP]]
+# CHECK: djnz [[LOOP]]
 
 # WHOLE-LABEL: cursor_regions:
 # WHOLE: call address_scratch
@@ -100,7 +100,7 @@ body: |
 # CHECK: ld a, ([[PAIR2:bc|de]])
 # CHECK-NEXT: ld (hl), a
 # CHECK: inc [[PAIR2]]
-# CHECK: jr nz, [[LOOP2]]
+# CHECK: djnz [[LOOP2]]
 
 # WHOLE-LABEL: occupied_address:
 # WHOLE: ld a, (iy)
