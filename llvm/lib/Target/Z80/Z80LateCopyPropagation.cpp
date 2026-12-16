@@ -21,6 +21,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterUsageInfo.h"
 #include "llvm/Support/MathExtras.h"
 #include <array>
@@ -252,6 +253,89 @@ static bool reuseLoopByte(MachineLoop &L, MachineBasicBlock &Pre,
   return Changed;
 }
 
+static unsigned registerALU(unsigned Opc) {
+  switch (Opc) {
+  default:
+    return 0;
+  case Z80::ADD8ai:
+    return Z80::ADD8ar;
+  case Z80::ADC8ai:
+    return Z80::ADC8ar;
+  case Z80::SUB8ai:
+    return Z80::SUB8ar;
+  case Z80::SBC8ai:
+    return Z80::SBC8ar;
+  case Z80::AND8ai:
+    return Z80::AND8ar;
+  case Z80::OR8ai:
+    return Z80::OR8ar;
+  case Z80::XOR8ai:
+    return Z80::XOR8ar;
+  case Z80::CP8ai:
+    return Z80::CP8ar;
+  }
+}
+
+static bool cacheLoopImmediate(MachineLoop &L, MachineBasicBlock &Pre,
+                               const Z80RegisterInfo &TRI,
+                               const Z80InstrInfo &TII,
+                               ArrayRef<uint32_t> Mask) {
+  auto &MF = *Pre.getParent();
+  auto &F = MF.getFunction();
+  if (F.hasFnAttribute("interrupt") || (!F.doesNotReturn() && Mask.empty()) ||
+      MF.getSubtarget<Z80Subtarget>().getTuneCPU() != "z80")
+    return false;
+
+  // An immediate costs one extra byte and three extra T-states. Three uses
+  // in the header recover the two-byte, seven-T-state load on the first trip.
+  SmallDenseMap<int64_t, unsigned, 4> Counts;
+  unsigned Best = 2;
+  int64_t Value = 0;
+  for (auto &MI : *L.getHeader()) {
+    if (!registerALU(MI.getOpcode()) || !MI.getOperand(0).isImm())
+      continue;
+    int64_t K = MI.getOperand(0).getImm();
+    if (unsigned N = ++Counts[K]; N > Best) {
+      Value = K;
+      Best = N;
+    }
+  }
+  if (Best == 2)
+    return false;
+
+  for (MCRegister R : {Z80::B, Z80::C, Z80::D, Z80::E, Z80::H, Z80::L}) {
+    if (MF.getRegInfo().isReserved(R) ||
+        (!F.doesNotReturn() &&
+         !MachineOperand::clobbersPhysReg(Mask.data(), R)))
+      continue;
+    if (!llvm::all_of(L.blocks(), [&](MachineBasicBlock *BB) {
+          if (BB->hasAddressTaken() || BB->isEHPad() ||
+              BB->isInlineAsmBrIndirectTarget())
+            return false;
+          for (auto *Succ : BB->successors())
+            if (!L.contains(Succ))
+              for (auto LI : Succ->liveins())
+                if (TRI.regsOverlap(LI.PhysReg, R))
+                  return false;
+          return llvm::all_of(*BB, [&](const MachineInstr &MI) {
+            return preservesByte(MI, R, TRI) && !MI.readsRegister(R, &TRI);
+          });
+        }))
+      continue;
+    BuildMI(Pre, Pre.getFirstTerminator(), DebugLoc(), TII.get(Z80::LD8ri), R)
+        .addImm(Value);
+    for (auto &MI : *L.getHeader())
+      if (unsigned Opc = registerALU(MI.getOpcode()))
+        if (MI.getOperand(0).isImm() && MI.getOperand(0).getImm() == Value) {
+          MI.setDesc(TII.get(Opc));
+          MI.getOperand(0).ChangeToRegister(R, false);
+        }
+    keepLive(L, R, TRI);
+    return true;
+  }
+  return false;
+}
+
 static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
                                const Z80InstrInfo &TII,
                                PhysicalRegisterUsageInfoWrapperLegacy *Usage) {
@@ -259,7 +343,8 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
       !llvm::any_of(MF, [](const MachineBasicBlock &BB) {
         return llvm::any_of(BB, [&](const MachineInstr &MI) {
           return MI.getOpcode() == Z80::EXX16 ||
-                 (BB.pred_size() > 1 && MI.getOpcode() == Z80::LD8ri);
+                 (BB.pred_size() > 1 && (MI.getOpcode() == Z80::LD8ri ||
+                                         registerALU(MI.getOpcode())));
         });
       }))
     return false;
@@ -274,11 +359,12 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
     if (!Pre || Pre->empty())
       continue;
     Changed |= reuseLoopByte(*L, *Pre, TRI);
-    if (!MF.getSubtarget<Z80Subtarget>().useAlternateRegs())
-      continue;
     auto At = Pre->getFirstTerminator();
     if ((At != Pre->end() && At->getOpcode() != Z80::JQ) ||
         followsEnable(*Pre, At))
+      continue;
+    Changed |= cacheLoopImmediate(*L, *Pre, TRI, TII, Mask);
+    if (!MF.getSubtarget<Z80Subtarget>().useAlternateRegs())
       continue;
     SmallVector<MCRegister, 3> Tried;
     for (auto *Latch : L->getHeader()->predecessors()) {
