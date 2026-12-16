@@ -1,0 +1,68 @@
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  declare void @helper()
+  define void @preserved() { ret void }
+  define void @clobbered() { ret void }
+  define void @carry() { ret void }
+...
+---
+name: preserved
+tracksRegLiveness: true
+# CHECK-LABEL: name: preserved
+# CHECK: $h = LD8ri 42
+# CHECK: bb.1:
+# CHECK: liveins: {{.*}}$h
+# CHECK: CALL16
+# CHECK-NOT: LD8ri
+# CHECK: $a = LD8ap $hl
+body: |
+  bb.0:
+    liveins: $l
+    dead $h = LD8ri 42
+  bb.1:
+    liveins: $l
+    CALL16 @helper, csr_z80_allregs, implicit $sps
+    $h = LD8ri 42
+    $a = LD8ap $hl :: (volatile load (s8))
+    $l = INC8r $l, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: clobbered
+tracksRegLiveness: true
+# CHECK-LABEL: name: clobbered
+# CHECK: CALL16
+# CHECK-NEXT: $h = LD8ri 42
+body: |
+  bb.0:
+    dead $h = LD8ri 42
+  bb.1:
+    CALL16 @helper, csr_z80_c, implicit $sps
+    $h = LD8ri 42
+    BIT8gb $h, 0, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: carry
+tracksRegLiveness: true
+# CHECK-LABEL: name: carry
+# CHECK: bb.1:
+# CHECK: $h = LD8ri 42
+body: |
+  bb.0:
+    liveins: $l
+    dead $h = LD8ri 42
+  bb.1:
+    liveins: $l
+    $h = LD8ri 42
+    $hl = INC16r $hl
+    BIT8gb $l, 0, implicit-def $f
+    JQCC %bb.1, 0, implicit $f
+  bb.2:
+    RET16 implicit-def $sps, implicit $sps
+...
