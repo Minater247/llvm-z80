@@ -4,10 +4,31 @@
 --- |
   target triple = "z80"
   declare void @opaque()
+  define void @shared_zero() { ret void }
   define void @shared_value() { ret void }
   define void @value_pressure() { ret void }
   define void @separate_calls() { ret void }
   define void @different_values() { ret void }
+...
+---
+name: shared_zero
+tracksRegLiveness: true
+# CHECK-LABEL: name: shared_zero
+# CHECK: %0:g8 = LD8r0
+# CHECK-NEXT: LD8pg $hl, %0 :: (volatile store (s8))
+# CHECK-NEXT: $l = INC8r $l
+# CHECK-NEXT: LD8pg $hl, %0 :: (volatile store (s8))
+# CHECK-NEXT: $l = INC8r $l
+# CHECK-NEXT: LD8pg $hl, %0 :: (volatile store (s8))
+body: |
+  bb.0:
+    liveins: $hl
+    LD8pi $hl, 0 :: (volatile store (s8))
+    $l = INC8r $l, implicit-def dead $f
+    LD8pi $hl, 0 :: (volatile store (s8))
+    $l = INC8r $l, implicit-def dead $f
+    LD8pi $hl, 0 :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
 ...
 ---
 name: shared_value

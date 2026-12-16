@@ -141,8 +141,12 @@ bool Z80RepeatedStoreOptPass::runOnMachineFunction(MachineFunction &MF) {
       if (Stores.size() < 3)
         continue;
       Register Value = MRI.createVirtualRegister(&Z80::G8RegClass);
-      BuildMI(MBB, First, First.getDebugLoc(), TII.get(Z80::LD8ri), Value)
-          .add(First.getOperand(1));
+      const auto &Byte = First.getOperand(1);
+      if (Byte.isImm() && !Byte.getImm())
+        BuildMI(MBB, First, First.getDebugLoc(), TII.get(Z80::LD8r0), Value);
+      else
+        BuildMI(MBB, First, First.getDebugLoc(), TII.get(Z80::LD8ri), Value)
+            .add(Byte);
       for (auto *Store : Stores) {
         Store->setDesc(TII.get(Z80::LD8pg));
         Store->getOperand(1).ChangeToRegister(Value, false);
