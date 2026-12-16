@@ -79,9 +79,8 @@ static bool placeStoreValues(Function &F) {
   return Changed;
 }
 
-// Comparing a word with zero only needs an OR of the two bytes. If a later
-// XOR already computes the difference from the comparison constant, use its
-// result for both operations. The result replaces the input in the live set.
+// A word XOR is zero exactly when its inputs agree. Testing its bytes
+// with OR lets the result replace both operands across the branch.
 static bool shareComparisonXors(Function &F) {
   SmallVector<std::pair<ICmpInst *, BinaryOperator *>, 4> Matches;
   for (auto &I : instructions(F)) {
@@ -89,13 +88,19 @@ static bool shareComparisonXors(Function &F) {
     if (!Cmp || !Cmp->isEquality() ||
         !Cmp->getOperand(0)->getType()->isIntegerTy(16))
       continue;
-    auto *K = dyn_cast<ConstantInt>(Cmp->getOperand(1));
-    Value *V = Cmp->getOperand(0);
-    if (!K || K->isZero() || !V->hasNUses(2))
+    Value *L = Cmp->getOperand(0), *R = Cmp->getOperand(1);
+    if (L == R || !L->hasNUses(2))
       continue;
-    for (auto *U : V->users())
+    if (auto *K = dyn_cast<ConstantInt>(R)) {
+      if (K->isZero())
+        continue;
+    } else if (!R->hasNUses(2)) {
+      continue;
+    }
+    for (auto *U : L->users())
       if (auto *X = dyn_cast<BinaryOperator>(U))
-        if (X->getOpcode() == Instruction::Xor && X->getOperand(1) == K)
+        if (X->getOpcode() == Instruction::Xor &&
+            (X->getOperand(0) == R || X->getOperand(1) == R))
           Matches.emplace_back(Cmp, X);
   }
   if (Matches.empty())
