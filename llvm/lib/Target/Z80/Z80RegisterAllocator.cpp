@@ -2507,13 +2507,37 @@ void Z80RegisterAllocator::refineBankCursors() {
       if (!R.isVirtual() || !VRM->hasPhys(R) ||
           !Z80::R16RegClass.contains(VRM->getPhys(R)))
         continue;
-      auto Prev = Access(*std::prev(Load.getIterator()));
-      if (!Prev || !Z80::ALT16RegClass.contains(Placement(Prev)))
-        continue;
+      auto *Before = Load.getPrevNode();
+      auto Prev = Access(*Before);
+      if (!Prev || !Z80::ALT16RegClass.contains(Placement(Prev))) {
+        // A masked update of private state can start with the cursor load.
+        // Keeping the whole update in the bank lets interrupt state promotion
+        // remove both memory transfers once it proves ownership.
+        if (!MF->getTarget().getMCSubtargetInfo().hasFeature(
+                Z80::FeatureWholeProgramInterruptABI) ||
+            !Load.getOperand(1).isGlobal() ||
+            !Load.getOperand(1).getGlobal()->hasLocalLinkage())
+          continue;
+        while (Before && (Before->isCopy() || Before->isDebugInstr() ||
+                          (Before->isInlineAsm() &&
+                           !Before->getOperand(0).getSymbolName()[0])))
+          Before = Before->getPrevNode();
+        if (!Before || Before->getOpcode() != Z80::DI)
+          continue;
+      }
       bool Shared = false;
       unsigned Operands = 1;
       auto It = std::next(Load.getIterator());
       for (unsigned I = 0; It != MBB.end() && I != 12; ++It, ++I) {
+        if (It->isFullCopy() &&
+            Placement(It->getOperand(0).getReg()) == Z80::A &&
+            Placement(It->getOperand(1).getReg()) == Z80::A)
+          continue;
+        if (It->getOpcode() == Z80::BANK_LD16mr &&
+            It->getOperand(1).getReg() == R) {
+          ++Operands;
+          break;
+        }
         if (Register P = Access(*It)) {
           if (P == R)
             ++Operands;

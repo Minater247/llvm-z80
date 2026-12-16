@@ -127,21 +127,26 @@ shareAbsoluteByteAddresses(MachineFunction &MF,
 // the first address in HL', the second byte can stay in A through both
 // stores and one pair of bank exchanges pays for both accesses.
 static bool foldBankStoreImmediate(MachineInstr &Store, MachineInstr &Second,
-                                   Register Pointer) {
+                                   Register Pointer, bool Shared) {
   auto &MBB = *Store.getParent();
   auto &MF = *MBB.getParent();
   auto &MRI = MF.getRegInfo();
   auto *Def = MRI.getUniqueVRegDef(Pointer);
-  if (!Def || Def->getOpcode() != Z80::BANK_KNOWN16 ||
-      Def->getOperand(1).getReg() != Z80::HL_ALT)
+  if (!Def || !((Def->getOpcode() == Z80::BANK_KNOWN16 &&
+                 Def->getOperand(1).getReg() == Z80::HL_ALT) ||
+                (Shared && Def->getOpcode() == Z80::LD16ri &&
+                 MRI.getRegClass(Pointer) == &Z80::A16RegClass)))
     return false;
   auto I = Store.getIterator();
   if (I == MBB.instr_begin())
     return false;
-  auto &Next = *std::next(I);
+  auto After = std::next(I);
+  if (After == MBB.instr_end())
+    return false;
+  auto &Next = *After;
   if (!Next.isFullCopy() || Next.getOperand(0).getReg() != Z80::A ||
       Next.getNumOperands() != 2 || Next.getOperand(1).getReg() == Z80::A ||
-      Next.isBundled() || std::next(I, 2) != Second.getIterator())
+      Next.isBundled() || std::next(After) != Second.getIterator())
     return false;
   auto &Load = *std::prev(I);
   if (!Load.isFullCopy() || Load.getOperand(0).getReg() != Z80::A ||
@@ -199,20 +204,27 @@ reuseBankAddressArguments(MachineFunction &MF,
     if (&MBB == &MF.front())
       continue;
     SmallVector<MachineInstr *, 8> Group;
+    bool Masked = false;
     auto Flush = [&] {
       bool Share = Group.size() >= 3;
-      if (Group.size() == 2 && Group[0]->getOpcode() == Z80::LD8ma &&
-          Group[1]->getOpcode() == Z80::LD8ma) {
-        Register First = Pointers.lookup(Group[0]->getOperand(0).getImm());
-        if (foldBankStoreImmediate(*Group[0], *Group[1], First)) {
-          Extended.insert(First);
-          Group.erase(Group.begin());
+      for (unsigned I = 1; I < Group.size(); ++I) {
+        auto *First = Group[I - 1];
+        auto *Second = Group[I];
+        if (!First || First->getOpcode() != Z80::LD8ma ||
+            Second->getOpcode() != Z80::LD8ma)
+          continue;
+        Register P = Pointers.lookup(First->getOperand(0).getImm());
+        if (foldBankStoreImmediate(*First, *Second, P, Share || Masked)) {
+          Extended.insert(P);
+          Group[I - 1] = nullptr;
           Share = true;
         }
       }
       if (Share) {
         Regions.insert(&MBB);
         for (auto *MI : Group) {
+          if (!MI)
+            continue;
           Register P = Pointers.lookup(MI->getOperand(0).getImm());
           Extended.insert(P);
           useByteAddress(*MI, P);
@@ -224,6 +236,8 @@ reuseBankAddressArguments(MachineFunction &MF,
       if (MI.isCall() || MI.isInlineAsm() || MI.isBundled() ||
           MI.hasUnmodeledSideEffects()) {
         Flush();
+        if (!MI.isInlineAsm() || MI.getOperand(0).getSymbolName()[0])
+          Masked = MI.getOpcode() == Z80::DI;
         continue;
       }
       // BIT can read through HL' without disturbing the accumulator. A
