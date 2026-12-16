@@ -32,6 +32,12 @@ class Z80RegisterInfo final : public Z80GenRegisterInfo {
   Register StackPtr;
 
 public:
+  /// Return the alternate byte selected by EXX, or zero for other registers.
+  static MCRegister getExchangedByte(MCRegister R);
+
+  /// Mark the byte R as live through EXX. Return true if a use was added.
+  bool addExchangeUse(MachineInstr &MI, MCRegister R) const;
+
   Z80RegisterInfo(const Triple &TT, const Z80Subtarget &ST);
 
   /// Scale spill weights by the generated cost in the function's size or speed

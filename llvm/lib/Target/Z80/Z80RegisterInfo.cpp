@@ -30,6 +30,35 @@ using namespace llvm;
 #define GET_REGINFO_TARGET_DESC
 #include "Z80GenRegisterInfo.inc"
 
+MCRegister Z80RegisterInfo::getExchangedByte(MCRegister R) {
+  switch (R) {
+  case Z80::B:
+    return Z80::B_ALT;
+  case Z80::C:
+    return Z80::C_ALT;
+  case Z80::D:
+    return Z80::D_ALT;
+  case Z80::E:
+    return Z80::E_ALT;
+  case Z80::H:
+    return Z80::H_ALT;
+  case Z80::L:
+    return Z80::L_ALT;
+  default:
+    return MCRegister();
+  }
+}
+
+bool Z80RegisterInfo::addExchangeUse(MachineInstr &MI, MCRegister R) const {
+  assert(MI.getOpcode() == Z80::EXX16);
+  // The implicit pair operands can be undef when only one byte is live.
+  for (const auto &MO : MI.all_uses())
+    if (MO.readsReg() && regsOverlap(MO.getReg(), R))
+      return false;
+  MachineInstrBuilder(*MI.getMF(), &MI).addReg(R, RegState::Implicit);
+  return true;
+}
+
 Z80RegisterInfo::Z80RegisterInfo(const Triple &TT, const Z80Subtarget &ST)
     : Z80GenRegisterInfo(Z80::PC, 0, 0, Z80::PC), ST(ST) {
   // Cache some information.

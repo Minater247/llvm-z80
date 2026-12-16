@@ -1,0 +1,90 @@
+# RUN: llc -mtriple=z80 -mattr=+alternate-regs -run-pass=z80-late-copy -verify-machineinstrs %s -o - | FileCheck %s
+---
+name: resident_byte
+tracksRegLiveness: true
+# CHECK-LABEL: name: resident_byte
+# CHECK: $l = LD8gg $e
+# CHECK-NEXT: $h = LD8ri 12
+# CHECK: bb.1:
+# CHECK-NOT: LD8gg
+# CHECK-NOT: LD8ri
+# CHECK: LD8pg $hl, $a
+# CHECK-NEXT: $l = INC8r
+# CHECK-NEXT: EXX16 {{.*}}implicit undef $e, implicit $l
+# CHECK-NEXT: EXX16 {{.*}}implicit $l_alt
+# CHECK-NEXT: JQCC
+body: |
+  bb.0:
+    liveins: $e, $a
+    JQ %bb.1
+
+  bb.1:
+    liveins: $e, $a
+    $l = LD8gg $e
+    $h = LD8ri 12
+    LD8pg $hl, $a :: (store (s8))
+    $l = INC8r $l, implicit-def $f
+    $e = LD8gg $l
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit undef $hl, implicit undef $de, implicit undef $bc, implicit undef $hl_alt, implicit undef $de_alt, implicit undef $bc_alt, implicit $e
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit undef $hl, implicit undef $de, implicit undef $bc, implicit undef $hl_alt, implicit undef $de_alt, implicit undef $bc_alt, implicit $e_alt
+    JQCC %bb.1, 0, implicit $f
+
+  bb.2:
+    liveins: $l
+    RET16 implicit-def $sps, implicit $sps, implicit $l
+...
+---
+name: live_on_exit
+tracksRegLiveness: true
+# CHECK-LABEL: name: live_on_exit
+# CHECK: bb.1:
+# CHECK: $l = LD8gg $e
+# CHECK: $e = LD8gg $l
+body: |
+  bb.0:
+    liveins: $e, $a
+    JQ %bb.1
+
+  bb.1:
+    liveins: $e, $a
+    $l = LD8gg $e
+    $h = LD8ri 12
+    LD8pg $hl, $a :: (store (s8))
+    $l = INC8r $l, implicit-def $f
+    $e = LD8gg $l
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit undef $hl, implicit undef $de, implicit undef $bc, implicit undef $hl_alt, implicit undef $de_alt, implicit undef $bc_alt
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit undef $hl, implicit undef $de, implicit undef $bc, implicit undef $hl_alt, implicit undef $de_alt, implicit undef $bc_alt
+    JQCC %bb.1, 0, implicit $f
+
+  bb.2:
+    liveins: $e
+    RET16 implicit-def $sps, implicit $sps, implicit $e
+...
+---
+name: changes_in_loop
+tracksRegLiveness: true
+# CHECK-LABEL: name: changes_in_loop
+# CHECK: bb.1:
+# CHECK: $h = LD8ri 12
+# CHECK: $h = INC8r $h
+body: |
+  bb.0:
+    liveins: $e, $a
+    JQ %bb.1
+
+  bb.1:
+    liveins: $e, $a
+    $l = LD8gg $e
+    $h = LD8ri 12
+    LD8pg $hl, $a :: (store (s8))
+    $l = INC8r $l, implicit-def $f
+    $h = INC8r $h, implicit-def $f
+    $e = LD8gg $l
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit undef $hl, implicit undef $de, implicit undef $bc, implicit undef $hl_alt, implicit undef $de_alt, implicit undef $bc_alt
+    EXX16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $hl_alt, implicit-def $de_alt, implicit-def $bc_alt, implicit undef $hl, implicit undef $de, implicit undef $bc, implicit undef $hl_alt, implicit undef $de_alt, implicit undef $bc_alt
+    JQCC %bb.1, 0, implicit $f
+
+  bb.2:
+    liveins: $l
+    RET16 implicit-def $sps, implicit $sps, implicit $l
+...

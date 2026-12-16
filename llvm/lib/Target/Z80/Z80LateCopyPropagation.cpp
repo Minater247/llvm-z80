@@ -18,6 +18,7 @@
 #include "Z80RepeatedImmediate.h"
 #include "Z80Subtarget.h"
 #include "Z80Timing.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -442,6 +443,119 @@ static bool countCopyBytes(MachineLoop &L, MachineBasicBlock &Pre,
   return true;
 }
 
+// A loop can retain a byte in the register that uses it when the latch
+// copies it back and no exit needs the original register. An immediate
+// can stay in its register if the loop preserves it across every exchange.
+static bool carryLoopByte(MachineLoop &L, MachineBasicBlock &Pre,
+                          const Z80RegisterInfo &TRI) {
+  if (L.getNumBlocks() != 1)
+    return false;
+  auto &BB = *L.getHeader();
+  if (BB.hasAddressTaken() || BB.isEHPad() || BB.isInlineAsmBrIndirectTarget())
+    return false;
+  const auto &MRI = BB.getParent()->getRegInfo();
+  if (llvm::none_of(BB, [](const MachineInstr &MI) {
+        return MI.getOpcode() == Z80::EXX16;
+      }))
+    return false;
+  auto Alternate = Z80RegisterInfo::getExchangedByte;
+  bool Changed = false;
+  SmallSet<MCRegister, 6> Seen;
+  for (auto &Load : make_early_inc_range(BB)) {
+    bool Copy = Load.getOpcode() == Z80::LD8gg;
+    if ((!Copy && Load.getOpcode() != Z80::LD8ri) || Load.isBundled() ||
+        Load.getNumOperands() != 2 || Load.getFlag(MachineInstr::FrameSetup) ||
+        Load.getFlag(MachineInstr::FrameDestroy))
+      continue;
+    MCRegister Dst = Load.getOperand(0).getReg();
+    if ((!Copy && !Load.getOperand(1).isImm()) || MRI.isReserved(Dst) ||
+        !Alternate(Dst) || !Seen.insert(Dst).second || followsEnable(BB, Load))
+      continue;
+    MCRegister Src;
+    if (Copy) {
+      Src = Load.getOperand(1).getReg();
+      if (MRI.isReserved(Src) || !Alternate(Src) || Src == Dst ||
+          Load.getOperand(1).isUndef())
+        continue;
+    }
+    bool Swapped = false, Found = false;
+    MachineInstr *Save = nullptr;
+    SmallVector<MachineInstr *, 4> Exchanges;
+    auto Legal = [&](MachineInstr &MI) {
+      if (MI.isDebugInstr() || emptyBarrier(MI))
+        return true;
+      if (MI.isCall() || MI.isReturn() || MI.isInlineAsm() || MI.isBundled())
+        return false;
+      if (MI.getOpcode() == Z80::EXX16) {
+        if (Copy) {
+          MCRegister S = Swapped ? Alternate(Src) : Src;
+          for (const auto &MO : MI.all_uses())
+            if (MO.readsReg() && MO.getReg() != S &&
+                TRI.regsOverlap(MO.getReg(), S))
+              return false;
+        }
+        Exchanges.push_back(&MI);
+        Swapped = !Swapped;
+        return true;
+      }
+      if (&MI == &Load) {
+        Found = true;
+        return !Swapped;
+      }
+      if (Copy && Found && !Swapped && !Save && MI.getOpcode() == Z80::LD8gg &&
+          MI.getNumOperands() == 2 && MI.getOperand(0).getReg() == Src &&
+          MI.getOperand(1).getReg() == Dst && !MI.getOperand(1).isUndef()) {
+        Save = &MI;
+        return Load.getNextNode() != &MI && !followsEnable(BB, MI) &&
+               !MI.getFlag(MachineInstr::FrameSetup) &&
+               !MI.getFlag(MachineInstr::FrameDestroy);
+      }
+      if (MI.isTerminator() && (Swapped || !Found || (Copy && !Save)))
+        return false;
+      MCRegister D = Swapped ? Alternate(Dst) : Dst;
+      if ((!Found && MI.readsRegister(D, &TRI)) ||
+          ((!Found || !Copy || Save) && MI.modifiesRegister(D, &TRI)))
+        return false;
+      if (!Copy)
+        return true;
+      MCRegister S = Swapped ? Alternate(Src) : Src;
+      return !MI.readsRegister(S, &TRI) && !MI.modifiesRegister(S, &TRI);
+    };
+    if (!llvm::all_of(BB, Legal) || Swapped || (Copy && !Save))
+      continue;
+    if (Copy && llvm::any_of(BB.successors(), [&](MachineBasicBlock *Succ) {
+          return Succ != &BB && llvm::any_of(Succ->liveins(), [&](auto LI) {
+                   return TRI.regsOverlap(LI.PhysReg, Src);
+                 });
+        }))
+      continue;
+    if (Save) {
+      if (llvm::any_of(BB.liveins(), [&](auto LI) {
+            return LI.PhysReg != Src && TRI.regsOverlap(LI.PhysReg, Src);
+          }))
+        continue;
+      Save->eraseFromParent();
+      BB.removeLiveIn(Src);
+    }
+    Pre.splice(Pre.getFirstTerminator(), &BB, Load);
+    Load.getOperand(0).setIsDead(false);
+    keepLive(L, Dst, TRI);
+    for (auto *MI : Exchanges) {
+      MCRegister R = Swapped ? Alternate(Dst) : Dst;
+      if (Copy) {
+        MCRegister S = Swapped ? Alternate(Src) : Src;
+        for (auto &MO : MI->all_uses())
+          if (MO.getReg() == S)
+            MO.setIsUndef(true);
+      }
+      TRI.addExchangeUse(*MI, R);
+      Swapped = !Swapped;
+    }
+    Changed = true;
+  }
+  return Changed;
+}
+
 static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
                                const MachineModuleInfo &MMI,
                                const Z80InstrInfo &TII,
@@ -475,6 +589,8 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
       Changed = true;
       continue;
     }
+    if (MF.getSubtarget<Z80Subtarget>().useAlternateRegs())
+      Changed |= carryLoopByte(*L, *Pre, TRI);
     Changed |= cacheLoopImmediate(*L, *Pre, TRI, TII, Mask);
     if (!MF.getSubtarget<Z80Subtarget>().useAlternateRegs())
       continue;
