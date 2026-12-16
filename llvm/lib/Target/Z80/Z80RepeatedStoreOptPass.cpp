@@ -50,22 +50,24 @@ void llvm::initializeZ80RepeatedStoreOptPass(PassRegistry &Registry) {
   initializeZ80RepeatedStoreOptPassPass(Registry);
 }
 
-static bool shareLoopImmediate(MachineBasicBlock &BB, MachineRegisterInfo &MRI,
-                               const TargetInstrInfo &TII,
-                               const TargetRegisterInfo &TRI) {
-  if (BB.pred_size() != 2 || !BB.isSuccessor(&BB) || BB.isEntryBlock() ||
-      BB.hasAddressTaken() || BB.isEHPad() || BB.isInlineAsmBrIndirectTarget())
-    return false;
-  auto *Pre = *BB.pred_begin();
-  if (Pre == &BB)
-    Pre = *std::next(BB.pred_begin());
-  if (Pre->succ_size() != 1)
-    return false;
+static bool shareImmediate(MachineBasicBlock &BB, MachineRegisterInfo &MRI,
+                           const TargetInstrInfo &TII,
+                           const TargetRegisterInfo &TRI) {
+  MachineBasicBlock *Pre = nullptr;
+  if (BB.pred_size() == 2 && BB.isSuccessor(&BB) && !BB.isEntryBlock() &&
+      !BB.hasAddressTaken() && !BB.isEHPad() &&
+      !BB.isInlineAsmBrIndirectTarget()) {
+    Pre = *BB.pred_begin();
+    if (Pre == &BB)
+      Pre = *std::next(BB.pred_begin());
+    if (Pre->succ_size() != 1)
+      Pre = nullptr;
+  }
   auto Uses = Z80::repeatedImmediate(BB);
   if (Uses.empty())
     return false;
 
-  // Allocation can move a value carried through the loop to an index
+  // Allocation can move a value live across these operations to an index
   // register. A fixed physical use cannot be displaced this way.
   LiveRegUnits Live(TRI);
   Live.addLiveOuts(BB);
@@ -84,7 +86,10 @@ static bool shareLoopImmediate(MachineBasicBlock &BB, MachineRegisterInfo &MRI,
   }
 
   Register K = MRI.createVirtualRegister(&Z80::G8RegClass);
-  BuildMI(*Pre, Pre->getFirstTerminator(), DebugLoc(), TII.get(Z80::LD8ri), K)
+  BuildMI(Pre ? *Pre : BB,
+          Pre ? Pre->getFirstTerminator()
+              : MachineBasicBlock::iterator(Uses.front()),
+          DebugLoc(), TII.get(Z80::LD8ri), K)
       .add(Uses.front()->getOperand(0));
   Z80::useRegisterOperand(Uses, K, TII);
   return true;
@@ -99,7 +104,7 @@ bool Z80RepeatedStoreOptPass::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   for (auto &MBB : MF) {
     if (MF.getSubtarget<Z80Subtarget>().getTuneCPU() == "z80")
-      Changed |= shareLoopImmediate(MBB, MRI, TII, TRI);
+      Changed |= shareImmediate(MBB, MRI, TII, TRI);
     SmallPtrSet<const MachineInstr *, 8> NeedsImmediate;
     if (llvm::count_if(MBB, [](const MachineInstr &MI) {
           return MI.getOpcode() == Z80::LD8pi;

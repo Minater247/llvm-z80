@@ -5,6 +5,7 @@
   define void @share() noreturn { unreachable }
   define void @live_exit() noreturn { unreachable }
   define void @two_uses() noreturn { unreachable }
+  define void @unrolled() { ret void }
 ...
 ---
 name: share
@@ -80,4 +81,20 @@ body: |
     JQCC %bb.1, 1, implicit $f
   bb.2:
     JQ %bb.2
+...
+---
+name: unrolled
+tracksRegLiveness: true
+# EARLY-LABEL: name: unrolled
+# EARLY: %[[BYTE:[0-9]+]]:g8 = LD8ri 40
+# EARLY-NEXT: XOR8ar %[[BYTE]]
+# EARLY-NEXT: SUB8ar %[[BYTE]]
+# EARLY-NEXT: CP8ar %[[BYTE]]
+body: |
+  bb.0:
+    liveins: $a
+    XOR8ai 40, implicit-def $a, implicit-def $f, implicit $a
+    SUB8ai 40, implicit-def $a, implicit-def $f, implicit $a
+    CP8ai 40, implicit-def $f, implicit $a
+    RET16 implicit-def $sps, implicit $sps
 ...
