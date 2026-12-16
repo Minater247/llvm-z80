@@ -1,0 +1,27 @@
+# RUN: llc -run-pass=z80-early-incremental-loading -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @two_copies() { ret void }
+...
+---
+name: two_copies
+legalized: true
+tracksRegLiveness: true
+# CHECK-LABEL: name: two_copies
+# CHECK: LDIR16
+# CHECK-NEXT: %[[SNAP:[0-9]+]]:_(p0) = COPY $de
+# CHECK-NEXT: {{.*}} = COPY $de
+# CHECK: {{.*}} = COPY %[[SNAP]]
+body: |
+  bb.0:
+    liveins: $de, $hl
+    %0:_(p0) = COPY $de
+    %1:_(s16) = G_CONSTANT i16 7
+    $de = COPY %0
+    $bc = COPY %1
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s56)), (store (s56))
+    %2:_(p0) = COPY $de
+    %3:_(p0) = G_PTR_ADD %0, %1
+    $hl = COPY %3
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...

@@ -69,9 +69,10 @@ namespace llvm {
         MachineIRBuilder MIB(*std::next(lastDef->getIterator()));
         auto *MRI = MIB.getMRI();
         virtualCopy = MRI->createGenericVirtualRegister(LLT::pointer(0, 16));
+        // The snapshot precedes existing uses of the physical result, so it
+        // cannot claim the last use.
         MachineInstr *COPY = MIB.buildCopy(virtualCopy, reg);
         clearLastDeadOrKill();
-        COPY->getOperand(1).setIsKill(true);
         use(*COPY);
         LLVM_DEBUG(dbgs() << "Z80Tracker: built virtual copy: "; COPY->dump());
         return virtualCopy;
