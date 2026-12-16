@@ -648,6 +648,71 @@ static bool foldLoopCounter(MachineLoop &L, MachineBasicBlock &Pre,
   return false;
 }
 
+// A busy wait can absorb the cost of setting up the next loop. Only move
+// register assignments that leave the call's inputs and results intact.
+static bool prepareBeforePoll(MachineBasicBlock &Pre,
+                              const MachineModuleInfo &MMI,
+                              const Z80RegisterInfo &TRI) {
+  auto End = Pre.getFirstTerminator();
+  auto It = End;
+  while (It != Pre.begin()) {
+    auto &MI = *std::prev(It);
+    if (MI.getOpcode() != Z80::LD8ri && MI.getOpcode() != Z80::LD8gg &&
+        MI.getOpcode() != Z80::ALT_LOAD8)
+      break;
+    if (MI.isBundled() || MI.getNumOperands() != 2 || MI.getPreInstrSymbol() ||
+        MI.getPostInstrSymbol() || MI.getFlag(MachineInstr::FrameSetup) ||
+        MI.getFlag(MachineInstr::FrameDestroy))
+      break;
+    --It;
+  }
+  if (It == End || It == Pre.begin())
+    return false;
+  auto Call = std::prev(It);
+  if (Call->getOpcode() != Z80::CALL16 || !Call->getOperand(0).isGlobal() ||
+      Call->isBundled() || Call->getPreInstrSymbol() ||
+      Call->getPostInstrSymbol() || Call->getOperand(0).getOffset() ||
+      followsEnable(Pre, Call))
+    return false;
+  auto *F = dyn_cast<Function>(Call->getOperand(0).getGlobal());
+  auto *Body = F ? MMI.getMachineFunction(*F) : nullptr;
+  if (!Body || Body->empty() || Body->front().succ_size() != 1)
+    return false;
+  auto *Poll = *Body->front().succ_begin();
+  if (!Poll->isSuccessor(Poll) || Poll->succ_size() != 2 ||
+      llvm::any_of(*Poll,
+                   [](const MachineInstr &MI) {
+                     return MI.mayStore() || MI.isCall() ||
+                            MI.hasUnmodeledSideEffects();
+                   }) ||
+      !llvm::any_of(*Poll, [](const MachineInstr &MI) {
+        return MI.mayLoad() && MI.hasOneMemOperand() &&
+               (*MI.memoperands_begin())->isVolatile();
+      }))
+    return false;
+  for (auto &MI : make_range(It, End)) {
+    MCRegister D = MI.getOperand(0).getReg();
+    if (Pre.getParent()->getRegInfo().isReserved(D) ||
+        !preservesByte(*Call, D, TRI) || Call->readsRegister(D, &TRI))
+      return false;
+    auto &Src = MI.getOperand(1);
+    // Other alternate transfers may use the stack to save a scratch pair.
+    if (MI.getOpcode() == Z80::ALT_LOAD8 &&
+        (Src.getReg() != Z80::A_ALT || D == Z80::A))
+      return false;
+    if (Src.isReg() &&
+        (Src.isUndef() || !preservesByte(*Call, Src.getReg(), TRI)))
+      return false;
+  }
+  for (auto &MI : make_range(It, End)) {
+    auto &Src = MI.getOperand(1);
+    if (Src.isReg() && Call->readsRegister(Src.getReg(), &TRI))
+      Src.setIsKill(false);
+  }
+  Pre.splice(Call, &Pre, It, End);
+  return true;
+}
+
 static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
                                const MachineModuleInfo &MMI,
                                const Z80InstrInfo &TII,
@@ -657,6 +722,8 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
         return llvm::any_of(BB, [&](const MachineInstr &MI) {
           return MI.getOpcode() == Z80::EXX16 ||
                  MI.getOpcode() == Z80::LDIR16 ||
+                 (MI.getOpcode() == Z80::CALL16 && BB.succ_size() == 1 &&
+                  (*BB.succ_begin())->pred_size() > 1) ||
                  (BB.pred_size() > 1 && (MI.getOpcode() == Z80::LD8ri ||
                                          MI.getOpcode() == Z80::OR8aa ||
                                          Z80::registerALU(MI.getOpcode())));
@@ -679,6 +746,7 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
         followsEnable(*Pre, At))
       continue;
     Changed |= foldLoopCounter(*L, *Pre, TRI);
+    Changed |= prepareBeforePoll(*Pre, MMI, TRI);
     if (countCopyBytes(*L, *Pre, MMI, TRI, TII)) {
       Changed = true;
       continue;
