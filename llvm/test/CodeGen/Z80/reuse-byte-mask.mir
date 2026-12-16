@@ -1,0 +1,33 @@
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: sed 's/disjoint OR8ai/OR8ai/g' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+# RUN: sed 's/\$l = INC8r \$l/$b = INC8r $b/' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+--- |
+  target triple = "z80"
+  define void @mask() { ret void }
+...
+---
+name: mask
+tracksRegLiveness: true
+# CHECK-LABEL: name: mask
+# CHECK: disjoint OR8ai 24
+# CHECK: LD8pg $hl, $d
+# CHECK-NEXT: XOR8ai 48
+# CHECK-NEXT: LD8pa $hl, $a
+# KEEP-LABEL: name: mask
+# KEEP: $a = LD8gg $b
+# KEEP-NEXT: {{.*}}OR8ai 40
+body: |
+  bb.0:
+    liveins: $a, $hl, $d
+    $b = LD8gg $a
+    disjoint OR8ai 24, implicit-def $a, implicit-def $f, implicit $a
+    LD8pa $hl, $a :: (volatile store (s8))
+    $l = INC8r $l, implicit-def $f
+    LD8pg $hl, $d :: (volatile store (s8))
+    $a = LD8gg $b
+    disjoint OR8ai 40, implicit-def $a, implicit-def $f, implicit $a
+    LD8pa $hl, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps, implicit $f
+...

@@ -603,6 +603,51 @@ static bool forwardStore(MachineInstr &Copy, const Z80RegisterInfo &TRI,
   return true;
 }
 
+static bool isXorMask(const MachineInstr &MI) {
+  return (MI.getOpcode() == Z80::XOR8ai ||
+          (MI.getOpcode() == Z80::OR8ai &&
+           MI.getFlag(MachineInstr::Disjoint))) &&
+         MI.getOperand(0).isImm() && !MI.isBundled();
+}
+
+// For disjoint ORs the source bits under each mask are zero. Toggling
+// the differing bits gives the second result and the same logical flags.
+static bool reuseMaskedByte(MachineInstr &Copy, const Z80RegisterInfo &TRI,
+                            const Z80InstrInfo &TII) {
+  auto *Next = Copy.getNextNode();
+  if (Copy.getOperand(0).getReg() != Z80::A || !Next || !isXorMask(*Next) ||
+      Copy.getNumOperands() != 2 || Copy.getPreInstrSymbol() ||
+      Copy.getPostInstrSymbol() || Copy.getFlag(MachineInstr::FrameSetup) ||
+      Copy.getFlag(MachineInstr::FrameDestroy))
+    return false;
+  Register Src = Copy.getOperand(1).getReg();
+  if (Src == Z80::A)
+    return false;
+  unsigned Limit = 16;
+  for (auto *I = Copy.getPrevNode(); I && Limit--; I = I->getPrevNode()) {
+    if (I->isBundled() || I->isCall() || I->isInlineAsm() ||
+        I->getOpcode() == Z80::EXX16 || I->getOpcode() == Z80::EXAF ||
+        I->modifiesRegister(Src, &TRI))
+      return false;
+    if (!I->modifiesRegister(Z80::A, &TRI))
+      continue;
+    auto *Save = I->getPrevNode();
+    if (!isXorMask(*I) || !Save || Save->isBundled() ||
+        Save->getOpcode() != Z80::LD8gg || Save->getNumOperands() != 2 ||
+        Save->getOperand(0).getReg() != Src ||
+        Save->getOperand(1).getReg() != Z80::A ||
+        Save->getOperand(1).isUndef() ||
+        followsEnable(*Copy.getParent(), MachineBasicBlock::iterator(&Copy)))
+      return false;
+    Next->setDesc(TII.get(Z80::XOR8ai));
+    Next->clearFlag(MachineInstr::Disjoint);
+    Next->getOperand(0).setImm(
+        int8_t(I->getOperand(0).getImm() ^ Next->getOperand(0).getImm()));
+    return true;
+  }
+  return false;
+}
+
 bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   const auto &TRI = *ST.getRegisterInfo();
@@ -681,7 +726,7 @@ bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
           if (Dst != std::size(Regs) && Src != std::size(Regs) &&
               !MI.getOperand(1).isUndef()) {
             if (Opc == Z80::LD8gg && ST.is16Bit() &&
-                forwardStore(MI, TRI, TII)) {
+                (forwardStore(MI, TRI, TII) || reuseMaskedByte(MI, TRI, TII))) {
               MI.eraseFromParent();
               BlockChanged = true;
               ++NumRedundantMoves;
