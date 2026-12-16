@@ -1,0 +1,56 @@
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: sed 's/LD8ri 5/LD8ri 0/' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+# RUN: sed 's/csr_z80_allregs, implicit $sps/csr_z80_allregs, implicit $sps, implicit-def $bc/' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+# RUN: sed 's/liveins: \$hl$/liveins: $hl, $f/;s/implicit \$sps, implicit \$hl$/implicit $sps, implicit $hl, implicit $f/' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+# RUN: sed 's/@copy() {/@copy() minsize optsize {/' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+# RUN: sed 's/load (s64)/volatile load (s64)/' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+# RUN: sed 's/liveins: \$hl$/liveins: $hl, $iyl/;s/implicit \$sps, implicit \$hl$/implicit $sps, implicit $hl, implicit $iyl/' %s > %t.mir
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=KEEP
+--- |
+  target triple = "z80"
+  declare void @visit()
+  define void @copy() { ret void }
+...
+---
+name: copy
+tracksRegLiveness: true
+# CHECK-LABEL: name: copy
+# CHECK: $bc = LD16ri 40
+# CHECK: bb.1:
+# CHECK: CALL16 @visit
+# CHECK-NEXT: $a = LD8gg $b
+# CHECK-NEXT: OR8ar $c
+# CHECK-NEXT: JQCC %bb.3, 1
+# CHECK: bb.2:
+# CHECK-COUNT-8: LDI16
+# CHECK-NEXT: JQ %bb.1
+# KEEP-LABEL: name: copy
+# KEEP: $iyl = LD8ri
+# KEEP: $bc = LD16ri 8
+# KEEP-NEXT: LDIR16
+# KEEP-NEXT: $iyl = DEC8r
+body: |
+  bb.0:
+    liveins: $hl, $de
+    $iyl = LD8ri 5
+  bb.1:
+    liveins: $de, $hl, $iyl
+    CALL16 @visit, csr_z80_allregs, implicit $sps
+    $a = LD8yy $iyl
+    OR8aa implicit-def $f, implicit $a
+    JQCC %bb.3, 1, implicit $f
+  bb.2:
+    liveins: $de, $hl, $iyl
+    $bc = LD16ri 8
+    LDIR16 implicit-def $hl, implicit-def $de, implicit-def $bc, implicit-def $f, implicit $hl, implicit $de, implicit $bc :: (load (s64)), (store (s64))
+    $iyl = DEC8r $iyl, implicit-def $f
+    JQ %bb.1
+  bb.3:
+    liveins: $hl
+    RET16 implicit-def $sps, implicit $sps, implicit $hl
+...

@@ -17,11 +17,13 @@
 #include "Z80InstrInfo.h"
 #include "Z80RepeatedImmediate.h"
 #include "Z80Subtarget.h"
+#include "Z80Timing.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterUsageInfo.h"
 #include "llvm/Support/MathExtras.h"
@@ -296,13 +298,154 @@ static bool cacheLoopImmediate(MachineLoop &L, MachineBasicBlock &Pre,
   return false;
 }
 
+static bool hasTimedWork(const MachineBasicBlock &BB,
+                         const MachineModuleInfo &MMI) {
+  for (auto &MI : BB) {
+    if (MI.getOpcode() == TargetOpcode::CYCLE_AT)
+      return true;
+    if (MI.getOpcode() != Z80::CALL16 || !MI.getOperand(0).isGlobal())
+      continue;
+    auto *F = dyn_cast<Function>(MI.getOperand(0).getGlobal());
+    auto *Body = F ? MMI.getMachineFunction(*F) : nullptr;
+    if (Body && Body->size() == 1 &&
+        llvm::any_of(Body->front(), [](const MachineInstr &I) {
+          return I.getOpcode() == TargetOpcode::CYCLE_AT;
+        }))
+      return true;
+  }
+  return false;
+}
+
+// LDI advances both pointers and decrements BC. Counting bytes across the
+// loop lets the header test BC even when work before the test clobbers F.
+static bool countCopyBytes(MachineLoop &L, MachineBasicBlock &Pre,
+                           const MachineModuleInfo &MMI,
+                           const Z80RegisterInfo &TRI,
+                           const Z80InstrInfo &TII) {
+  auto *Header = L.getHeader();
+  auto *Latch = L.getLoopLatch();
+  if (L.getNumBlocks() != 2 || !Latch || Latch->size() != 4 ||
+      Header->succ_size() != 2 || !Header->isLayoutSuccessor(Latch) ||
+      Latch->pred_size() != 1 || Latch->succ_size() != 1 ||
+      Header->size() < 3 || Latch->hasAddressTaken() ||
+      Header->hasAddressTaken())
+    return false;
+
+  auto Unsafe = [](const MachineInstr &MI) {
+    return MI.isBundled() || MI.getPreInstrSymbol() ||
+           MI.getPostInstrSymbol() || MI.getFlag(MachineInstr::FrameSetup) ||
+           MI.getFlag(MachineInstr::FrameDestroy);
+  };
+  if (llvm::any_of(*Latch, Unsafe) || llvm::any_of(*Header, Unsafe))
+    return false;
+
+  auto I = Latch->begin();
+  auto &Load = *I++, &Copy = *I++, &Dec = *I++;
+  if (Load.getOpcode() != Z80::LD16ri ||
+      Load.getOperand(0).getReg() != Z80::BC || !Load.getOperand(1).isImm() ||
+      Copy.getOpcode() != Z80::LDIR16 || Dec.getOpcode() != Z80::DEC8r ||
+      I->getOpcode() != Z80::JQ || Copy.hasOrderedMemoryRef() ||
+      Load.getNumOperands() != 2 || Copy.getNumOperands() != 7 ||
+      Dec.getNumOperands() != 3)
+    return false;
+  MCRegister Counter = Dec.getOperand(0).getReg();
+  if (Copy.modifiesRegister(Counter, &TRI) || Counter == Z80::A ||
+      !Header->isLiveIn(Counter) || !Latch->isLiveIn(Counter))
+    return false;
+  auto J = Header->end();
+  auto &Branch = *--J, &Test = *--J, &Move = *--J;
+  if (Branch.getOpcode() != Z80::JQCC ||
+      Branch.getOperand(1).getImm() != Z80::COND_Z ||
+      Branch.getOperand(0).getMBB() == Latch ||
+      Test.getOpcode() != Z80::OR8aa || Test.getNumOperands() != 2 ||
+      (Move.getOpcode() != Z80::LD8gg && Move.getOpcode() != Z80::LD8yy) ||
+      Move.getNumOperands() != 2 || Move.getOperand(0).getReg() != Z80::A ||
+      Move.getOperand(1).getReg() != Counter)
+    return false;
+
+  auto *Exit = Branch.getOperand(0).getMBB();
+  // The new zero test produces the same branch decision, but the other
+  // flags and the byte in A can differ on both paths.
+  for (auto *BB : {Header, Exit})
+    for (auto LI : BB->liveins())
+      if (TRI.regsOverlap(LI.PhysReg, Z80::F) ||
+          TRI.regsOverlap(LI.PhysReg, Z80::A) ||
+          TRI.regsOverlap(LI.PhysReg, Z80::BC) ||
+          (BB == Exit && TRI.regsOverlap(LI.PhysReg, Counter)))
+        return false;
+  for (auto &MI : make_range(Header->begin(), J))
+    if (MI.isTerminator() || MI.isInlineAsm() || MI.getOpcode() == Z80::EXX16 ||
+        (MI.isCall() &&
+         !llvm::any_of(MI.operands(),
+                       [](auto &MO) { return MO.isRegMask(); })) ||
+        MI.readsRegister(Counter, &TRI) || MI.modifiesRegister(Counter, &TRI) ||
+        MI.readsRegister(Z80::BC, &TRI) || MI.modifiesRegister(Z80::BC, &TRI))
+      return false;
+
+  MachineInstr *Init = nullptr;
+  for (auto &MI : reverse(Pre)) {
+    if (MI.getOpcode() == Z80::LD8ri && MI.getOperand(0).getReg() == Counter &&
+        MI.getOperand(1).isImm() && MI.getNumOperands() == 2 && !Unsafe(MI)) {
+      Init = &MI;
+      break;
+    }
+    if (Unsafe(MI) || MI.isInlineAsm() || MI.isCall() ||
+        MI.getOpcode() == Z80::EI || MI.getOpcode() == Z80::DI ||
+        MI.getOpcode() == TargetOpcode::CYCLE_AT ||
+        MI.getOpcode() == TargetOpcode::CYCLE_LABEL ||
+        MI.readsRegister(Counter, &TRI) || MI.modifiesRegister(Counter, &TRI))
+      return false;
+  }
+  if (!Init || followsEnable(Pre, MachineBasicBlock::iterator(Init)))
+    return false;
+
+  auto &MF = *Header->getParent();
+  unsigned Trips = uint8_t(Init->getOperand(1).getImm());
+  uint64_t Bytes = Load.getOperand(1).getImm();
+  if (Trips < 2 || !Bytes || Bytes > 16 || MF.getFunction().hasOptNone())
+    return false;
+  // The LD BC moves out of the loop. Each LDI occupies two bytes, and
+  // the test becomes LD A,B followed by OR C.
+  unsigned OldSize =
+      TII.getInstSizeInBytes(*Init) + TII.getInstSizeInBytes(Dec) +
+      TII.getInstSizeInBytes(Move) + TII.getInstSizeInBytes(Test) +
+      TII.getInstSizeInBytes(Copy);
+  unsigned NewSize = 2 * Bytes + 2;
+  if (NewSize > OldSize && MF.getFunction().hasOptSize() &&
+      !hasTimedWork(*Header, MMI))
+    return false;
+  Z80::Timing Time(MF.getSubtarget<Z80Subtarget>());
+  if (!Time.available() || Time.repeat(Bytes) + Time.loadPairImmediate() <=
+                               Bytes * Time.cycles(Z80::LDI16))
+    return false;
+
+  BuildMI(Pre, Pre.getFirstTerminator(), Init->getDebugLoc(),
+          TII.get(Z80::LD16ri), Z80::BC)
+      .addImm(Trips * Bytes);
+  BuildMI(*Header, J, Move.getDebugLoc(), TII.get(Z80::LD8gg), Z80::A)
+      .addReg(Z80::B);
+  BuildMI(*Header, J, Test.getDebugLoc(), TII.get(Z80::OR8ar)).addReg(Z80::C);
+  for (unsigned N = 0; N < Bytes; ++N)
+    BuildMI(*Latch, Copy, Copy.getDebugLoc(), TII.get(Z80::LDI16))
+        .cloneMemRefs(Copy);
+  for (auto *MI : {Init, &Move, &Test, &Load, &Copy, &Dec})
+    MI->eraseFromParent();
+  for (auto *BB : {Header, Latch}) {
+    BB->removeLiveIn(Counter);
+    BB->addLiveIn(Z80::BC);
+  }
+  return true;
+}
+
 static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
+                               const MachineModuleInfo &MMI,
                                const Z80InstrInfo &TII,
                                PhysicalRegisterUsageInfoWrapperLegacy *Usage) {
   if (!MF.getRegInfo().tracksLiveness() || MF.size() < 3 ||
       !llvm::any_of(MF, [](const MachineBasicBlock &BB) {
         return llvm::any_of(BB, [&](const MachineInstr &MI) {
           return MI.getOpcode() == Z80::EXX16 ||
+                 MI.getOpcode() == Z80::LDIR16 ||
                  (BB.pred_size() > 1 && (MI.getOpcode() == Z80::LD8ri ||
                                          Z80::registerALU(MI.getOpcode())));
         });
@@ -323,6 +466,10 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
     if ((At != Pre->end() && At->getOpcode() != Z80::JQ) ||
         followsEnable(*Pre, At))
       continue;
+    if (countCopyBytes(*L, *Pre, MMI, TRI, TII)) {
+      Changed = true;
+      continue;
+    }
     Changed |= cacheLoopImmediate(*L, *Pre, TRI, TII, Mask);
     if (!MF.getSubtarget<Z80Subtarget>().useAlternateRegs())
       continue;
@@ -621,7 +768,7 @@ bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
   }
   if (ST.is16Bit() && !ST.hasEZ80Ops())
     Changed |= hoistLoopConstants(
-        MF, TRI, TII,
+        MF, TRI, getAnalysis<MachineModuleInfoWrapperPass>().getMMI(), TII,
         getAnalysisIfAvailable<PhysicalRegisterUsageInfoWrapperLegacy>());
   return Changed;
 }
