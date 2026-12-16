@@ -1,0 +1,23 @@
+# RUN: llc -run-pass=none -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @pulse() { ret void }
+  !refs = !{!0}
+  !0 = distinct !{!"pulse"}
+...
+---
+name: pulse
+tracksRegLiveness: true
+# CHECK: CYCLE_LABEL ![[ID:[0-9]+]], 1
+# CHECK-NEXT: LD8ma 512
+# CHECK-NEXT: CYCLE_AT ![[ID]], 13, 1
+# CHECK-NEXT: LD8ma 513
+body: |
+  bb.0:
+    liveins: $a
+    CYCLE_LABEL !0, 1
+    LD8ma 512, implicit $a :: (volatile store (s8))
+    CYCLE_AT !0, 13, 1
+    LD8ma 513, implicit $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...

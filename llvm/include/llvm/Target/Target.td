@@ -1587,6 +1587,12 @@ def MEMBARRIER : StandardPseudoInstruction {
   let Size = 0;
   let isMeta = true;
 }
+let OutOperandList = (outs), InOperandList = (ins variable_ops),
+    AsmString = "", hasSideEffects = true, isNotDuplicable = true,
+    mayLoad = true, mayStore = true, Size = 0 in {
+  def CYCLE_LABEL : StandardPseudoInstruction;
+  def CYCLE_AT : StandardPseudoInstruction;
+}
 def JUMP_TABLE_DEBUG_INFO : StandardPseudoInstruction {
   let OutOperandList = (outs);
   let InOperandList = (ins i64imm:$jti);

@@ -241,6 +241,10 @@ HANDLE_TARGET_OPCODE(FAKE_USE)
 // barrier, but does not correspond to any generated instruction.
 HANDLE_TARGET_OPCODE(MEMBARRIER)
 
+/// Record a cycle reference or an absolute timing constraint at this point.
+HANDLE_TARGET_OPCODE(CYCLE_LABEL)
+HANDLE_TARGET_OPCODE(CYCLE_AT)
+
 // Provides information about what jump table the following indirect branch is
 // using.
 HANDLE_TARGET_OPCODE(JUMP_TABLE_DEBUG_INFO)
