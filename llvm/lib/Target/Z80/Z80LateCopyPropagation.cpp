@@ -132,14 +132,19 @@ static void keepLive(MachineLoop &L, MCRegister R, const Z80RegisterInfo &TRI) {
 
 static bool followsEnable(const MachineBasicBlock &BB,
                           MachineBasicBlock::const_iterator At) {
+  auto Emits = [](const MachineInstr &MI) {
+    return !MI.isMetaInstruction() && !emptyBarrier(MI) &&
+           MI.getOpcode() != TargetOpcode::CYCLE_LABEL &&
+           MI.getOpcode() != TargetOpcode::CYCLE_AT;
+  };
   while (At != BB.begin()) {
     const auto &MI = *--At;
-    if (!MI.isDebugInstr() && !emptyBarrier(MI))
+    if (Emits(MI))
       return MI.getOpcode() == Z80::EI;
   }
-  return llvm::any_of(BB.predecessors(), [](const MachineBasicBlock *Pred) {
+  return llvm::any_of(BB.predecessors(), [&](const MachineBasicBlock *Pred) {
     for (auto &MI : reverse(*Pred))
-      if (!MI.isDebugInstr() && !emptyBarrier(MI))
+      if (Emits(MI))
         return MI.getOpcode() == Z80::EI;
     return true;
   });
@@ -561,6 +566,43 @@ static bool reuseIncomingByte(MachineBasicBlock &MBB,
   return false;
 }
 
+// HL can store a general byte directly. A pointer update may separate
+// the copy into A from the store, provided it preserves the source byte.
+static bool forwardStore(MachineInstr &Copy, const Z80RegisterInfo &TRI,
+                         const Z80InstrInfo &TII) {
+  if (Copy.getNumOperands() != 2 || Copy.getOperand(0).getReg() != Z80::A ||
+      Copy.getOperand(1).isUndef() || Copy.getFlag(MachineInstr::FrameSetup) ||
+      Copy.getFlag(MachineInstr::FrameDestroy) || Copy.getPreInstrSymbol() ||
+      Copy.getPostInstrSymbol())
+    return false;
+  auto *Store = Copy.getNextNode();
+  Register Src = Copy.getOperand(1).getReg();
+  if (Store &&
+      (Store->getOpcode() == Z80::INC8r || Store->getOpcode() == Z80::DEC8r ||
+       Store->getOpcode() == Z80::INC16r ||
+       Store->getOpcode() == Z80::DEC16r)) {
+    if (Store->isBundled() || Store->modifiesRegister(Src, &TRI) ||
+        Store->readsRegister(Z80::A, &TRI) ||
+        Store->modifiesRegister(Z80::A, &TRI))
+      return false;
+    Store = Store->getNextNode();
+  }
+  if (!Store || Store->isBundled() || Store->getOpcode() != Z80::LD8pa ||
+      Store->getOperand(0).getReg() != Z80::HL ||
+      Store->getNumOperands() != 2 || Store->getOperand(1).isUndef())
+    return false;
+  auto &BB = *Copy.getParent();
+  if (!BB.getParent()->getRegInfo().tracksLiveness() ||
+      followsEnable(BB, MachineBasicBlock::iterator(&Copy)) ||
+      BB.computeRegisterLiveness(
+          &TRI, Z80::A, std::next(MachineBasicBlock::iterator(Store))) !=
+          MachineBasicBlock::LQR_Dead)
+    return false;
+  Store->setDesc(TII.get(Z80::LD8pg));
+  Store->getOperand(1).setReg(Src);
+  return true;
+}
+
 bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
   const auto &ST = MF.getSubtarget<Z80Subtarget>();
   const auto &TRI = *ST.getRegisterInfo();
@@ -638,9 +680,14 @@ bool Z80LateCopyPropagation::runOnMachineFunction(MachineFunction &MF) {
           unsigned Src = Index(MI.getOperand(1).getReg());
           if (Dst != std::size(Regs) && Src != std::size(Regs) &&
               !MI.getOperand(1).isUndef()) {
-            if (Values[Dst] == Values[Src] &&
-                !MI.getFlag(MachineInstr::FrameSetup) &&
-                !MI.getFlag(MachineInstr::FrameDestroy)) {
+            if (Opc == Z80::LD8gg && ST.is16Bit() &&
+                forwardStore(MI, TRI, TII)) {
+              MI.eraseFromParent();
+              BlockChanged = true;
+              ++NumRedundantMoves;
+            } else if (Values[Dst] == Values[Src] &&
+                       !MI.getFlag(MachineInstr::FrameSetup) &&
+                       !MI.getFlag(MachineInstr::FrameDestroy)) {
               MI.eraseFromParent();
               BlockChanged = true;
               ++NumRedundantMoves;

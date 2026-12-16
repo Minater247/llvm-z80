@@ -1,0 +1,89 @@
+# RUN: llc -run-pass=z80-late-copy -verify-machineinstrs %s -o - | FileCheck %s
+--- |
+  target triple = "z80"
+  define void @direct() { ret void }
+  define void @carry() { ret void }
+  define void @update_source() { ret void }
+  define void @other_pair() { ret void }
+  define void @delay() { ret void }
+  !refs = !{!0}
+  !0 = distinct !{!"start"}
+...
+---
+name: direct
+tracksRegLiveness: true
+# CHECK-LABEL: name: direct
+# CHECK-NOT: LD8gg
+# CHECK: $l = INC8r
+# CHECK-NEXT: LD8pg $hl, $e :: (volatile store (s8))
+# CHECK-NEXT: LD8pg $hl, $b :: (store (s8))
+body: |
+  bb.0:
+    liveins: $hl, $e, $b
+    $a = LD8gg $e
+    $l = INC8r $l, implicit-def $f
+    LD8pa $hl, $a :: (volatile store (s8))
+    $a = LD8gg $b
+    LD8pa $hl, $a :: (store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: carry
+tracksRegLiveness: true
+# CHECK-LABEL: name: carry
+# CHECK: $a = LD8gg $d
+# CHECK-NEXT: LD8pa $hl, $a
+body: |
+  bb.0:
+    liveins: $hl, $d
+    $a = LD8gg $d
+    LD8pa $hl, $a :: (store (s8))
+  bb.1:
+    liveins: $a
+    RET16 implicit-def $sps, implicit $sps, implicit $a
+...
+---
+name: update_source
+tracksRegLiveness: true
+# CHECK-LABEL: name: update_source
+# CHECK: $a = LD8gg $l
+# CHECK-NEXT: $hl = INC16r
+# CHECK-NEXT: LD8pa $hl, $a
+body: |
+  bb.0:
+    liveins: $hl
+    $a = LD8gg $l
+    $hl = INC16r $hl
+    LD8pa $hl, $a :: (store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: other_pair
+tracksRegLiveness: true
+# CHECK-LABEL: name: other_pair
+# CHECK: $a = LD8gg $e
+# CHECK-NEXT: LD8pa $bc, $a
+body: |
+  bb.0:
+    liveins: $bc, $e
+    $a = LD8gg $e
+    LD8pa $bc, $a :: (store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
+---
+name: delay
+tracksRegLiveness: true
+# CHECK-LABEL: name: delay
+# CHECK: EI
+# CHECK-NEXT: CYCLE_LABEL
+# CHECK-NEXT: $a = LD8gg $c
+# CHECK-NEXT: LD8pa $hl, $a
+body: |
+  bb.0:
+    liveins: $hl, $c
+    EI
+    CYCLE_LABEL !0, 0
+    $a = LD8gg $c
+    LD8pa $hl, $a :: (volatile store (s8))
+    RET16 implicit-def $sps, implicit $sps
+...
