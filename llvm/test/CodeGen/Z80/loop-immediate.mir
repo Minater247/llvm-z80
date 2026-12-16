@@ -1,3 +1,4 @@
+# RUN: llc -mcpu=z80 -run-pass=z80-repeated-store-opt -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=EARLY
 # RUN: llc -mcpu=z80 -run-pass=z80-late-copy -verify-machineinstrs %s -o - | FileCheck %s
 --- |
   target triple = "z80"
@@ -7,6 +8,12 @@
 ...
 ---
 name: share
+# EARLY-LABEL: name: share
+# EARLY: %[[K:[0-9]+]]:g8 = LD8ri 13
+# EARLY: bb.1:
+# EARLY: XOR8ar %[[K]]
+# EARLY: ADD8ar %[[K]]
+# EARLY: CP8ar %[[K]]
 tracksRegLiveness: true
 # CHECK-LABEL: name: share
 # CHECK: $c = LD8ri 13
@@ -32,6 +39,9 @@ body: |
 ...
 ---
 name: live_exit
+# EARLY-LABEL: name: live_exit
+# EARLY-NOT: LD8ri
+# EARLY: XOR8ai 13
 tracksRegLiveness: true
 # CHECK-LABEL: name: live_exit
 # CHECK-NOT: LD8ri
@@ -52,6 +62,9 @@ body: |
 ...
 ---
 name: two_uses
+# EARLY-LABEL: name: two_uses
+# EARLY-NOT: LD8ri
+# EARLY: XOR8ai 13
 tracksRegLiveness: true
 # CHECK-LABEL: name: two_uses
 # CHECK-NOT: LD8ri

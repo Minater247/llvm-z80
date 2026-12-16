@@ -15,6 +15,7 @@
 #include "MCTargetDesc/Z80MCTargetDesc.h"
 #include "Z80.h"
 #include "Z80InstrInfo.h"
+#include "Z80RepeatedImmediate.h"
 #include "Z80Subtarget.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineDominators.h"
@@ -253,29 +254,6 @@ static bool reuseLoopByte(MachineLoop &L, MachineBasicBlock &Pre,
   return Changed;
 }
 
-static unsigned registerALU(unsigned Opc) {
-  switch (Opc) {
-  default:
-    return 0;
-  case Z80::ADD8ai:
-    return Z80::ADD8ar;
-  case Z80::ADC8ai:
-    return Z80::ADC8ar;
-  case Z80::SUB8ai:
-    return Z80::SUB8ar;
-  case Z80::SBC8ai:
-    return Z80::SBC8ar;
-  case Z80::AND8ai:
-    return Z80::AND8ar;
-  case Z80::OR8ai:
-    return Z80::OR8ar;
-  case Z80::XOR8ai:
-    return Z80::XOR8ar;
-  case Z80::CP8ai:
-    return Z80::CP8ar;
-  }
-}
-
 static bool cacheLoopImmediate(MachineLoop &L, MachineBasicBlock &Pre,
                                const Z80RegisterInfo &TRI,
                                const Z80InstrInfo &TII,
@@ -286,21 +264,8 @@ static bool cacheLoopImmediate(MachineLoop &L, MachineBasicBlock &Pre,
       MF.getSubtarget<Z80Subtarget>().getTuneCPU() != "z80")
     return false;
 
-  // An immediate costs one extra byte and three extra T-states. Three uses
-  // in the header recover the two-byte, seven-T-state load on the first trip.
-  SmallDenseMap<int64_t, unsigned, 4> Counts;
-  unsigned Best = 2;
-  int64_t Value = 0;
-  for (auto &MI : *L.getHeader()) {
-    if (!registerALU(MI.getOpcode()) || !MI.getOperand(0).isImm())
-      continue;
-    int64_t K = MI.getOperand(0).getImm();
-    if (unsigned N = ++Counts[K]; N > Best) {
-      Value = K;
-      Best = N;
-    }
-  }
-  if (Best == 2)
+  auto Uses = Z80::repeatedImmediate(*L.getHeader());
+  if (Uses.empty())
     return false;
 
   for (MCRegister R : {Z80::B, Z80::C, Z80::D, Z80::E, Z80::H, Z80::L}) {
@@ -323,13 +288,8 @@ static bool cacheLoopImmediate(MachineLoop &L, MachineBasicBlock &Pre,
         }))
       continue;
     BuildMI(Pre, Pre.getFirstTerminator(), DebugLoc(), TII.get(Z80::LD8ri), R)
-        .addImm(Value);
-    for (auto &MI : *L.getHeader())
-      if (unsigned Opc = registerALU(MI.getOpcode()))
-        if (MI.getOperand(0).isImm() && MI.getOperand(0).getImm() == Value) {
-          MI.setDesc(TII.get(Opc));
-          MI.getOperand(0).ChangeToRegister(R, false);
-        }
+        .add(Uses.front()->getOperand(0));
+    Z80::useRegisterOperand(Uses, R, TII);
     keepLive(L, R, TRI);
     return true;
   }
@@ -344,7 +304,7 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
         return llvm::any_of(BB, [&](const MachineInstr &MI) {
           return MI.getOpcode() == Z80::EXX16 ||
                  (BB.pred_size() > 1 && (MI.getOpcode() == Z80::LD8ri ||
-                                         registerALU(MI.getOpcode())));
+                                         Z80::registerALU(MI.getOpcode())));
         });
       }))
     return false;
