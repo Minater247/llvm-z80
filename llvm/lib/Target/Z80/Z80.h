@@ -67,6 +67,7 @@ FunctionPass *createZ80PrepareLoops(const Z80TargetMachine &TM);
 FunctionPass *createZ80PrepareAddresses(const Z80TargetMachine &TM);
 ModulePass *createZ80PrivateMemory();
 ModulePass *createZ80InlineBankUpdates();
+ModulePass *createZ80InlineLeaf();
 
 void initializeZ80PreLegalizerCombinerPass(PassRegistry &);
 void initializeZ80PostLegalizerCombinerPass(PassRegistry &);

@@ -610,12 +610,15 @@ void Z80PassConfig::addPreEmitPass2() {
   if (getZ80TargetMachine().getMCSubtargetInfo().hasFeature(
           Z80::FeatureWholeProgramInterruptABI)) {
     addPass(createZ80InterruptState());
+    addPass(createZ80LateCopyPropagation());
+    addPass(createZ80InlineLeaf());
     // The module pass ends the call graph traversal. Resume it for emission
     // so unreachable internal functions skipped by IPRA stay uncompiled.
     if (requiresCodeGenSCCOrder())
       addPass(new DummyCGSCCPass);
+  } else {
+    addPass(createZ80LateCopyPropagation());
   }
-  addPass(createZ80LateCopyPropagation());
   addPass(createZ80StackStream());
   addPass(createZ80BranchSelectorPass());
 }

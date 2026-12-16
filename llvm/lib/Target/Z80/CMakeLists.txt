@@ -44,6 +44,7 @@ set(sources
   Z80PrepareAddresses.cpp
   Z80PrivateMemory.cpp
   Z80BankRegionAllocator.cpp
+  Z80InlineLeaf.cpp
   Z80InterruptState.cpp
   Z80LateCopyPropagation.cpp
   Z80AlternateRegAllocator.cpp
