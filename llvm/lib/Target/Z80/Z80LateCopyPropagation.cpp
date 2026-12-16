@@ -575,6 +575,79 @@ static bool carryLoopByte(MachineLoop &L, MachineBasicBlock &Pre,
   return Changed;
 }
 
+// Bias the initial count by one step so that updating the counter also
+// tests for the last iteration. Only the zero flag may escape the test.
+static bool foldLoopCounter(MachineLoop &L, MachineBasicBlock &Pre,
+                            const Z80RegisterInfo &TRI) {
+  auto *Head = L.getHeader();
+  auto *Latch = L.getLoopLatch();
+  if (L.getNumBlocks() != 2 || !Latch || Latch->succ_size() != 1 ||
+      Latch->pred_size() != 1 || Head->succ_size() != 2 || Head->size() < 3 ||
+      Latch->size() < 2 || !Head->isLayoutSuccessor(Latch) ||
+      Head->isInlineAsmBrIndirectTarget() ||
+      Latch->isInlineAsmBrIndirectTarget() || Head->hasAddressTaken() ||
+      Latch->hasAddressTaken() || Head->isEHPad() || Latch->isEHPad())
+    return false;
+  auto I = Head->end();
+  auto &Branch = *--I, &Test = *--I, &Copy = *--I;
+  if (Branch.getOpcode() != Z80::JQCC || Branch.getNumOperands() != 3 ||
+      Branch.getOperand(1).getImm() != Z80::COND_Z ||
+      Branch.getOperand(0).getMBB() == Latch ||
+      Test.getOpcode() != Z80::OR8aa || Test.getNumOperands() != 2 ||
+      Copy.getOpcode() != Z80::LD8gg || Copy.getNumOperands() != 2 ||
+      Copy.getOperand(0).getReg() != Z80::A || Copy.getOperand(1).isUndef() ||
+      followsEnable(*Head, I))
+    return false;
+  MCRegister R = Copy.getOperand(1).getReg();
+  auto Step = std::prev(Latch->end(), 2);
+  bool Inc = Step->getOpcode() == Z80::INC8r;
+  if ((!Inc && Step->getOpcode() != Z80::DEC8r) ||
+      Step->getNumOperands() != 3 || Step->getOperand(0).getReg() != R ||
+      Step->getOperand(1).isUndef() || Latch->back().getOpcode() != Z80::JQ ||
+      Latch->back().getNumOperands() != 1 || !Z80::G8RegClass.contains(R) ||
+      R == Z80::A || followsEnable(*Latch, Step))
+    return false;
+  auto *Exit = Branch.getOperand(0).getMBB();
+  for (auto *BB : {Head, Latch, Exit})
+    for (auto LI : BB->liveins())
+      if (TRI.regsOverlap(LI.PhysReg, Z80::AF) ||
+          (BB == Exit && TRI.regsOverlap(LI.PhysReg, R)))
+        return false;
+  for (auto *BB : {Head, Latch})
+    for (auto &MI : *BB) {
+      if (MI.isBundled() || MI.getPreInstrSymbol() || MI.getPostInstrSymbol() ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy))
+        return false;
+      if (MI.isTerminator() && &MI != &BB->back())
+        return false;
+      if (&MI != &Copy && &MI != &*Step && !MI.isDebugInstr() &&
+          (!preservesByte(MI, R, TRI) || MI.readsRegister(R, &TRI)))
+        return false;
+    }
+  for (auto &MI : reverse(Pre)) {
+    if (MI.isDebugInstr())
+      continue;
+    if (MI.getOpcode() == Z80::LD8ri && MI.getOperand(0).getReg() == R &&
+        MI.getOperand(1).isImm() && MI.getNumOperands() == 2 &&
+        !MI.isBundled()) {
+      auto &Count = MI.getOperand(1);
+      Count.setImm(SignExtend64<8>(uint64_t(Count.getImm()) + (Inc ? -1 : 1)));
+      Step->clearFlag(MachineInstr::NoSWrap);
+      Step->clearFlag(MachineInstr::NoUWrap);
+      Step->getOperand(0).setIsDead(false);
+      Step->getOperand(2).setIsDead(false);
+      Head->splice(I, Latch, Step);
+      Copy.eraseFromParent();
+      Test.eraseFromParent();
+      return true;
+    }
+    if (!preservesByte(MI, R, TRI) || MI.readsRegister(R, &TRI))
+      break;
+  }
+  return false;
+}
+
 static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
                                const MachineModuleInfo &MMI,
                                const Z80InstrInfo &TII,
@@ -585,6 +658,7 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
           return MI.getOpcode() == Z80::EXX16 ||
                  MI.getOpcode() == Z80::LDIR16 ||
                  (BB.pred_size() > 1 && (MI.getOpcode() == Z80::LD8ri ||
+                                         MI.getOpcode() == Z80::OR8aa ||
                                          Z80::registerALU(MI.getOpcode())));
         });
       }))
@@ -604,6 +678,7 @@ static bool hoistLoopConstants(MachineFunction &MF, const Z80RegisterInfo &TRI,
     if ((At != Pre->end() && At->getOpcode() != Z80::JQ) ||
         followsEnable(*Pre, At))
       continue;
+    Changed |= foldLoopCounter(*L, *Pre, TRI);
     if (countCopyBytes(*L, *Pre, MMI, TRI, TII)) {
       Changed = true;
       continue;
