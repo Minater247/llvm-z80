@@ -228,6 +228,7 @@ static bool reuseLoopByte(MachineLoop &L, MachineBasicBlock &Pre,
   for (auto &Load : make_early_inc_range(Header)) {
     if (Load.getOpcode() != Z80::LD8ri || Load.getNumOperands() != 2 ||
         !Load.getOperand(1).isImm() || Load.isBundled() ||
+        Load.getPreInstrSymbol() || Load.getPostInstrSymbol() ||
         Load.getFlag(MachineInstr::FrameSetup) ||
         Load.getFlag(MachineInstr::FrameDestroy) || followsEnable(Header, Load))
       continue;
@@ -237,10 +238,23 @@ static bool reuseLoopByte(MachineLoop &L, MachineBasicBlock &Pre,
     auto Def = llvm::find_if(reverse(Pre), [&](const MachineInstr &MI) {
       return !preservesByte(MI, R, TRI);
     });
-    if (Def == Pre.rend() || Def->isBundled() ||
-        Def->getOpcode() != Z80::LD8ri || Def->getOperand(0).getReg() != R ||
-        !Def->getOperand(1).isIdenticalTo(Load.getOperand(1)))
-      continue;
+    bool Reuse = Def != Pre.rend() && !Def->isBundled() &&
+                 Def->getOpcode() == Z80::LD8ri &&
+                 Def->getOperand(0).getReg() == R &&
+                 Def->getOperand(1).isIdenticalTo(Load.getOperand(1));
+    auto At = Pre.getFirstTerminator();
+    if (!Reuse) {
+      // The first iteration may read the incoming byte before the load.
+      auto Prefix =
+          make_range(Header.begin(), MachineBasicBlock::iterator(Load));
+      if ((At != Pre.end() &&
+           (At->getOpcode() != Z80::JQ || At->getNumOperands() != 1)) ||
+          followsEnable(Pre, At) ||
+          llvm::any_of(Prefix, [&](const MachineInstr &MI) {
+            return MI.isTerminator() || MI.readsRegister(R, &TRI);
+          }))
+        continue;
+    }
 
     // A byte of an address can survive a call even when the other byte
     // advances. Every backedge must carry the preheader's value.
@@ -252,10 +266,15 @@ static bool reuseLoopByte(MachineLoop &L, MachineBasicBlock &Pre,
                  });
         }))
       continue;
-    Def->getOperand(0).setIsDead(false);
-    for (auto I = Pre.rbegin(); I != Def; ++I)
-      I->clearRegisterKills(R, &TRI);
-    Load.eraseFromParent();
+    if (Reuse) {
+      Def->getOperand(0).setIsDead(false);
+      for (auto I = Pre.rbegin(); I != Def; ++I)
+        I->clearRegisterKills(R, &TRI);
+      Load.eraseFromParent();
+    } else {
+      Pre.splice(At, &Header, Load);
+      Load.getOperand(0).setIsDead(false);
+    }
     keepLive(L, R, TRI);
     Changed = true;
   }
