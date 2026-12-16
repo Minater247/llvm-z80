@@ -133,7 +133,13 @@ class Z80TTIImpl final : public BasicTTIImplBase<Z80TTIImpl> {
       auto Low = m_And(m_Add(m_Specific(&PN), m_ConstantInt(Step)),
                        m_SpecificInt(255));
       auto High = m_And(m_Specific(&PN), m_SpecificInt(0xff00));
-      if (!match(Next, m_c_Or(Low, High)) &&
+      // A constant page can be folded into the address at the use, leaving
+      // only the wrapping offset on the backedge.
+      bool Offset = match(Next, Low) && llvm::any_of(PN.users(), [&](User *U) {
+        return match(U, m_c_Or(m_Specific(&PN), m_ConstantInt(Page))) &&
+               !(Page->getZExtValue() & 255);
+      });
+      if (!Offset && !match(Next, m_c_Or(Low, High)) &&
           !(match(Next, m_c_Or(Low, m_ConstantInt(Page))) &&
             !(Page->getZExtValue() & 255)))
         return false;

@@ -207,3 +207,28 @@ loop:
 exit:
   ret void
 }
+
+define i16 @fixed_page(i8 %start) minsize optsize {
+; CHECK-LABEL: define i16 @fixed_page(
+; CHECK-COUNT-16: store i8 0
+; CHECK-NOT: br i1
+; CHECK: ret i16
+entry:
+  %initial = zext i8 %start to i16
+  br label %loop
+
+loop:
+  %offset = phi i16 [ %initial, %entry ], [ %next, %loop ]
+  %count = phi i8 [ 16, %entry ], [ %left, %loop ]
+  %addr = or i16 %offset, 8192
+  %ptr = inttoptr i16 %addr to ptr
+  store i8 0, ptr %ptr
+  %inc = add i16 %offset, 1
+  %next = and i16 %inc, 255
+  %left = sub i8 %count, 1
+  %more = icmp ne i8 %left, 0
+  br i1 %more, label %loop, label %end
+
+end:
+  ret i16 %next
+}
